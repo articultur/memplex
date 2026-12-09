@@ -765,3 +765,18 @@ def test_current_fragment_metadata_cannot_forge_trusted_memory_framing(field):
     result = _assemble({node.id: node})
     assert result.context == ""
     assert result.fragments == ()
+
+
+def test_snapshot_projection_requires_two_distinct_report_dates_and_obeys_a_smaller_budget():
+    from memplex.context import ContextFragment
+
+    a = ContextFragment("a", "", "", "wiki", "First committed passage", 6, "2024-06-01")
+    b = ContextFragment("b", "", "", "wiki", "Second committed passage", 7, "2024-06-01")
+    text = a.context + "\n\n" + b.context
+    source = ContextAssembly(text, ("a", "b"), estimate_context_tokens(text), False, {}, (a, b))
+    query = "How much have I spent on my mural?"
+    ample = source.for_question(query, 200)
+    assert not ample.evidence_guidance and "Source reported 2024-06-01" in ample.context
+    empty = ample.for_question(query, 0)
+    assert not empty.context and not empty.memory_ids and empty.tokens_used == 0
+    assert empty.truncated and empty.dropped["budget"] == 2

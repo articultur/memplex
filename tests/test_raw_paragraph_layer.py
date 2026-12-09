@@ -133,6 +133,32 @@ def test_duplicate_write_is_idempotent(tmp_path):
         svc.stop()
 
 
+def test_repeated_heading_keeps_both_sources_after_replay_and_restart(tmp_path):
+    text = "Overview.\n\n**Cost:**\n\nOne price.\n\n**Cost:**\n\nAnother price."
+    svc = _service(tmp_path)
+    try:
+        written = svc.write_text(text, source_type="text")
+        heading, = (node for node in written.functions if node.name == "**Cost:**")
+        assert len(set(heading.source_paragraphs)) == 2
+        value, = heading.action or heading.trigger
+        assert len(set(value.sources)) == 2
+        assert len({node.id for node in written.graph.nodes}) == len(written.graph.nodes)
+        replay = svc.write_text(text, source_type="text")
+        assert [node.id for node in replay.functions] == [node.id for node in written.functions]
+    finally:
+        svc.stop()
+
+    svc = _service(tmp_path)
+    try:
+        persisted = svc.store.get(heading.id)
+        assert persisted.source_paragraphs == heading.source_paragraphs
+        assert [svc.get(pid).raw_text for pid in persisted.source_paragraphs] == [
+            "**Cost:**", "**Cost:**",
+        ]
+    finally:
+        svc.stop()
+
+
 def test_external_paragraphs_carry_low_tier(tmp_path):
     import os as _os
 

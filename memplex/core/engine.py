@@ -491,11 +491,15 @@ class CoreEngine:
     def _deduplicate_functions(
         self, functions: list[Function], skip_ids: set | None = None
     ) -> list[Function]:
-        """Use EntityAligner to merge duplicate Functions.
+        """Coalesce repeated content before aligning distinct Function IDs.
 
-        Functions whose id is in ``skip_ids`` (e.g. involved in a detected
-        conflict) are passed through unchanged and never merged.
+        A reviewable conflict keeps distinct IDs separate. Repeated
+        occurrences of either conflicting value still share one graph node.
         """
+        by_id: dict[str, list[Function]] = {}
+        for func in functions:
+            by_id.setdefault(func.id, []).append(func)
+        functions = [self._coalesce_function_id(group) for group in by_id.values()]
         skip_ids = skip_ids or set()
         candidates = [f for f in functions if f.id not in skip_ids]
         if len(candidates) <= 1:
@@ -539,29 +543,38 @@ class CoreEngine:
 
         return result
 
+    def _coalesce_function_id(self, group: list[Function]) -> Function:
+        first = group[0]
+        if len(group) == 1:
+            return first
+        # The physical ID uses a short digest. Only the full content hash
+        # can establish that these are occurrences of the same text.
+        if not first.content_hash or any(node.content_hash != first.content_hash for node in group):
+            raise ValueError(f"Duplicate Function ID with unverified content: {first.id}")
+        return self._merge_function_fields(group)
+
     def _merge_function_fields(self, functions: list[Function]) -> Function:
         """Merge FieldValues from multiple Functions into one."""
         if not functions:
             raise ValueError("Cannot merge empty function list")
         canonical = functions[0]
 
-        for other in functions[1:]:
-            # Merge each role field
-            for role in ("trigger", "condition", "action", "benefit"):
-                existing_descs = {fv.desc for fv in getattr(canonical, role)}
+        for role in ("trigger", "condition", "action", "benefit"):
+            values = getattr(canonical, role)
+            by_desc = {value.desc: value for value in values}
+            for other in functions[1:]:
                 for fv in getattr(other, role):
-                    if fv.desc not in existing_descs:
-                        getattr(canonical, role).append(fv)
-                        existing_descs.add(fv.desc)
+                    if fv.desc in by_desc:
+                        existing = by_desc[fv.desc]
+                        existing.sources = list(dict.fromkeys([*existing.sources, *fv.sources]))
+                    else:
+                        values.append(fv)
+                        by_desc[fv.desc] = fv
 
-            # Merge source_paragraphs
-            for sp in other.source_paragraphs:
-                if sp not in canonical.source_paragraphs:
-                    canonical.source_paragraphs.append(sp)
-
-            # A merged Function inherits the review flag from any member.
-            canonical.needs_review = canonical.needs_review or other.needs_review
-
+        canonical.source_paragraphs = list(dict.fromkeys(
+            paragraph for member in functions for paragraph in member.source_paragraphs
+        ))
+        canonical.needs_review = any(member.needs_review for member in functions)
         return canonical
 
     def _calculate_function_confidence(

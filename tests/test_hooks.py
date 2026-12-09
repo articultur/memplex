@@ -287,6 +287,52 @@ def _load_hook_runner():
     return module
 
 
+@pytest.mark.parametrize(("source", "override", "includes_body"), [
+    ("startup", "", False), ("clear", "", False), ("resume", "", True),
+    ("compact", "", True), ("startup", "release handoff", True),
+])
+def test_session_start_discloses_task_specific_memory_only_with_a_task(source, override, includes_body, tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    hr = _load_hook_runner()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("MEMPLEX_SESSION_QUERY", override)
+    monkeypatch.setattr(hr, "_read_stdin_json", lambda: {"source": source, "cwd": str(tmp_path)})
+    monkeypatch.setattr(hr, "_init_runtime", lambda **_: SimpleNamespace(
+        before_prompt=lambda _: SimpleNamespace(context="The old locker label is BRONZE-42.")))
+    with pytest.raises(SystemExit) as exit_:
+        hr.cmd_session_start()
+    output = capsys.readouterr().out
+    assert exit_.value.code == 0 and "Memplex" in output
+    assert ("BRONZE-42" in output) is includes_body
+
+
+@pytest.mark.parametrize(("prompt", "expects_recall"), [
+    ("Keep this shipping decision for Larch. I chose TOPAZ-360. Reply with the label.", False),
+    ("Please remember that we use a different bucket for audits.", False),
+    ("请记住这条决定，我们选择青瓷队列。", False),
+    ("Remember that we changed the queue and compare it with the previous choice.", True),
+    ("记住这条决定，并告诉我上次选择了什么。", True),
+    ("Do you remember which bucket we chose?", True),
+    ("Keep this in mind: which model did we deploy?", True),
+    ("Remember to run the checks from last time.", True),
+])
+def test_explicit_capture_remembers_prompt_and_only_recalls_when_requested(prompt, expects_recall, tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    hr = _load_hook_runner()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(hr, "_read_stdin_json", lambda: {"prompt": prompt, "session_id": "live"})
+    remembered = []
+    monkeypatch.setattr(hr, "_remember_prompt", lambda _, text: remembered.append(text))
+    monkeypatch.setattr(hr, "_init_runtime", lambda **_: SimpleNamespace(
+        before_prompt=lambda _: SimpleNamespace(context="BRONZE-42")))
+    with pytest.raises(SystemExit) as exit_:
+        hr.cmd_prompt_submit()
+    assert exit_.value.code == 0 and remembered == [prompt]
+    assert ("BRONZE-42" in capsys.readouterr().out) is expects_recall
+
+
 def test_claude_real_prompt_failure_persists_degraded_host_runtime_state(tmp_path, monkeypatch):
     """A non-blocking Claude hook failure still leaves an operator-visible state."""
     hr = _load_hook_runner()
@@ -305,6 +351,45 @@ def test_claude_real_prompt_failure_persists_degraded_host_runtime_state(tmp_pat
         "reason": "runtime_operation_failed",
         "state": "degraded",
     }
+
+
+def test_claude_stop_pairs_prompts_privately_by_session_and_survives_retry(tmp_path, monkeypatch):
+    hr = _load_hook_runner()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(hr, "_managed_identity", dict)
+    first = {"session_id": "first", "cwd": str(tmp_path), "last_assistant_message": "Amber <private>one</private>"}
+    second = {"session_id": "second", "cwd": str(tmp_path), "last_assistant_message": "Indigo"}
+    hr._remember_prompt(first, "Which label? <PRIVATE>secret</PRIVATE>")
+    hr._remember_prompt(second, "Which color?")
+    path = hr._pending_turn_path(first)
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert json.loads(path.read_text()) == {"prompt": "Which label?"}
+    calls = []
+
+    class Runtime:
+        def after_response(self, **kwargs):
+            calls.append(kwargs)
+
+    def unavailable(**_kwargs):
+        raise RuntimeError("capture temporarily unavailable")
+
+    monkeypatch.setattr(hr, "_init_runtime", unavailable)
+    with pytest.raises(RuntimeError, match="temporarily unavailable"):
+        hr._capture_stop_turn(first, None)
+    assert path.exists()
+    monkeypatch.setattr(hr, "_init_runtime", lambda **_kwargs: Runtime())
+    hr._capture_stop_turn(second, None)
+    hr._capture_stop_turn(first, None)
+    hr._capture_stop_turn(first, None)
+    assert [(c["user_message"], c["assistant_message"]) for c in calls] == [
+        ("Which color?", "Indigo"), ("Which label?", "Amber"),
+    ]
+    assert not path.exists()
+    hr._remember_prompt(first, "Replaced public prompt")
+    hr._remember_prompt(first, "<private>private turn</private>")
+    hr._capture_stop_turn(first, None)
+    assert len(calls) == 2
+    assert hr._pending_turn_path({"cwd": str(tmp_path)}) is None
 
 
 class TestHookRunnerInternals:

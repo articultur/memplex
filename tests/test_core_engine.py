@@ -7,6 +7,8 @@ os.environ.setdefault("MEMPLEX_STORAGE_BACKEND", "lite")
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from memplex.core.engine import CoreEngine, _normalize_name
 from memplex.models import (
     ExtractedData,
@@ -25,6 +27,24 @@ def _make_source(text: str) -> SourceDocument:
         content=text,
         source_type=SourceType.WIKI,
     )
+
+
+def test_repeated_content_in_batch_merges_evidence_before_name_alignment():
+    result = CoreEngine().extract_batch([
+        _make_source("**Cost:**\n\nFirst price."),
+        _make_source("Overview.\n\n**Cost:**\n\nAnother price."),
+    ])
+    heading, = (node for node in result.functions if node.name == "**Cost:**")
+    assert len(set(heading.source_paragraphs)) == 2
+    assert [node.id for node in result.graph.nodes].count(heading.id) == 1
+
+
+@pytest.mark.parametrize("second_digest", ["", "a" * 16 + "b" * 48])
+def test_repeated_function_id_requires_matching_full_content_hash(second_digest):
+    memory_id = "func_" + "a" * 16
+    nodes = [Function(id=memory_id, content_hash=digest) for digest in ("a" * 64, second_digest)]
+    with pytest.raises(ValueError, match="unverified content"):
+        CoreEngine()._deduplicate_functions(nodes)
 
 
 # ── _normalize_name ──────────────────────────────────────────────────

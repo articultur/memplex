@@ -39,6 +39,7 @@ from memplex.context import (
     ContextCandidateCache,
     project_context_results,
     redact_context_explanation,
+    retrieval_candidates,
 )
 from memplex.core.hooks.policy import hash_event_payload
 from memplex.intent import classify_observation
@@ -596,9 +597,6 @@ class AgentMemoryRuntime:
             logger.debug("capture_turn: consecutive identical turn dropped")
             return
         self._last_capture_key = capture_key
-        # Extract each speaker's content as its own paragraph. Transport
-        # identity belongs to the trusted write boundary, not the first
-        # sentence that a rule-based Fact extractor will interpret.
         if self.service._config.llm.factual_capture:
             # Trusted role/time stay outside natural-language evidence. A model
             # cannot promote assistant speculation to a user-authored assertion.
@@ -610,7 +608,12 @@ class AgentMemoryRuntime:
                         author_role=role,
                     )
         else:
-            body = f"{payload['user']}\n\n{payload['assistant']}"
+            # Completed host turns carry short replies such as IDs or amounts.
+            # Keep the question and its reply in the same searchable passage.
+            if payload["metadata"].get("hook_event_name") == "Stop":
+                body = f"User: {payload['user']}\nAssistant: {payload['assistant']}"
+            else:
+                body = f"{payload['user']}\n\n{payload['assistant']}"
             self.write_text(body, source_type="observation", visibility=visibility)
         self._capture_observation(payload)
 
@@ -740,7 +743,7 @@ class AgentMemoryRuntime:
         # Filter provenance before final assembly dedupes IDs. A legitimate
         # retrieval candidate survives expiry of the same ID's hot reference.
         return tuple(
-            c for c in candidates if c.origin == "retrieval" or c.memory_id in live_hot
+            c for c in candidates if c.origin in {"retrieval", "source_date"} or c.memory_id in live_hot
         )
 
     def _recall(self, query: str, source: str) -> RecalledContext:
@@ -773,19 +776,20 @@ class AgentMemoryRuntime:
         )
         # Keep duplicate provenance: a retrieval candidate remains usable
         # after its same-ID hot reference expires (prefetch revalidation).
-        candidates.extend(ContextCandidate(item.func_id, "retrieval") for item in result.results)
+        candidates.extend(retrieval_candidates(result.results))
         return tuple(candidates[:MAX_CONTEXT_CANDIDATES])
 
     def _assemble_recalled(
         self, query: str, candidates: Sequence[ContextCandidate], *, source: str,
     ) -> RecalledContext:
         """One current-source boundary owns the complete context and counts."""
+        budget = min(MAX_MODEL_TOKEN_BUDGET, max(1, int(self.token_budget)))
         assembled = self.service.assemble_context(
             candidates,
             authorization=self.authorization_context,
             runtime_filter=self._context_node_allowed,
-            max_tokens=min(MAX_MODEL_TOKEN_BUDGET, max(1, int(self.token_budget))),
-        )
+            max_tokens=budget,
+        ).for_question(query, budget)
         return RecalledContext(
             agent=self.agent, context=assembled.context, source=source, query=query,
             total=len(assembled.memory_ids), tokens_used=assembled.tokens_used,
@@ -847,13 +851,13 @@ class AgentMemoryRuntime:
             query, top_k=top_k, max_tokens=max_tokens, explain=explain,
         )
         assembled = self.service.assemble_context(
-            tuple(ContextCandidate(item.func_id, "retrieval") for item in result.results),
+            retrieval_candidates(result.results),
             authorization=self.authorization_context,
             runtime_filter=self._context_node_allowed,
             max_tokens=result.max_tokens,
         )
         selected_top_k = min(MAX_MODEL_SEARCH_RESULTS, max(1, int(self.top_k if top_k is None else top_k)))
-        return project_context_results(result, assembled, selected_top_k=selected_top_k)
+        return project_context_results(result, assembled, selected_top_k=selected_top_k, query=query)
 
     @staticmethod
     def _redact_explanation_to_visible_results(

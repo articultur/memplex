@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from memplex.models.memory import Function
+from memplex.models.memory import Fact, Function, Preference
 from memplex.models.source import SourceDocument, SourceType
 from memplex.storage.lite.store import LiteMemoryStore
 
@@ -28,6 +28,34 @@ def _source(text: str = "content") -> SourceDocument:
 
 def _new_store(tmp_path: Path) -> LiteMemoryStore:
     return LiteMemoryStore(tmp_path / "memory.json")
+
+
+def test_typed_batch_records_every_upsert_in_one_generation(tmp_path: Path) -> None:
+    store = _new_store(tmp_path)
+    nodes = [Fact(id="os", subject="platform", predicate="is", object_="macOS"),
+             Preference(id="editor", aspect="editor", preference="vim")]
+    assert store.add_typed_batch(nodes)
+    reloaded = _new_store(tmp_path)
+    assert reloaded._committed_pair.generation == 1
+    assert set(reloaded.read_context_nodes(["os", "editor"])) == {"os", "editor"}
+
+
+def test_typed_batch_staging_error_restores_prefix_before_retry(tmp_path: Path, monkeypatch) -> None:
+    store = _new_store(tmp_path)
+    store.add_fact(Fact(id="committed", object_="old"))
+    generation = store._committed_pair.generation
+    nodes = [Fact(id="committed", object_="new"), Preference(id="bad", preference="unwritten")]
+
+    def fail_after_mutation(node):
+        original_add(node)
+        raise ValueError("simulated row failure")
+
+    original_add = store.add_preference
+    monkeypatch.setattr(store, "add_preference", fail_after_mutation)
+    assert not store.add_typed_batch(nodes)
+    assert store._committed_pair.generation == generation
+    assert store.get_fact("committed").object_ == "old"
+    assert _new_store(tmp_path).get_preference("bad") is None
 
 
 def test_deferred_commit_persists_batch_and_is_readable_after_reload(tmp_path: Path) -> None:

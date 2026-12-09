@@ -8,35 +8,35 @@ memory loop can both capture and recall context.
 - macOS, Linux, or another shell environment with Bash.
 - Python 3.11 or newer.
 - One of `uv`, `python -m venv`, or an existing Python environment.
-- Optional: Node.js/npm for the `npx memplex@3.2.7 setup` entrypoint.
+- Optional: Node.js/npm for the `npx memplex@3.3.2 setup` entrypoint.
 
 ## Fast Path
 
 Install into detected local agents:
 
 ```bash
-npx memplex@3.2.7 setup
+npx memplex@3.3.2 setup
 ```
 
 Install into every supported agent config on the machine:
 
 ```bash
-npx memplex@3.2.7 setup --agent all --project-path "$PWD"
+npx memplex@3.3.2 setup --agent all --project-path "$PWD"
 ```
 
 Preview without writing files:
 
 ```bash
-npx memplex@3.2.7 setup --agent all --project-path "$PWD" --dry-run
+npx memplex@3.3.2 setup --agent all --project-path "$PWD" --dry-run
 ```
 
 ## Choose One Agent
 
 ```bash
-npx memplex@3.2.7 setup --agent codex --project-path "$PWD"
-npx memplex@3.2.7 setup --agent claude-code --project-path "$PWD"
-npx memplex@3.2.7 setup --agent openclaw --project-path "$PWD"
-npx memplex@3.2.7 setup --agent hermes --project-path "$PWD"
+npx memplex@3.3.2 setup --agent codex --project-path "$PWD"
+npx memplex@3.3.2 setup --agent claude-code --project-path "$PWD"
+npx memplex@3.3.2 setup --agent openclaw --project-path "$PWD"
+npx memplex@3.3.2 setup --agent hermes --project-path "$PWD"
 ```
 
 Supported agent ids are:
@@ -50,19 +50,26 @@ Supported agent ids are:
 | `openclaw` | OpenClaw memory plugin slot |
 | `hermes` | Hermes memory provider plugin |
 
+In the 3.4.0 source build, Claude Code announces available project memory
+on a fresh launch and retrieves the matching records when you submit a task.
+Resumed and compacted sessions can load context immediately. Set
+`MEMPLEX_SESSION_QUERY` for a specific startup briefing. A prompt such as
+“Please record this decision. We chose Juniper.” is captured when the turn
+finishes. A prompt that also asks about a previous decision triggers recall.
+
 ## Python-First Install
 
 If npm is unavailable, install the Python package directly:
 
 ```bash
-uv tool install memplex==3.2.7
+uv tool install memplex==3.3.2
 memplex setup --agent all --project-path "$PWD"
 ```
 
 If you are already inside a Python environment:
 
 ```bash
-python -m pip install --upgrade memplex==3.2.7
+python -m pip install --upgrade memplex==3.3.2
 python -m memplex setup --agent all --project-path "$PWD"
 ```
 
@@ -71,13 +78,13 @@ python -m memplex setup --agent all --project-path "$PWD"
 通过 npm 使用与发布版本绑定的包内安装器：
 
 ```bash
-npx memplex@3.2.7 setup --agent all --project-path "$PWD"
+npx memplex@3.3.2 setup --agent all --project-path "$PWD"
 ```
 
 也可以先安装 Python 工具，再执行相同的 setup 命令：
 
 ```bash
-uv tool install memplex==3.2.7
+uv tool install memplex==3.3.2
 memplex setup --agent codex --project-path "$PWD"
 ```
 
@@ -90,8 +97,16 @@ memplex setup --agent codex --project-path "$PWD"
 | OpenClaw | `openclaw.json` plus `extensions/memplex` |
 | Hermes | `config.yaml`, `memplex.json`, and `plugins/memplex` |
 
-The npm installer keeps the Python runtime at
-`~/.local/share/memplex/agent-venv` unless `MEMPLEX_VENV_DIR` is set.
+After installing the public npm release, add its managed Python commands to
+this shell so the examples below can use `memplex`:
+
+```bash
+export PATH="${MEMPLEX_VENV_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/memplex/agent-venv}/bin:$PATH"
+```
+
+If you passed `--venv-dir` to setup, set `MEMPLEX_VENV_DIR` to that path first.
+The 3.4.0 development package also accepts commands such as
+`npx memplex --output json doctor --agent codex --smoke` directly.
 
 ## Verify The Install
 
@@ -142,10 +157,10 @@ automation boundaries; they do not switch Memplex to a remote embedding service
 or a different storage architecture:
 
 ```bash
-npx memplex@3.2.7 setup --profile local --agent codex --project-path "$PWD"
-npx memplex@3.2.7 setup --profile privacy --agent codex --project-path "$PWD"
-npx memplex@3.2.7 setup --profile max-recall --agent codex --project-path "$PWD"
-npx memplex@3.2.7 setup --profile team --agent codex --project-path "$PWD"
+memplex setup --profile local --agent codex --project-path "$PWD"
+memplex setup --profile privacy --agent codex --project-path "$PWD"
+memplex setup --profile max-recall --agent codex --project-path "$PWD"
+memplex setup --profile team --agent codex --project-path "$PWD"
 ```
 
 ## Productized Memory Operations
@@ -289,16 +304,16 @@ memory loop.
 Remove every Memplex-managed local agent integration:
 
 ```bash
-npx memplex@3.2.7 uninstall --agent all
+npx memplex@3.3.2 uninstall --agent all
 ```
 
 Or remove one host:
 
 ```bash
-npx memplex@3.2.7 uninstall --agent codex
-npx memplex@3.2.7 uninstall --agent claude-code
-npx memplex@3.2.7 uninstall --agent openclaw
-npx memplex@3.2.7 uninstall --agent hermes
+npx memplex@3.3.2 uninstall --agent codex
+npx memplex@3.3.2 uninstall --agent claude-code
+npx memplex@3.3.2 uninstall --agent openclaw
+npx memplex@3.3.2 uninstall --agent hermes
 ```
 
 Python-first uninstall:
@@ -352,17 +367,17 @@ hermes memory status
 
 ### Public release versus source checkout
 
-The public npm and Python stable release is `3.2.7`. Pin that version instead
+The public npm and Python stable release is `3.3.2`. Pin that version instead
 of relying on `@latest`:
 
 ```bash
-npx --yes memplex@3.2.7 setup --agent codex --project-path "$PWD"
+npx --yes memplex@3.3.2 setup --agent codex --project-path "$PWD"
 ```
 
 If npm cache permissions are broken, use a temporary cache:
 
 ```bash
-npx --yes --cache /tmp/memplex-npm-cache memplex@3.2.7 setup
+npx --yes --cache /tmp/memplex-npm-cache memplex@3.3.2 setup
 ```
 
 ### Python Package Install Fails
@@ -370,14 +385,14 @@ npx --yes --cache /tmp/memplex-npm-cache memplex@3.2.7 setup
 Install with `uv` directly:
 
 ```bash
-uv tool install --force memplex==3.2.7
+uv tool install --force memplex==3.3.2
 ```
 
 Or use a project-local venv:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install --upgrade memplex==3.2.7
+.venv/bin/python -m pip install --upgrade memplex==3.3.2
 .venv/bin/python -m memplex setup --agent codex --project-path "$PWD"
 ```
 

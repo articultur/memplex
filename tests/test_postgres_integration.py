@@ -6148,6 +6148,27 @@ def _authorization(
     )
 
 
+def test_production_collection_query_returns_distinct_visible_sessions(migration_dsn):
+    config, role = _production_service_config(migration_dsn)
+    config.embedding.model = "tfidf"
+    service = MemplexService(config=config)
+    tenant = "collection-session-test"
+    first = _authorization(tenant=tenant, subject="alice", session="night-one")
+    second = _authorization(tenant=tenant, subject="alice", session="night-two")
+    other = _authorization(tenant=tenant, subject="bob", session="private-night")
+    try:
+        service.write_text("Telescope repairs in the west tower.", authorization=first)
+        service.write_text("Telescope repairs near the west lens.", authorization=first)
+        service.write_text("Telescope repairs in the east tower.", authorization=second)
+        service.write_text("Telescope repairs in the secret tower.", authorization=other, visibility="user")
+        hits = service.query("List all telescope repairs", top_k=2, authorization=first).results
+        assert {hit.origin for hit in hits} == {"night-one", "night-two"}
+        assert all("secret" not in hit.summary for hit in hits)
+    finally:
+        service.stop()
+        _drop_feedback_role(migration_dsn, role)
+
+
 class _BagOfWordsEmbedder:
     """Deterministic stand-in embedder: hashes whitespace tokens into a
     fixed-dimension bag-of-words vector, so texts sharing tokens get
@@ -9685,6 +9706,181 @@ def test_function_role_update_raw_context_suppression_respects_function_acl(stor
     assert current is not None
     assert current["context_historical"] is (linked_function == "visible")
     assert scoped.get_paragraph(raw_id)["raw_text"] == paragraph.raw_text
+
+
+def test_scoped_postgres_recall_selects_current_session_passages(migration_dsn):
+    from memplex.models.paragraph import Paragraph, persisted_paragraph_id
+
+    config, role = _production_service_config(migration_dsn)
+    config.embedding.model = "tfidf"
+    config.llm.provider = "rule-based"
+    config.sync.enabled = False
+    service = None
+    try:
+        service = MemplexService(config=config)
+        tenant = "session-passage-recall"
+        owner = _authorization(tenant=tenant, subject="alice", session="reading")
+        raw_ids = {}
+        for subject, session, place in [("alice", "first", "cobalt"), ("alice", "second", "jade"),
+                                        ("bob", "first", "private amber")]:
+            writer = _authorization(tenant=tenant, subject=subject, session=session)
+            statement = f"User: My Beryl archive is in the {place} cabinet."
+            raw_ids[place] = persisted_paragraph_id(place, "p", statement)
+            service._store_for(writer).persist_paragraphs(
+                [Paragraph(id="p", source="", section="", raw_text=statement),
+                 Paragraph(id="r", source="", section="", raw_text="Assistant: Recorded.")],
+                trust_tier=4, source_hint=place, visibility="user",
+            )
+        service.stop()
+        service = MemplexService(config=config)
+        question = "Where did I keep my Beryl archive?"
+        result = service.query(question, authorization=owner, top_k=2, explain=True)
+        assert {hit.func_id for hit in result.results} == {raw_ids["cobalt"], raw_ids["jade"]}
+        assert any(path["name"] == "session" for path in result.explanation["retrieval"]["paths"])
+        service._store_for(owner).add_fact(Fact(
+            id="old-beryl-fact", subject="Beryl", predicate="archive", object_="cobalt",
+            invalid_at="2022-01-01T00:00:00+00:00", source_paragraphs=[raw_ids["cobalt"]],
+        ))
+        assert service._store_for(owner)._read_context_paragraph(raw_ids["cobalt"])["context_historical"]
+        current = service.query(question, authorization=owner, top_k=2)
+        assert raw_ids["jade"] in {hit.func_id for hit in current.results}
+        assert not {raw_ids["cobalt"], raw_ids["private amber"]}.intersection(hit.func_id for hit in current.results)
+    finally:
+        if service is not None:
+            service.stop()
+        _drop_unprivileged_role(migration_dsn, role)
+
+
+def test_large_postgres_session_search_expands_a_typed_anchor_in_its_own_scope(store):
+    from memplex.models.paragraph import Paragraph, persisted_paragraph_id
+
+    alice = _authorization(tenant="large-dialogue", subject="alice", session="same")
+    bob = _authorization(tenant="large-dialogue", subject="bob", session="same")
+    scoped = store.authorized(alice)
+    filler = [Paragraph(id=str(i), source="", section="", raw_text=f"Unrelated receipt {i}.") for i in range(130)]
+    store.authorized(_authorization(tenant="large-dialogue", subject="alice", session="receipts")).persist_paragraphs(
+        filler, trust_tier=4, source_hint="receipts",
+    )
+    request = "User: Please file the sealed Beryl archive."
+    answer = "Assistant: I filed the sealed Beryl archive in the cobalt cabinet."
+    scoped.persist_paragraphs(
+        [Paragraph(id="p", source="", section="", raw_text=request),
+         Paragraph(id="r", source="", section="", raw_text=answer)], trust_tier=4, source_hint="beryl",
+    )
+    store.authorized(bob).persist_paragraphs(
+        [Paragraph(id="b", source="", section="", raw_text="Assistant: Beryl archive cabinet private.")],
+        trust_tier=4, source_hint="other", visibility="user",
+    )
+    request_id = persisted_paragraph_id("beryl", "p", request)
+    scoped.add(_func("beryl-anchor", "sealed Beryl archive", source_paragraphs=[request_id]), SRC)
+    hits = scoped.search_session_evidence("Which cabinet holds the Beryl archive?", 1,
+                                          lambda row: not row["context_historical"], conversations_only=True)
+    assert [(hit.func_id, hit.summary) for hit in hits] == [(persisted_paragraph_id("beryl", "r", answer), answer)]
+
+
+def test_authenticated_transcript_import_keeps_same_headings_separate_between_sessions(migration_dsn):
+    config, role = _production_service_config(migration_dsn)
+    config.embedding.model = "tfidf"
+    config.llm.provider = "rule-based"
+    config.sync.enabled = False
+    tenant = "pg-transcript-import"
+    first = _authorization(tenant=tenant, subject="alice", session="first")
+    second = _authorization(tenant=tenant, subject="alice", session="second")
+    other = _authorization(tenant=tenant, subject="alice", workspace="other", session="first")
+    service = None
+    try:
+        service = MemplexService(config=config)
+
+        def write(context, code):
+            body = (f"User: Which label identifies shipment {code}?\n\n"
+                    f"Assistant: Follow the archive handoff checklist before storing the shipment. Use {code} on the outer box.")
+            result = service.write_text(body, authorization=context)
+            return next(node for node in result.functions if node.name.startswith("Assistant:"))
+
+        older = write(first, "SABLE-210")
+        newer = write(second, "RIVER-342")
+        assert older.id != newer.id and older.name == newer.name
+        assert write(second, "RIVER-342").id == newer.id
+        for node, origin, code in [(older, first, "SABLE-210"), (newer, second, "RIVER-342")]:
+            stored = service.get(node.id, authorization=second)
+            assert stored.origin_session == origin.session_id
+            raw = service._store_for(second)._read_context_paragraph(node.source_paragraphs[0])
+            assert code in raw["raw_text"] and raw["origin_session"] == origin.session_id
+            assert service.get(node.id, authorization=other) is None
+            assert service._store_for(other)._read_context_paragraph(node.source_paragraphs[0]) is None
+    finally:
+        if service is not None:
+            service.stop()
+        _drop_unprivileged_role(migration_dsn, role)
+
+
+def test_large_postgres_dialogue_recall_preserves_unindexed_turns_under_many_keyword_hits(store):
+    from memplex.models.paragraph import Paragraph, persisted_paragraph_id
+
+    tenant = "crowded-orchard"
+    main = store.authorized(_authorization(tenant=tenant, subject="alice", session="handoff"))
+    other = store.authorized(_authorization(tenant=tenant, subject="alice", session="receipts"))
+    answer = "User: My Peregrine orchard locker code is indigo."
+    title = "Peregrine orchard locker registration"
+    main.persist_paragraphs([
+        Paragraph(id="01", source="", section="", raw_text=answer),
+        Paragraph(id="02", source="", section="", raw_text="Assistant: Recorded."),
+        Paragraph(id="03", source="", section="", raw_text=title),
+    ], trust_tier=4, source_hint="handoff")
+    main.add(_func("orchard-handoff", title, source_paragraphs=[persisted_paragraph_id("handoff", "03", title)]), SRC)
+    receipts = [Paragraph(id=str(i), source="", section="", raw_text=f"Orchard locker receipt {i}.") for i in range(135)]
+    other.persist_paragraphs(receipts, trust_tier=4, source_hint="receipts")
+    for receipt in receipts:
+        raw_id = persisted_paragraph_id("receipts", receipt.id, receipt.raw_text)
+        other.add(_func("orchard-" + receipt.id, receipt.raw_text, source_paragraphs=[raw_id]), SRC)
+    hits = main.search_session_evidence("What was the code for my Peregrine orchard's locker?", 5,
+                                        lambda row: not row["context_historical"], conversations_only=True)
+    assert hits and hits[0].summary == answer
+
+
+def test_production_reader_only_renders_dates_from_live_authorized_source_paragraphs(migration_dsn):
+    from memplex.context import ContextCandidate, retrieval_candidates
+    from memplex.models.paragraph import Paragraph, persisted_paragraph_id
+
+    config, role = _production_service_config(migration_dsn)
+    config.embedding.model = "tfidf"
+    config.llm.provider = "rule-based"
+    config.sync.enabled = False
+    service = None
+    tenant = "dated-reports"
+    try:
+        service = MemplexService(config=config)
+        refs = {}
+        for who, session, stamp, value in [("alice", "old", "2025-02-01", "three"),
+                                            ("alice", "recent", "2025-03-10", "eight"),
+                                            ("bob", "recent", "2025-08-12", "twenty")]:
+            writer = _authorization(tenant=tenant, subject=who, session=session)
+            raw = f"User: I have spent {value} hours on my walnut bowl."
+            header = f"Session date: {stamp}"
+            src = who + session
+            service._store_for(writer).persist_paragraphs([
+                Paragraph(id="date", source="", section="", raw_text=header),
+                Paragraph(id="report", source="", section="", raw_text=raw),
+                Paragraph(id="ack", source="", section="", raw_text="Assistant: Recorded."),
+            ], trust_tier=4, source_hint=src, visibility="user")
+            refs[src] = persisted_paragraph_id(src, "date", header)
+        reader = _authorization(tenant=tenant, subject="alice", session="read")
+        query = "How many hours have I spent on my walnut bowl?"
+        hits = service.query(query, authorization=reader, top_k=2).results
+        assert {h.source_reported_at for h in hits} == {"2025-02-01", "2025-03-10"}
+        policy = {"authorization": reader, "runtime_filter": lambda _: True, "max_tokens": 1000}
+        candidates = retrieval_candidates(hits)
+        assembled = service.assemble_context((*candidates, ContextCandidate(refs["bobrecent"], "source_date")), **policy)
+        assert "2025-08-12" not in assembled.for_question(query, 1000).context
+        recent = _authorization(tenant=tenant, subject="alice", session="recent")
+        assert service._store_for(recent).delete_paragraph(refs["alicerecent"])
+        after = service.assemble_context(candidates, **policy).for_question(query, 1000)
+        assert "2025-03-10" not in after.context and "eight hours" in after.context
+        assert "2025-02-01" in after.context and set(after.memory_ids) == {h.func_id for h in hits}
+    finally:
+        if service is not None:
+            service.stop()
+        _drop_unprivileged_role(migration_dsn, role)
 
 
 def test_function_role_update_disabled_writer_clears_vector_for_enabled_reader(pg_dsn, pgvector_available):

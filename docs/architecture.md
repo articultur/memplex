@@ -187,6 +187,33 @@ authorization context and store, then builds a fresh pipeline per call from
 its **current** attributes — tests that monkeypatch `service._detect_scope`
 or `service._retriever` keep working unchanged.
 
+For count and list queries and captured dialogue, Lite and PostgreSQL rank
+visible, current sessions or source documents with BM25. They score candidate
+passages together so a term common across several sessions receives less weight.
+First-person questions give extra weight to explicit user statements. Quantity
+questions also favour statements containing the requested unit. Each
+returned passage carries its own durable ID and verbatim body. The query pipeline
+shares its budget with the other paths and rechecks the committed body and scope.
+Banks of ordinary short notes use the existing memory ranking for single facts.
+Earlier Lite rows use their first capture time as a document boundary. On
+PostgreSQL, legacy rows without a recorded session or document stand alone.
+PostgreSQL bounds body reads per request. In larger scopes the Function
+full-text index nominates sources. The reader shares the available slots
+between these sources, alternating keyword matches and opening paragraphs
+from the same owner, workspace, agent and capture.
+Text transcripts with both speakers and an explicit authenticated host session
+use the live capture identity for their raw source keys and Function headings.
+Replaying a session resolves its existing records. A later session with the
+same headings can persist its own source without rewriting the earlier writer.
+
+For questions about time or current state, a dated transcript can contribute
+its header as a separate source reference. The query and context assembly each
+verify the header's current visibility and its association with the passage.
+Unknown and conflicting dates stay unspecified. Observation capture times and
+factual-capture reference dates can also be displayed. The model-facing view
+shows report dates outside the quoted memories and budgets any guidance about
+cumulative values. The prefetch cache stores IDs and source types only.
+
 `service.assemble_context()` resolves candidate IDs through the scoped committed
 reader and the canonical authorization gate, including current source lineage.
 The request-local iterative evaluator memoizes completed ACL verdicts and failure

@@ -128,6 +128,14 @@ it removes only the Memplex-owned keys.
 
 ## Verify
 
+If you installed with the public npm release, use its managed CLI in this shell:
+
+```bash
+export PATH="${MEMPLEX_VENV_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/memplex/agent-venv}/bin:$PATH"
+```
+
+Set `MEMPLEX_VENV_DIR` first if you chose a custom directory with `--venv-dir`.
+
 任何主机/宿主升级（含插件、包、配置漂移）后需重新执行 host matrix 与健康检查：
 
 - `memplex --output json doctor --agent <agent>`

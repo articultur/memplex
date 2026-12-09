@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import islice
 from threading import Lock
@@ -27,6 +27,13 @@ from memplex.models import (
     SearchResult,
     SourceType,
 )
+from memplex.retrieval.session_evidence import (
+    canonical_report_date,
+    needs_source_dates,
+    reading_guidance,
+    report_source_key,
+    transcript_header_date,
+)
 from memplex.temporal import is_valid_at
 
 # Matches the existing model-facing retrieval candidate ceiling without a
@@ -39,7 +46,14 @@ class ContextCandidate:
     """A source reference, never a cached text or authorization copy."""
 
     memory_id: str
-    origin: Literal["hot", "retrieval"]
+    origin: Literal["hot", "retrieval", "source_date"]
+
+
+def retrieval_candidates(results: Sequence[SearchResult]) -> tuple[ContextCandidate, ...]:
+    """Keep body and date references separate; neither caches rendered data."""
+    primary = [ContextCandidate(hit.func_id, "retrieval") for hit in results]
+    dates = dict.fromkeys(hit.report_date_reference for hit in results if hit.report_date_reference)
+    return (*primary, *(ContextCandidate(ref, "source_date") for ref in dates))
 
 
 @dataclass(frozen=True)
@@ -63,7 +77,7 @@ def _valid_cached_candidates(value: Any) -> bool:
             type(candidate) is ContextCandidate
             and type(candidate.memory_id) is str
             and type(candidate.origin) is str
-            and candidate.origin in {"hot", "retrieval"}
+            and candidate.origin in {"hot", "retrieval", "source_date"}
             for candidate in value
         )
     )
@@ -123,6 +137,7 @@ class ContextFragment:
     source_type: Any
     context: str
     tokens_used: int
+    source_reported_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +150,46 @@ class ContextAssembly:
     truncated: bool
     dropped: Mapping[str, int]
     fragments: tuple[ContextFragment, ...] = ()
+    evidence_guidance: str = ""
+
+    def for_question(self, query: str, max_tokens: int) -> ContextAssembly:
+        """Render source dates and reading guidance within the remaining budget."""
+        if max_tokens < 0:
+            raise ValueError("max_tokens must be non-negative")
+        if self.tokens_used > max_tokens:
+            kept: list[ContextFragment] = []
+            body = ""
+            for fragment in self.fragments:
+                proposed = f"{body}\n\n{fragment.context}" if body else fragment.context
+                if estimate_context_tokens(proposed) <= max_tokens:
+                    kept.append(fragment)
+                    body = proposed
+            drops = Counter(self.dropped)
+            removed = len(self.fragments) - len(kept)
+            if removed:
+                drops["budget"] += removed
+            bounded = replace(self, context=body, memory_ids=tuple(f.memory_id for f in kept), fragments=tuple(kept),
+                              tokens_used=estimate_context_tokens(body), truncated=self.truncated or bool(removed),
+                              dropped=MappingProxyType(dict(drops)), evidence_guidance="")
+            return bounded.for_question(query, max_tokens)
+        if not self.fragments:
+            return self
+        plain = "\n\n".join(f.context for f in self.fragments)
+        if not needs_source_dates(query):
+            return (replace(self, context=plain, tokens_used=estimate_context_tokens(plain), evidence_guidance="")
+                    if self.context != plain else self)
+        dates = {f.source_reported_at for f in self.fragments if f.source_reported_at}
+        note = reading_guidance(query) if len(dates) > 1 else ""
+        dated = "\n\n".join(
+            f"[Source reported {f.source_reported_at}]\n{f.context}" if f.source_reported_at else f.context
+            for f in self.fragments
+        )
+        for guidance, memories in ((note, dated), ("", dated), (note, plain), ("", plain)):
+            rendered = f"{guidance}\n\n{memories}" if guidance else memories
+            tokens = estimate_context_tokens(rendered)
+            if tokens <= max_tokens:
+                return replace(self, context=rendered, tokens_used=tokens, evidence_guidance=guidance)
+        return self
 
 
 def estimate_context_tokens(text: str) -> int:
@@ -194,6 +249,8 @@ def _candidate_ids(
     ids: list[str] = []
     seen: set[str] = set()
     for candidate in candidates:
+        if candidate.origin == "source_date":
+            continue
         memory_id = candidate.memory_id
         if memory_id in seen:
             dropped["duplicate"] += 1
@@ -203,6 +260,31 @@ def _candidate_ids(
             seen.add(memory_id)
             ids.append(memory_id)
     return ids
+
+
+def _reported_at(node: Any, source_dates: Mapping[tuple, set[str]]) -> str | None:
+    if isinstance(node, Observation):
+        return canonical_report_date(node.observed_at)
+    if isinstance(node, Fact) and (node.provenance or {}).get("extraction") == "factual_capture_v1":
+        return canonical_report_date(node.provenance.get("reference_datetime"))
+    if getattr(node, "memory_type", "") == "paragraph" and source_dates:
+        key = report_source_key(node.to_dict())
+        stamps = source_dates.get(key, set()) if key is not None else set()
+        return next(iter(stamps)) if len(stamps) == 1 else None
+    return None
+
+
+def _current_source_dates(refs: Sequence[str], nodes: Mapping[str, Any], *, allow: Callable[[Any], bool],
+                          now: datetime, lookup: _SnapshotLookup, risk_registry: InjectionRiskRegistry | None) -> dict[tuple, set[str]]:
+    dates: dict[tuple, set[str]] = {}
+    for ref in refs:
+        node = nodes.get(ref)
+        if node is None or getattr(node, "memory_type", "") != "paragraph":
+            continue
+        fragment, _ = _current_fragment(ref, node, allow=allow, now=now, lookup=lookup, risk_registry=risk_registry)
+        if fragment is not None and (stamp := transcript_header_date(node.raw_text)) and (key := report_source_key(node.to_dict())):
+            dates.setdefault(key, set()).add(stamp)
+    return dates
 
 
 def _current_fragment(
@@ -286,8 +368,11 @@ def assemble_context(
         raise ValueError("max_tokens must be non-negative")
     dropped: Counter[str] = Counter()
     ids = _candidate_ids(candidates, dropped)
-    nodes = dict(resolve(ids)) if ids else {}
+    refs = dict.fromkeys(c.memory_id for c in islice(candidates, MAX_CONTEXT_CANDIDATES) if c.origin == "source_date")
+    read_ids = list(islice(dict.fromkeys([*ids, *refs]), MAX_CONTEXT_CANDIDATES))
+    nodes = dict(resolve(read_ids)) if ids else {}
     lookup = _SnapshotLookup(nodes)
+    dates = _current_source_dates(tuple(refs), nodes, allow=allow, now=now, lookup=lookup, risk_registry=risk_registry)
     context = ""
     visible: list[str] = []
     fragments: list[ContextFragment] = []
@@ -305,7 +390,8 @@ def assemble_context(
             continue
         context = proposed
         visible.append(memory_id)
-        fragments.append(fragment)
+        stamp = _reported_at(nodes[memory_id], dates)
+        fragments.append(replace(fragment, source_reported_at=stamp) if stamp else fragment)
     return ContextAssembly(
         context=context, memory_ids=tuple(visible),
         tokens_used=estimate_context_tokens(context),
@@ -315,7 +401,7 @@ def assemble_context(
 
 
 def project_context_results(
-    result: QueryResult, assembled: ContextAssembly, *, selected_top_k: int,
+    result: QueryResult, assembled: ContextAssembly, *, selected_top_k: int, query: str = "",
 ) -> QueryResult:
     """Replace ranked bodies/metadata with accepted fragments, retaining scores."""
     scores: dict[str, float] = {}
@@ -326,10 +412,12 @@ def project_context_results(
             func_id=item.memory_id, name=item.name, domain=item.domain,
             relevance_score=scores[item.memory_id], summary=item.context,
             source_type=item.source_type, token_estimate=item.tokens_used,
+            source_reported_at=item.source_reported_at,
         )
         for item in assembled.fragments
     ]
     result.tokens_used = assembled.tokens_used
+    result.evidence_guidance = assembled.for_question(query, result.max_tokens).evidence_guidance
     result.truncated = result.truncated or assembled.truncated
     redact_context_explanation(result, selected_top_k=selected_top_k)
     return result

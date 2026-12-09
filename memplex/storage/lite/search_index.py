@@ -7,20 +7,36 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from hashlib import sha1
 from pathlib import Path
+from typing import TypeVar
 
-from memplex.models import Function
+from memplex.auth import LOCAL_DEVELOPMENT_SUBJECT_ID
+from memplex.models import Function, SearchResult, SourceType
+from memplex.retrieval.session_evidence import (
+    asks_about_user,
+    collection_subject,
+    conversation_subject,
+    has_dialogue_texts,
+    needs_source_dates,
+    quantity_report_weight,
+    report_date_reference,
+    requested_quantity,
+    starts_with_user_turn,
+)
 
 _TOKEN_RE = re.compile(r"[a-z0-9_./:-]+|[\u4e00-\u9fff]+", re.IGNORECASE)
+_IDENTIFIER_PARTS = re.compile(r"[_\-./:]+")
 _BM25_K1 = 1.5
 _BM25_B = 0.75
 _MAX_SQLITE_QUERY_TERMS = 64
 # bm25() ranks differing by less than this are treated as tied, so identical
 # documents share one positional weight instead of decaying by row order.
 _BM25_TIE_EPSILON = 1e-9
+_Key = TypeVar("_Key")
+_Document = TypeVar("_Document")
 
 
 def _fts_field_weights() -> tuple[float, float, float] | None:
@@ -46,21 +62,16 @@ def _tokenize_search_text(text: str) -> list[str]:
         part = match.group(0)
         tokens.append(part)
 
-        # CJK text often has no whitespace; add char n-grams for recall.
-        if any("\u4e00" <= ch <= "\u9fff" for ch in part):
-            chars = [ch for ch in part if "\u4e00" <= ch <= "\u9fff"]
-            tokens.extend(chars)
+        # The two token patterns are disjoint. A CJK match contains only
+        # ideographs, so its first character identifies the whole run.
+        if "\u4e00" <= part[0] <= "\u9fff":
+            tokens.extend(part)
             for size in (2, 3):
-                tokens.extend(
-                    "".join(chars[i : i + size]) for i in range(max(len(chars) - size + 1, 0))
-                )
-            continue
+                tokens.extend(part[i : i + size] for i in range(len(part) - size + 1))
+        elif not part.isalnum():
+            tokens.extend(piece for piece in _IDENTIFIER_PARTS.split(part) if piece)
 
-        # Code identifiers and kebab/snake/path fragments benefit from pieces.
-        if any(sep in part for sep in ("_", "-", "/", ".", ":")):
-            tokens.extend(filter(None, re.split(r"[_\-./:]+", part)))
-
-    return [token for token in tokens if token]
+    return tokens
 
 
 def _character_ngrams(text: str, size: int = 3) -> set[str]:
@@ -346,18 +357,19 @@ class SQLiteFTSIndex:
 def local_bm25_search(
     *,
     text: str,
-    functions: dict[str, Function],
-    text_factory: Callable[[Function], str],
+    functions: Mapping[_Key, _Document],
+    text_factory: Callable[[_Document], str],
     top_k: int,
-) -> list[tuple[Function, str, float]]:
-    """Rank functions with pure-Python BM25 plus phrase and trigram boosts."""
+    bm25_only: bool = False,
+) -> list[tuple[_Document, str, float]]:
+    """Rank documents with BM25 and optional phrase and trigram boosts."""
     query_terms = _tokenize_search_text(text)
     query_term_counts = Counter(query_terms)
-    query_ngrams = _character_ngrams(text)
+    query_ngrams = set() if bm25_only else _character_ngrams(text)
     if not query_terms and not query_ngrams:
         return []
 
-    documents: list[tuple[Function, str, Counter[str], int, set[str]]] = []
+    documents: list[tuple[_Document, str, Counter[str], int, set[str]]] = []
     document_frequency: Counter[str] = Counter()
     for func in functions.values():
         func_text = text_factory(func)
@@ -369,7 +381,7 @@ def local_bm25_search(
                 func_text,
                 term_counts,
                 max(len(func_terms), 1),
-                _character_ngrams(func_text),
+                _character_ngrams(func_text) if query_ngrams else set(),
             )
         )
         for term in query_term_counts:
@@ -382,7 +394,7 @@ def local_bm25_search(
     doc_count = len(documents)
     avg_doc_len = sum(doc_len for _, _, _, doc_len, _ in documents) / doc_count
     query_lower = text.lower()
-    raw_scores: list[tuple[float, Function, str]] = []
+    raw_scores: list[tuple[float, _Document, str]] = []
 
     for func, func_text, term_counts, doc_len, doc_ngrams in documents:
         bm25 = 0.0
@@ -397,7 +409,7 @@ def local_bm25_search(
 
         phrase_boost = 0.0
         func_lower = func_text.lower()
-        if query_lower and query_lower in func_lower:
+        if not bm25_only and query_lower and query_lower in func_lower:
             phrase_boost = 1.0
 
         ngram_overlap = 0.0
@@ -410,3 +422,70 @@ def local_bm25_search(
 
     raw_scores.sort(key=lambda x: (x[0], _recency_tiebreak(getattr(x[1], "updated_at", None))), reverse=True)
     return [(func, func_text, score) for score, func, func_text in raw_scores[:top_k]]
+
+
+def has_dialogue(rows: Iterable[dict]) -> bool:
+    """Recognize captured exchanges without relying on a host or import format."""
+    return has_dialogue_texts(row["raw_text"] for row in rows)
+
+
+def _source_group(row: dict) -> tuple:
+    provenance = row.get("provenance") or {}
+    session = row.get("origin_session")
+    if session and session != LOCAL_DEVELOPMENT_SUBJECT_ID:
+        unit = ("session", session)
+    elif provenance.get("source_document_id"):
+        unit = ("document", provenance["source_document_id"])
+    else:
+        unit = ("capture", row.get("created_at") or row["id"])
+    return (row.get("tenant_id"), row.get("workspace_id"), row.get("owner_subject_id"),
+            provenance.get("agent_id"), *unit)
+
+
+def rank_session_passages(text: str, rows: Iterable[dict], limit: int, *, conversations_only: bool) -> list[SearchResult]:
+    """Rank committed source documents, then select evidence using corpus-wide passage weights.
+
+    Identity, visibility and validity are established by the caller. A passage
+    retains its own ID and full verbatim body even when its source ranked first.
+    """
+    groups: dict[tuple, dict[str, dict]] = {}
+    for row in rows:
+        groups.setdefault(_source_group(row), {})[row["id"]] = row
+    if len(groups) < 2 and not conversations_only:
+        return []
+    topic = collection_subject(text) or conversation_subject(text)
+    selected = local_bm25_search(text=topic, functions=groups, top_k=limit, bm25_only=True,
+                                 text_factory=lambda group: "\n".join(row["raw_text"] for row in group.values()))
+    if conversations_only and not any(has_dialogue(group.values()) for group, _, _ in selected):
+        return []
+    candidates = {pid: row for group, _, _ in selected for pid, row in group.items()}
+    ranked = local_bm25_search(text=topic, functions=candidates, top_k=len(candidates), bm25_only=True,
+                               text_factory=lambda row: row["raw_text"])
+    user_question = asks_about_user(text)
+    quantity = requested_quantity(text)
+    if user_question or quantity is not None:
+        def passage_score(item: tuple[dict, str, float]) -> float:
+            _, body, score = item
+            if user_question and starts_with_user_turn(body):
+                score *= 1.4
+            return score * quantity_report_weight(body, quantity) if quantity is not None else score
+
+        ranked.sort(key=passage_score, reverse=True)
+    best: dict[tuple, tuple[dict, str]] = {}
+    for row, body, _ in ranked:
+        best.setdefault(_source_group(row), (row, body))
+    hits = []
+    dated_query = needs_source_dates(text)
+    for group, _, score in selected:
+        key = _source_group(next(iter(group.values())))
+        if key not in best:
+            continue
+        row, body = best[key]
+        hits.append(SearchResult(
+            func_id=row["id"], name=body[:50], domain="", summary=body,
+            relevance_score=score / (score + 1.0), origin=row.get("origin_session") or "",
+            source_type=SourceType.WIKI, trust_tier=row.get("trust_tier", 3),
+            created_at=row.get("created_at"), updated_at=row.get("created_at"),
+            report_date_reference=report_date_reference(group.values()) if dated_query else None,
+        ))
+    return hits

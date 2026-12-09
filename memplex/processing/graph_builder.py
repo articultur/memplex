@@ -17,7 +17,9 @@ Usage::
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timezone
+from functools import cache
 from typing import TYPE_CHECKING, Any, Optional
 
 _NO_FINGERPRINT: Any = object()  # stores without a pair fingerprint never match this
@@ -72,6 +74,8 @@ class GraphBuilder:
         self,
         func: Function,
         existing_graph: GraphData | None = None,
+        *,
+        resolve_name: Callable[[str], str | None] | None = None,
     ) -> list[GraphEdge]:
         """Detect and return edges for a single Function.
 
@@ -85,6 +89,7 @@ class GraphBuilder:
             computed from scratch.
         """
         validate_domain(func.domain)
+        resolve_name = resolve_name or self._resolve_by_name
         edges: list[GraphEdge] = []
         existing_set = self._edge_set(existing_graph)
         # Batch-local nodes join the conflict scan through the same
@@ -103,7 +108,7 @@ class GraphBuilder:
                     evidence=[f"cross_reference from {func.name}"],
                 )
             elif target_name:
-                resolved = self._resolve_by_name(target_name)
+                resolved = resolve_name(target_name)
                 if resolved:
                     edge = self._make_edge(
                         source=func.id,
@@ -236,10 +241,13 @@ class GraphBuilder:
         """
         all_edges: list[GraphEdge] = []
         accumulated_graph = GraphData(nodes=[], edges=[])
+        # Every Function may carry the same document references. Reuse
+        # their lookups for this build only, including names not found.
+        resolve_name = cache(self._resolve_by_name)
 
         for func in funcs:
             accumulated_graph.nodes.append(func)
-            new_edges = self.process(func, accumulated_graph)
+            new_edges = self.process(func, accumulated_graph, resolve_name=resolve_name)
             all_edges.extend(new_edges)
             accumulated_graph.edges.extend(new_edges)
 

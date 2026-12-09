@@ -41,6 +41,21 @@ logger = logging.getLogger(__name__)
 _RELATION_EDGE_TYPES = ["REFERENCES", "DEPENDS_ON", "IMPLEMENTS", "ASSOCIATED_WITH"]
 
 
+def paragraph_matches_namespace(
+    row: dict, filters: list[dict[str, str | None]],
+) -> bool:
+    namespace = row.get("namespace")
+    if not isinstance(namespace, dict) or not namespace:
+        return False
+    projection = dict(namespace)
+    owner = row.get("owner_subject_id") or row.get("owner_subject")
+    projection.setdefault("memplex_user_id", owner)
+    projection.setdefault("memplex_subject_id", owner)
+    if row.get("workspace_id"):
+        projection.setdefault("memplex_workspace_id", row["workspace_id"])
+    return any(all(projection.get(key) == value for key, value in branch.items()) for branch in filters)
+
+
 class MultiPathRetriever:
     """Run the three retrieval paths and merge their results.
 
@@ -377,20 +392,7 @@ class MultiPathRetriever:
                     # compatibility context still reads them via plain
                     # service.query, which applies no runtime filter.
                     para = self._get_paragraph_row(result.func_id)
-                    if para is None:
-                        continue
-                    namespace = para.get("namespace")
-                    if not isinstance(namespace, dict) or not namespace:
-                        continue
-                    projection = dict(namespace)
-                    owner = para.get("owner_subject_id") or para.get("owner_subject")
-                    projection.setdefault("memplex_user_id", owner)
-                    projection.setdefault("memplex_subject_id", owner)
-                    if para.get("workspace_id"):
-                        projection.setdefault(
-                            "memplex_workspace_id", para.get("workspace_id")
-                        )
-                    if matches(projection):
+                    if para is not None and paragraph_matches_namespace(para, filters):
                         filtered.append(result)
                     continue
                 projection = dict(getattr(typed, "namespace", {}) or {})

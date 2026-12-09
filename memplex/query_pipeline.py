@@ -19,15 +19,25 @@ import logging
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from datetime import UTC, datetime, timezone
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from memplex.auth import LOCAL_DEVELOPMENT_SUBJECT_ID
+from memplex.authorization import _RawParagraphView
+from memplex.factual_lineage import source_is_current
 from memplex.llm.injection_guard import drop_injection_suspected
-from memplex.models import QueryResult, QueryScope, SearchResult
+from memplex.models import Fact, Preference, QueryResult, QueryScope, SearchResult
 from memplex.query_explainer import build_query_explanation
-from memplex.retrieval.multi_path import MultiPathRetriever
+from memplex.retrieval.multi_path import MultiPathRetriever, paragraph_matches_namespace
 from memplex.retrieval.reranker import Reranker
+from memplex.retrieval.session_evidence import (
+    collection_subject,
+    conversation_subject,
+    session_coverage,
+    verified_report_date,
+)
 
 if TYPE_CHECKING:
     from memplex.auth import AuthorizationContext
@@ -170,8 +180,13 @@ class QueryPipeline:
             max(int(top_k) * retrieval_config.retrieval_budget_multiplier, int(top_k), 0),
             retrieval_config.max_retrieval_budget,
         )
+        subject = collection_subject(text)
+        eligible = partial(self._eligible_session_row, context=context, namespace_filter=namespace_filter)
+        session_hits, session_budget = self._search_sessions(
+            text, subject, min(top_k, candidate_budget // 2), owner, eligible, trace,
+        )
         all_results = self._parallel_scope_search(
-            retriever, text, scope, candidate_budget, query_vector, trace
+            retriever, subject or text, scope, candidate_budget - session_budget, query_vector, trace
         )
         if sub_queries:
             all_results = self._orchestrated_fanout(
@@ -285,6 +300,7 @@ class QueryPipeline:
                     }
                 )
 
+        results = self._select_session_evidence(subject, results, session_hits, eligible, context)
         results = results[:top_k]
         if trace is not None:
             trace["stages"].append(
@@ -342,6 +358,79 @@ class QueryPipeline:
             truncated=truncated,
             explanation=build_query_explanation(trace),
         )
+
+    def _eligible_session_row(self, row: dict, *, context: AuthorizationContext, namespace_filter: Any) -> bool:
+        node = _RawParagraphView(row)
+        if (not self._auth.is_node_visible(node, context) or self._injection_risks.contains(node.id)
+                or not source_is_current(node) or row.get("premise_superseded")
+                or row.get("consolidated_into") or node.trust_tier < 3):
+            return False
+        filters = [namespace_filter] if isinstance(namespace_filter, dict) else namespace_filter
+        return not filters or paragraph_matches_namespace(row, filters)
+
+    def _search_sessions(
+        self, query: str, subject: str, limit: int, owner: str | None, eligible: Callable[[dict], bool],
+        trace: dict[str, Any] | None,
+    ) -> tuple[list[SearchResult], int]:
+        search = getattr(self._store, "search_session_evidence", None)
+        # The raw view has no owner field. An explicit owner filter uses the
+        # existing owner-checked typed candidates on every backend.
+        topic = subject or conversation_subject(query)
+        if not topic or not callable(search) or limit <= 0 or owner is not None:
+            return [], 0
+        try:
+            candidates = search(query, limit, eligible) if subject else search(query, limit, eligible, conversations_only=True)
+            hits = list(candidates)[:limit]
+        except Exception:
+            logger.warning("Session evidence search unavailable", exc_info=True)
+            hits = []
+        if trace is not None and (subject or hits):
+            trace["stages"].append({"stage": "session_search", "status": "ok" if hits else "empty",
+                                    "candidate_budget": len(hits), "candidates": len(hits)})
+        return hits, len(hits)
+
+    def _select_session_evidence(
+        self, subject: str, ranked: list[SearchResult], hits: list[SearchResult],
+        eligible: Callable[[dict], bool], context: AuthorizationContext,
+    ) -> list[SearchResult]:
+        if not subject and not hits:
+            return ranked
+        session_ids = {hit.func_id for hit in hits}
+        read = getattr(self._store, "read_context_nodes", None)
+        if not callable(read):
+            return [hit for hit in ranked if hit.func_id not in session_ids]
+        try:
+            refs = [hit.report_date_reference for hit in hits if hit.report_date_reference]
+            rows = read([hit.func_id for hit in (*hits, *ranked)] + refs)
+        except Exception:
+            logger.warning("Current session evidence unavailable", exc_info=True)
+            return [hit for hit in ranked if hit.func_id not in session_ids]
+        heads = [current_hit for hit in hits if (current_hit := _current_session_hit(hit, rows, eligible)) is not None]
+        current = []
+        sessions = {}
+        for hit in ranked:
+            node = rows.get(hit.func_id)
+            if isinstance(node, dict):
+                if node.get("premise_superseded") or node.get("raw_text") != hit.summary:
+                    continue
+                node = _RawParagraphView(node)
+            if (node is None or hit.func_id in session_ids or node.id != hit.func_id
+                    or not self._auth.is_node_visible(node, context) or not source_is_current(node)
+                    or (node.namespace or {}).get("premise_superseded")):
+                continue
+            origin = node.origin_session
+            if origin and origin != LOCAL_DEVELOPMENT_SUBJECT_ID and node.trust_tier >= 3:
+                sessions[hit.func_id] = (node.tenant_id, node.workspace_id, node.owner_subject_id,
+                                         (node.provenance or {}).get("agent_id"), origin)
+                hit = replace(hit, origin=origin)
+            current.append(hit)
+        primary = rows.get(current[0].func_id) if not subject and current else None
+        if isinstance(primary, (Fact, Preference)) and (
+            not primary.source_paragraphs or (primary.provenance or {}).get("extraction") == "factual_capture_v1"
+        ):
+            # Keep the top independent assertion or verified factual capture in a mixed bank.
+            return [current[0], *heads, *session_coverage(current[1:], sessions)]
+        return heads + session_coverage(current, sessions)
 
     def _orchestrated_fanout(
         self,
@@ -565,3 +654,16 @@ class QueryPipeline:
             if getattr(node, "owner", None) == owner:
                 kept.append(r)
         return kept
+
+
+def _current_session_hit(hit: SearchResult, rows: dict, eligible: Callable[[dict], bool]) -> SearchResult | None:
+    row = rows.get(hit.func_id)
+    if not isinstance(row, dict) or row.get("id") != hit.func_id or row.get("raw_text") != hit.summary or not eligible(row):
+        return None
+    if not hit.report_date_reference:
+        return replace(hit, source_reported_at=None) if hit.source_reported_at is not None else hit
+    witness = rows.get(hit.report_date_reference)
+    stamp = None
+    if isinstance(witness, dict) and witness.get("id") == hit.report_date_reference and eligible(witness):
+        stamp = verified_report_date(row, witness)
+    return replace(hit, report_date_reference=hit.report_date_reference if stamp else None, source_reported_at=stamp)

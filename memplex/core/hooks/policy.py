@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 from datetime import UTC, datetime, timezone
 from typing import Any, Optional
@@ -27,6 +28,24 @@ FIELD_LIMIT = 200
 
 # Truncation ceiling for a whole narrative line.
 NARRATIVE_LIMIT = 300
+
+
+_CAPTURE_REQUEST = re.compile(
+    r"^\s*(?:(?:please\s+)?(?:remember|record|save|store|log|note|keep)\s+"
+    r"(?:that\b|this\b|the following\b|(?:my|our|the) new\b)|"
+    r"(?:请|帮我|请帮我)?(?:记住|记下|记录下?|保存)(?:这|以下|我现在|我们现在))",
+    re.IGNORECASE,
+)
+_ALSO_REQUESTS_RECALL = re.compile(
+    r"[?？]|\b(?:recall|retrieve|compare|contrast|remind|look up|from (?:our |my )?"
+    r"(?:last|previous)|tell me (?:what|which|when|how))\b|上次|之前|回忆|对比|比较|查一下",
+    re.IGNORECASE,
+)
+
+
+def is_capture_only_prompt(prompt: str) -> bool:
+    """An explicit request to store new information needs no recalled answer."""
+    return bool(_CAPTURE_REQUEST.search(prompt) and not _ALSO_REQUESTS_RECALL.search(prompt))
 
 
 def hash_event_payload(payload: dict) -> str:

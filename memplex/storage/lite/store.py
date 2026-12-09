@@ -32,7 +32,7 @@ from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Any, Final, cast
 
-from memplex.auth import AuthorizationContext, bind_node_identity
+from memplex.auth import LOCAL_DEVELOPMENT_SUBJECT_ID, AuthorizationContext, bind_node_identity
 from memplex.backup import (
     BackupArtifactWriter,
     BackupConfigurationError,
@@ -75,7 +75,12 @@ from memplex.storage._messages import (
 from memplex.storage.changelog import ChangelogStore
 from memplex.storage.lite import durability as durability_module
 from memplex.storage.lite.durability import LiteDurability, LitePair, LiteStorageIntegrityError
-from memplex.storage.lite.search_index import SQLiteFTSIndex, local_bm25_search
+from memplex.storage.lite.search_index import (
+    SQLiteFTSIndex,
+    has_dialogue,
+    local_bm25_search,
+    rank_session_passages,
+)
 from memplex.storage.lite.sqlite_v2 import SQLiteAuthorityError
 from memplex.storage.lite.vector_index import VectorSearchIndex
 from memplex.sync_protocol import (
@@ -1320,8 +1325,12 @@ class LiteMemoryStore:
             merged_namespace["memplex_source_agent"] = source_agent
         if merged_namespace:
             identity["namespace"] = merged_namespace
+        # A plain write can lack a host session ID. Its ordered paragraphs
+        # still form one source document, including after replay or restart.
+        from memplex.models.paragraph import persisted_paragraph_id, source_document_id
+
+        identity["provenance"] = {**identity.get("provenance", {}), "source_document_id": source_document_id(source_hint, paragraphs)}
         now = datetime.now(UTC).isoformat()
-        from memplex.models.paragraph import persisted_paragraph_id
 
         touched_ids: list[str] = []
         for para in paragraphs:
@@ -2561,6 +2570,38 @@ class LiteMemoryStore:
 
     # ── Persistence ─────────────────────────────────────────────────
 
+    @_with_writer_lock
+    def add_typed_batch(self, nodes: Sequence[Fact | Preference]) -> bool:
+        """Commit a document's typed upserts together under the writer lock.
+
+        False permits the caller's existing per-row, best-effort path.
+        Only failures before the durable decision may take that fallback.
+        """
+        if self._commit_defer_depth or not nodes:
+            return False
+        self._reload_for_mutation()
+        staged = False
+        self._commit_defer_depth += 1
+        try:
+            for node in nodes:
+                _validate_node_for_read(node)
+                if isinstance(node, Fact):
+                    _validate_raw_fact(node.to_dict(), legacy=False)
+                    self.add_fact(node)
+                else:
+                    _validate_raw_preference(node.to_dict(), legacy=False)
+                    self.add_preference(node)
+            staged = True
+        except Exception:
+            logger.debug("typed batch staging failed", exc_info=True)
+            return False
+        finally:
+            self._commit_defer_depth -= 1
+            if not staged:
+                self._reload_for_mutation(force=True)
+        self._commit_current_state()
+        return True
+
     @contextmanager
     def deferred_commit(self) -> Iterator[None]:
         """Batch many mutators into one durable pair.
@@ -3430,6 +3471,23 @@ class LiteMemoryStore:
                 ),
             )
         return results
+
+    @_with_writer_lock
+    def search_session_evidence(
+        self, text: str, top_k: int, eligible: Callable[[dict[str, Any]], bool], *, conversations_only: bool = False,
+    ) -> list[SearchResult]:
+        """Rank eligible captures as documents and return one supporting passage from each."""
+        if (top_k < 1 or self._commit_defer_depth or self._paragraph_fusion_mode() == "off"
+                or os.environ.get("MEMPLEX_RAW_PARAGRAPH_LAYER", "1") == "0"):
+            return []
+        self._refresh_for_read()
+        if conversations_only and not has_dialogue(self._paragraphs.values()):
+            return []
+        historical = self._historical_source_paragraphs()
+        rows = (row for pid, row in self._paragraphs.items()
+                if pid not in historical and not row.get("premise_superseded") and not row.get("consolidated_into")
+                and row.get("trust_tier", 3) >= 3 and eligible(row))
+        return rank_session_passages(text, rows, top_k, conversations_only=conversations_only)
 
     def _search_facts_preferences(self, text: str, top_k: int) -> list[SearchResult]:
         """Pure-Python BM25 over Fact/Preference content (no sidecar index).

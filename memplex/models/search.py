@@ -35,6 +35,10 @@ class SearchResult:
     # lite fusion applies a configurable penalty to low-trust tiers so
     # external content cannot out-rank the user's own history.
     trust_tier: int = 3
+    # A transcript date has its own committed source. Model-facing readers
+    # revalidate that reference alongside the passage before rendering it.
+    report_date_reference: str | None = None
+    source_reported_at: str | None = None
 
 
 @dataclass
@@ -57,3 +61,4 @@ class QueryResult:
     max_tokens: int = 0
     truncated: bool = False
     explanation: dict[str, Any] | None = None
+    evidence_guidance: str = ""

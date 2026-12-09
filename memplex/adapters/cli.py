@@ -242,7 +242,7 @@ def _result_to_dict(result: Any) -> dict:
 def cmd_query(args: argparse.Namespace) -> int:
     """Execute current model recall with the CLI's trusted authorization."""
     from memplex.adapters._shared import MAX_MODEL_SEARCH_CANDIDATES, MAX_MODEL_TOKEN_BUDGET
-    from memplex.context import ContextCandidate, project_context_results
+    from memplex.context import project_context_results, retrieval_candidates
     raw_service, svc = _make_authorized_service(getattr(args, "config", None))
     try:
         budget = min(MAX_MODEL_TOKEN_BUDGET, max(0, int(getattr(args, "max_tokens", 4000))))
@@ -256,12 +256,12 @@ def cmd_query(args: argparse.Namespace) -> int:
         )
 
         assembled = svc.assemble_context(
-            tuple(ContextCandidate(item.func_id, "retrieval") for item in result.results),
+            retrieval_candidates(result.results),
             runtime_filter=lambda _node: True, max_tokens=budget,
         )
         result.max_tokens = budget
         result = project_context_results(
-            result, assembled, selected_top_k=selected_top_k,
+            result, assembled, selected_top_k=selected_top_k, query=args.text,
         )
         out = []
         for r in result.results:
@@ -272,6 +272,7 @@ def cmd_query(args: argparse.Namespace) -> int:
                     "relevance": round(r.relevance_score, 4),
                     "summary": r.summary,
                     "scope": r.domain,
+                    **({"source_reported_at": r.source_reported_at} if r.source_reported_at else {}),
                     # Complete accepted memory wrapper, excluding JSON/table metadata.
                     "est_tokens": r.token_estimate or (len(r.summary) // 4 + 1),
                 }
@@ -289,6 +290,8 @@ def cmd_query(args: argparse.Namespace) -> int:
         }
         if getattr(args, "explain", False):
             payload["explanation"] = result.explanation
+        if result.evidence_guidance:
+            payload["evidence_guidance"] = result.evidence_guidance
         if not out:
             payload["hint"] = (
                 "No memories found. Try 'memplex write --text \"...\"' to add "
@@ -1886,10 +1889,13 @@ def cmd_unsetup(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     """Build and return the top-level argument parser."""
+    from memplex.service import _package_version
+
     parser = argparse.ArgumentParser(
         prog="memplex",
         description="Memplex -- multi-agent memory system",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_package_version()}")
     parser.add_argument("--config", default=None, help="Path to config YAML file")
     parser.add_argument(
         "--output",

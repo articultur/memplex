@@ -281,12 +281,13 @@ def _user_id(data: dict[str, Any] | None = None) -> str:
     )
 
 
-def _init_runtime(session_id: str = "", data: dict[str, Any] | None = None):
+def _init_runtime(session_id: str = "", data: dict[str, Any] | None = None, *, service=None):
     """Initialize the shared agent runtime for Claude Code hooks."""
     _ensure_memplex_importable()
     from memplex.adapters.agent_runtime import AgentMemoryRuntime
 
     return AgentMemoryRuntime(
+        service=service,
         agent="claude-code",
         user_id=_user_id(data),
         session_id=session_id or _session_id(data=data),
@@ -453,6 +454,56 @@ def _session_start_query(data: dict[str, Any] | None = None) -> str:
     return f"{project_name} project context conventions decisions"
 
 
+def _pending_turn_path(data: dict[str, Any]) -> Path | None:
+    """Pair host events only when Claude supplied a real session identity."""
+    session = _first_text(data, "session_id", "sessionId", "conversation_id")
+    if not session:
+        return None
+    identity = json.dumps([_user_id(data), _project_path(data), session], ensure_ascii=False)
+    key = hashlib.sha256(identity.encode()).hexdigest()
+    return _runtime_status_path().parent / ".memplex-turns" / f"{key}.json"
+
+
+def _remember_prompt(data: dict[str, Any], prompt: str) -> None:
+    from memplex.adapters.runtime_status import _runtime_status_lock, _write_json_atomic
+    from memplex.privacy import strip_private_tags
+
+    path = _pending_turn_path(data)
+    if path is None:
+        return
+    # A bounded set of lock files survives pending-turn removal between events.
+    with _runtime_status_lock(path.with_name(path.stem[:2]), exclusive=True):
+        clean = strip_private_tags(prompt).strip()
+        if clean:
+            _write_json_atomic(path, {"prompt": clean})
+        else:
+            path.unlink(missing_ok=True)
+
+
+def _capture_stop_turn(data: dict[str, Any], service) -> None:
+    from memplex.adapters.runtime_status import _runtime_status_lock
+    from memplex.privacy import strip_private_tags
+
+    assistant = _first_text(data, "last_assistant_message", "assistant_message")
+    path = _pending_turn_path(data)
+    if not assistant or path is None:
+        return
+    with _runtime_status_lock(path.with_name(path.stem[:2]), exclusive=True):
+        try:
+            pending = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        reply = strip_private_tags(assistant).strip()
+        if reply:
+            _init_runtime(data=data, service=service).after_response(
+                user_message=pending["prompt"],
+                assistant_message=reply,
+                metadata={"hook_event_name": "Stop"},
+            )
+        path.unlink()
+        _clear_runtime_status("capture")
+
+
 def cmd_session_start() -> None:
     """Load project context and inject relevant memories."""
     try:
@@ -460,8 +511,13 @@ def cmd_session_start() -> None:
         runtime = _init_runtime(data=data)
         recalled = runtime.before_prompt(_session_start_query(data))
         _clear_runtime_status("recall")
-        if recalled.context:
+        if recalled.context and (os.environ.get("MEMPLEX_SESSION_QUERY", "").strip()
+                                 or data.get("source") in {"resume", "compact"}):
             _print_contract("[Memplex Context]\n" + recalled.context)
+        elif recalled.context:
+            # A cold session has no task yet. The prompt hook will select
+            # the relevant records once the user supplies a subject.
+            _print_contract("[Memplex] Project memory is available for this session.")
         else:
             _print_contract("[Memplex] No memories yet for this project.")
     except Exception as e:  # noqa: BLE001 - broad catch with explicit fallback handling
@@ -485,6 +541,17 @@ def cmd_prompt_submit() -> None:
             _print_contract()
             sys.exit(0)
 
+        try:
+            _remember_prompt(data, prompt)
+        except Exception as exc:  # noqa: BLE001 - capture failure must not interrupt recall
+            _record_runtime_failure("capture", exc)
+
+        _ensure_memplex_importable()
+        from memplex.core.hooks.policy import is_capture_only_prompt
+
+        if is_capture_only_prompt(prompt):
+            _print_contract()
+            sys.exit(0)
         recalled = _init_runtime(data=data).before_prompt(prompt)
         _clear_runtime_status("recall")
         if recalled.context:
@@ -638,10 +705,14 @@ def cmd_mcp() -> None:
 
 
 def cmd_summarize() -> None:
-    """Session summary and compaction."""
+    """Capture the completed turn before running the existing compaction."""
     service = None
     try:
         service = _init_service()
+        try:
+            _capture_stop_turn(_read_stdin_json(), service)
+        except Exception as exc:  # noqa: BLE001 - preserve pending turn and run compaction
+            _record_runtime_failure("capture", exc)
         compaction = service.compact(scope=os.environ.get("MEMPLEX_COMPACTION_SCOPE", "project"))
         stats = service.stats()
         _clear_runtime_status("summarize")

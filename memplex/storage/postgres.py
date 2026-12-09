@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 import uuid
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
@@ -47,6 +49,7 @@ from hashlib import sha256
 from typing import Any, Optional
 
 from memplex.auth import (
+    LOCAL_DEVELOPMENT_SUBJECT_ID,
     AuthorizationContext,
     bind_node_identity,
     local_development_context,
@@ -177,6 +180,58 @@ def _acl_scope_sql(alias: str = "") -> str:
 _POSTGRES_SCOPE: ContextVar[AuthorizationContext | None] = ContextVar(
     "memplex_postgres_scope", default=None
 )
+
+
+def _context_paragraph_select() -> str:
+    """Project SQL identity and visible lineage in the same snapshot as the raw body."""
+    conditions = (
+        ("memplex_functions", "current_function", "current_function.data->'attributes'->>'memplex_role_updates'"),
+        ("memplex_facts", "old_fact", "old_fact.data->>'invalid_at'"),
+        ("memplex_preferences", "old_preference", "old_preference.data->>'invalid_at'"),
+    )
+    historical = " OR ".join(
+        f"EXISTS (SELECT 1 FROM {table} {alias} WHERE {_acl_scope_sql(alias)} "
+        f"AND {alias}.tenant_id = memplex_paragraphs.tenant_id "
+        f"AND jsonb_typeof({alias}.data->'source_paragraphs') = 'array' "
+        f"AND {alias}.data->'source_paragraphs' ? memplex_paragraphs.id AND coalesce({reason}, '') <> '')"
+        for table, alias, reason in conditions
+    )
+    return ("SELECT id, data, tenant_id, owner_subject, workspace, visibility, source_agent, source_session, "
+            f"({historical}) AS context_historical FROM memplex_paragraphs WHERE "
+            + _acl_scope_sql("memplex_paragraphs"))
+
+
+def _context_paragraph_node(row: tuple | None, expected_id: str | None = None) -> dict[str, Any] | None:
+    if row is None or len(row) != 9:
+        return None
+    row_id, payload, tenant, owner, workspace, visibility, agent, session, historical = row
+    if type(historical) is not bool or not isinstance(row_id, str) or not row_id:
+        return None
+    if expected_id is not None and row_id != expected_id:
+        return None
+    if any(not isinstance(value, str) for value in (tenant, owner, workspace, visibility, agent, session)):
+        return None
+    if not tenant.strip() or not visibility.strip():
+        return None
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return None
+    if not isinstance(payload, dict):
+        return None
+    node = dict(payload)
+    # Identity and history come exclusively from SQL columns in the scoped statement.
+    node.update(
+        id=row_id, tenant_id=tenant, owner=owner, owner_subject=owner,
+        owner_subject_id=owner, workspace_id=workspace, visibility=visibility,
+        origin_session=session, provenance={"agent_id": agent} if agent else {},
+        namespace={}, source_type=SourceType.WIKI, context_historical=historical,
+    )
+    document = node.get("capture_document_id")
+    if isinstance(document, str) and re.fullmatch(r"[0-9a-f]{64}", document):
+        node["provenance"]["source_document_id"] = document
+    return node
 
 
 class _AuthorizedPostgresStore:
@@ -1375,12 +1430,13 @@ class PostgresMemoryStore:
         """
         import json as _json
 
-        from memplex.models.paragraph import persisted_paragraph_id
+        from memplex.models.paragraph import persisted_paragraph_id, source_document_id
 
         context = self._authorization_context()
         if authorization is not None and authorization != context:
             raise PermissionError("paragraph identity must match the scoped store")
         now = datetime.now(UTC)
+        document_id = source_document_id(source_hint, paragraphs)
         with self._pool_manager.transaction(self._bind_transaction_scope, context) as (_, cur):
             for para in paragraphs:
                 raw_text = (getattr(para, "raw_text", "") or "").strip()
@@ -1399,7 +1455,8 @@ class PostgresMemoryStore:
                          workspace, visibility, source_agent, source_session)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (tenant_id, id) DO UPDATE SET
-                        data = EXCLUDED.data,
+                        data = EXCLUDED.data || jsonb_build_object(
+                            'capture_document_id', memplex_paragraphs.data->'capture_document_id'),
                         updated_at = EXCLUDED.updated_at
                     """,
                     (
@@ -1407,6 +1464,7 @@ class PostgresMemoryStore:
                         _json.dumps(
                             {
                                 "raw_text": raw_text,
+                                "capture_document_id": document_id,
                                 "trust_tier": int(trust_tier),
                                 "source": (getattr(para, "source", "") or "")[:200],
                             }
@@ -1898,53 +1956,101 @@ class PostgresMemoryStore:
         """
         context = self._authorization_context()
         with self._pool_manager.transaction(self._bind_transaction_scope, context) as (_, cur):
-            cur.execute(
-                "SELECT id, data, tenant_id, owner_subject, workspace, visibility, "
-                "source_agent, source_session, "
-                "EXISTS (SELECT 1 FROM memplex_functions current_function WHERE "
-                + _acl_scope_sql("current_function")
-                + " AND current_function.tenant_id = memplex_paragraphs.tenant_id"
-                + " AND jsonb_typeof(current_function.data->'source_paragraphs') = 'array'"
-                + " AND current_function.data->'source_paragraphs' ? memplex_paragraphs.id"
-                + " AND coalesce(current_function.data->'attributes'->>'memplex_role_updates', '') <> '')"
-                + " AS context_historical FROM memplex_paragraphs WHERE id = %s AND "
-                + _acl_scope_sql("memplex_paragraphs"),
-                (para_id,),
+            cur.execute(_context_paragraph_select() + " AND id = %s", (para_id,))
+            return _context_paragraph_node(cur.fetchone(), para_id)
+
+    @staticmethod
+    def _session_paragraph_ids(cur: Any, text: str, limit: int) -> list[str]:
+        """Bound body reads. Larger scopes nominate evidence through the Function GIN index."""
+        cap = min(1024, max(128, limit * 24))
+        cur.execute(f"SELECT p.id FROM memplex_paragraphs p WHERE {_acl_scope_sql('p')} ORDER BY p.id LIMIT %s",
+                    (cap + 1,))
+        visible = [row[0] for row in cur.fetchall()]
+        if len(visible) <= cap:
+            return visible
+        from memplex.retrieval.session_evidence import collection_subject, conversation_subject
+
+        # PostgreSQL's simple dictionary indexes the possessive suffix as a
+        # token. An OR search for that suffix would nominate unrelated rows.
+        text = re.sub(r"(?<=\w)['’]s\b", "", text, flags=re.IGNORECASE)
+        topic = collection_subject(text) or conversation_subject(text)
+        words = list(dict.fromkeys(re.findall(r"[^\W_]+", topic)))[:64]
+        if not words:
+            return []
+        cur.execute(
+            f"""WITH query AS (SELECT to_tsquery('simple', %s) AS terms),
+            matching AS (
+                SELECT f.data->'source_paragraphs' AS refs, ts_rank(f.search_tsv, query.terms) AS score
+                FROM memplex_functions f CROSS JOIN query WHERE {_acl_scope_sql('f')}
+                AND f.search_tsv @@ query.terms AND jsonb_typeof(f.data->'source_paragraphs') = 'array'
+                ORDER BY score DESC, f.id LIMIT %s
             )
-            row = cur.fetchone()
-        if row is None or len(row) != 9:
-            return None
-        row_id, payload, tenant, owner, workspace, visibility, agent, session, historical = row
-        if type(historical) is not bool:
-            return None
-        if not isinstance(row_id, str) or not row_id or row_id != para_id:
-            return None
-        # Every identity column is TEXT NOT NULL in 0007. An invalid
-        # SQL row must not fall into the identity-less Lite compatibility
-        # path or acquire the raw view's default workspace visibility.
-        if any(not isinstance(value, str)
-               for value in (tenant, owner, workspace, visibility, agent, session)):
-            return None
-        if not tenant.strip() or not visibility.strip():
-            return None
-        if isinstance(payload, str):
-            try:
-                payload = json.loads(payload)
-            except ValueError:
-                return None
-        if not isinstance(payload, dict):
-            return None
-        node = dict(payload)
-        # Persisted raw payloads carry no canonical ACL or source type.
-        # Clear all identity fallbacks, including grants and provenance, so
-        # contradictory or missing SQL claims cannot be supplied by JSON.
-        node.update(
-            id=row_id, tenant_id=tenant, owner=owner, owner_subject=owner,
-            owner_subject_id=owner, workspace_id=workspace, visibility=visibility,
-            origin_session=session, provenance={"agent_id": agent} if agent else {},
-            namespace={}, source_type=SourceType.WIKI, context_historical=historical,
+            SELECT ref.id FROM matching CROSS JOIN LATERAL jsonb_array_elements_text(matching.refs) ref(id)
+            GROUP BY ref.id ORDER BY max(matching.score) DESC, ref.id LIMIT %s""",
+            (" | ".join(words), cap, cap),
         )
-        return node
+        anchors = [row[0] for row in cur.fetchall()]
+        if not anchors:
+            return []
+        # Use the same grouping rule for the seeds and their neighbours. A
+        # legacy row without a host session or document expands only to itself.
+        group_key = """CASE WHEN {row}.source_session NOT IN ('', %s) THEN ''
+                       WHEN {row}.data->>'capture_document_id' ~ '^[0-9a-f]{{64}}$'
+                       THEN 'doc:' || ({row}.data->>'capture_document_id')
+                       ELSE 'id:' || {row}.id END"""
+        # Give each nominated source room for both its strongest lexical
+        # matches and its opening turns. Otherwise a full page of keyword
+        # matches can push out every adjacent answer or speaker marker.
+        cur.execute(
+            f"""WITH sources AS (
+                SELECT a.tenant_id, a.workspace, a.owner_subject, a.source_agent, a.source_session,
+                       {group_key.format(row="a")} AS doc, min(seed.pos) AS source_rank
+                FROM unnest(%s::text[]) WITH ORDINALITY seed(id, pos)
+                JOIN memplex_paragraphs a ON a.id = seed.id WHERE {_acl_scope_sql('a')}
+                GROUP BY a.tenant_id, a.workspace, a.owner_subject, a.source_agent, a.source_session, doc
+                ORDER BY source_rank LIMIT %s
+            ), passages AS (
+                SELECT p.id, s.source_rank,
+                    row_number() OVER (PARTITION BY s.source_rank ORDER BY p.id) AS read_pos,
+                    row_number() OVER (PARTITION BY s.source_rank
+                        ORDER BY array_position(%s::text[], p.id) NULLS LAST, p.id) AS match_pos
+                FROM sources s JOIN memplex_paragraphs p ON
+                    (p.tenant_id, p.workspace, p.owner_subject, p.source_agent, p.source_session) =
+                    (s.tenant_id, s.workspace, s.owner_subject, s.source_agent, s.source_session)
+                    AND {group_key.format(row="p")} = s.doc WHERE {_acl_scope_sql('p')}
+            )
+            SELECT id FROM passages ORDER BY least(read_pos * 2 - 1, match_pos * 2), source_rank, id LIMIT %s""",
+            (LOCAL_DEVELOPMENT_SUBJECT_ID, anchors, max(4, limit * 2), anchors, LOCAL_DEVELOPMENT_SUBJECT_ID, cap),
+        )
+        return [row[0] for row in cur.fetchall()]
+
+    def search_session_evidence(
+        self, text: str, top_k: int, eligible: Callable[[dict[str, Any]], bool], *, conversations_only: bool = False,
+    ) -> list[SearchResult]:
+        from memplex.storage.lite.search_index import rank_session_passages
+
+        if (top_k < 1 or os.getenv("MEMPLEX_RAW_PARAGRAPH_LAYER", "1") == "0"
+                or os.getenv("MEMPLEX_PARAGRAPH_FUSION") == "off"):
+            return []
+        context = self._authorization_context()
+        with self._pool_manager.transaction(self._bind_transaction_scope, context) as (_, cur):
+            ids = self._session_paragraph_ids(cur, text, top_k)
+            if not ids:
+                return []
+            cur.execute(_context_paragraph_select() + " AND id = ANY(%s) ORDER BY id", (ids,))
+            rows = [_context_paragraph_node(record) for record in cur.fetchall()]
+        passages = []
+        for row in rows:
+            if row is None or not isinstance(row.get("raw_text"), str) or not eligible(row):
+                continue
+            # The capture digest is a grouping hint within SQL-proven identity.
+            # Undated legacy rows without a host session are separate sources.
+            row.pop("created_at", None)
+            digest = row.get("capture_document_id")
+            if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+                row["provenance"]["source_document_id"] = digest
+            passages.append(row)
+        return rank_session_passages(text, passages, top_k, conversations_only=conversations_only)
 
     def read_context_nodes(
         self, memory_ids: Sequence[str]

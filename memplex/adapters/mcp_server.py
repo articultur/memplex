@@ -573,12 +573,15 @@ class MCPServer:
                     # This is the complete accepted current fragment,
                     # including its protective memory wrapper.
                     "est_tokens": r.token_estimate or _estimate_tokens(r.summary),
+                    **({"source_reported_at": r.source_reported_at} if r.source_reported_at else {}),
                 }
                 for r in result.results
             ],
         }
         if args.get("explain", False):
             payload["explanation"] = result.explanation
+        if result.evidence_guidance:
+            payload["evidence_guidance"] = result.evidence_guidance
         return payload
 
     def _tool_memory_add(self, args: dict) -> dict:

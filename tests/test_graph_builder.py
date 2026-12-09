@@ -179,6 +179,27 @@ class TestConflictsWithEdge:
 # ── build_from_batch ─────────────────────────────────────────────────
 
 
+def test_repeated_name_lookup_expires_between_graph_builds(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from memplex.models import SourceDocument
+
+    store = _make_store(tmp_path / "memory.json")
+    builder = GraphBuilder(store=store)
+    lookup = Mock(wraps=builder._resolve_by_name)
+    monkeypatch.setattr(builder, "_resolve_by_name", lookup)
+    nodes = [_make_func(key, key, cross_refs=[{"target": "Catalog"}]) for key in ("first", "second")]
+    assert not any(edge.edge_type == "REFERENCES" for edge in builder.build_from_batch(nodes))
+    lookup.assert_called_once_with("Catalog")
+
+    store.add(_make_func("catalog", "Catalog"), SourceDocument(type="text"))
+    edges = builder.build_from_batch(nodes)
+    assert lookup.call_count == 2
+    assert {(edge.source, edge.target) for edge in edges if edge.edge_type == "REFERENCES"} == {
+        ("first", "catalog"), ("second", "catalog"),
+    }
+
+
 class TestBuildFromBatch:
     def test_batch_builds_edges(self, tmp_path):
         store = _make_store(tmp_path / "mem.json")

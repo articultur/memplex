@@ -1,5 +1,7 @@
 """L1: Paragraph and Sentence models."""
 
+import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from hashlib import sha256
 
@@ -43,6 +45,12 @@ def persisted_paragraph_id(source_hint: str, para_id: str, raw_text: str) -> str
     """
     digest = sha256(raw_text.encode("utf-8")).hexdigest()[:8]
     return f"{source_hint}:{para_id}:{digest}"
+
+
+def source_document_id(source_hint: str, paragraphs: Sequence[Paragraph]) -> str:
+    """Stable group for a complete capture, independent of host session and backend."""
+    order = [(getattr(row, "id", ""), (getattr(row, "raw_text", "") or "").strip()) for row in paragraphs]
+    return sha256(json.dumps([source_hint, order], ensure_ascii=False).encode()).hexdigest()
 
 
 @dataclass

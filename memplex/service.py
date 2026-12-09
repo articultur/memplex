@@ -83,6 +83,7 @@ from memplex.models import (
     MemoryFeedback,
     MemoryNode,
     Observation,
+    Preference,
     QueryResult,
     QueryScope,
     SearchResult,
@@ -95,6 +96,7 @@ from memplex.query_pipeline import QueryPipeline
 from memplex.retrieval.embedding import EmbeddingService, Vector
 from memplex.retrieval.multi_path import MultiPathRetriever
 from memplex.retrieval.reranker import CrossEncoderReranker, Reranker
+from memplex.retrieval.session_evidence import has_dialogue_texts
 from memplex.storage import MemoryStore, create_store
 from memplex.storage.feedback import FeedbackStore, create_feedback_store
 from memplex.storage.migrations.runner import VectorCapabilityRequest
@@ -1287,7 +1289,15 @@ class MemplexService:
         source = replace(source, content=strip_private_tags(source.content) if source.content else source.content)
         factual_capture = self._config.llm.factual_capture
         original_source = source
-        capture = source.type == "observation"
+        # An explicitly authenticated host can also import a complete text
+        # transcript. Scope repeated headings and verbatim rows to its actual
+        # writer just as the live capture path does. Labels select the format;
+        # only the caller's authenticated context supplies identity.
+        capture = source.type == "observation" or (
+            source.type == "text" and authorization is not None
+            and not self._is_local_development_context(context) and bool(context.agent_id and context.session_id)
+            and has_dialogue_texts((source.content or "",))
+        )
         if capture and not factual_capture:
             source = replace(source, type=capture_source_hint(context))
 
@@ -1448,21 +1458,28 @@ class MemplexService:
                 continue
             if kind == "fact" and supersede:
                 self._supersede_contradicted_facts_batch(nodes, store)
+            persisted_ids.extend(self._upsert_typed_nodes(store, nodes, add))
+
+        return tuple(dict.fromkeys(persisted_ids))
+
+    def _upsert_typed_nodes(
+        self, store: Any, nodes: Sequence[Fact | Preference], add: Callable[..., Any],
+    ) -> list[str]:
+        batch = getattr(type(store), "add_typed_batch", None)
+        if len(nodes) > 1 and callable(batch) and store.add_typed_batch(nodes):
+            written = [node.id for node in nodes if node.id]
+        else:
+            written = []
             for node in nodes:
                 try:
                     add(node)
                     if node.id:
-                        self._context_prefetch_cache.invalidate(node.id)
-                        persisted_ids.append(node.id)
-                except Exception as exc:  # noqa: BLE001 - logged degradation path
-                    logger.debug(
-                        "%s persistence failed for %s: %s",
-                        kind,
-                        getattr(node, "id", "?"),
-                        exc,
-                    )
-
-        return tuple(dict.fromkeys(persisted_ids))
+                        written.append(node.id)
+                except Exception as exc:  # noqa: BLE001 - one failed typed write must not lose its siblings
+                    logger.debug("typed persistence failed for %s: %s", getattr(node, "id", "?"), exc)
+        for memory_id in written:
+            self._context_prefetch_cache.invalidate(memory_id)
+        return written
 
     def _publish_hot_references(
         self, memory_ids: Sequence[str], *, context: AuthorizationContext,
@@ -1533,6 +1550,7 @@ class MemplexService:
             logger.debug("fact supersession listing failed: %s", exc)
             return
 
+        updates: list[Fact] = []
         for new_fact in facts:
             if not getattr(new_fact, "valid_from", None):
                 new_fact.valid_from = temporal.now_iso()
@@ -1542,16 +1560,11 @@ class MemplexService:
                  and not (new_fact.provenance.get("capture_input") == "factual_capture_v1"
                           and new_fact.object_ == old_fact.object_)),
             )
-            for old_fact in superseded:
-                try:
-                    store.add_fact(old_fact)
-                    self._context_prefetch_cache.invalidate(old_fact.id)
-                except Exception as exc:  # noqa: BLE001 - logged degradation path
-                    logger.debug(
-                        "fact supersede persist failed for %s: %s", old_fact.id, exc
-                    )
+            updates.extend(superseded)
             if superseded:
                 logger.debug("superseded %d contradicted fact(s)", len(superseded))
+        if updates:
+            self._upsert_typed_nodes(store, updates, store.add_fact)
 
     def _maybe_schedule_compaction(self, *, store: Any = None) -> None:
         """Submit a background compaction when the corpus crosses thresholds.
