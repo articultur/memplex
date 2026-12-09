@@ -558,7 +558,15 @@ def test_ci_runs_release_install_matrix_on_supported_hosts_and_runtimes() -> Non
 def test_dependabot_covers_github_actions_python_and_npm() -> None:
     config = yaml.safe_load(_text(DEPENDABOT))
     ecosystems = {item["package-ecosystem"] for item in config["updates"]}
-    assert ecosystems == {"github-actions", "pip", "npm"}
+    assert ecosystems == {"github-actions", "uv", "npm"}
+    by_ecosystem = {item["package-ecosystem"]: item for item in config["updates"]}
+    for ecosystem in ("github-actions", "uv", "npm"):
+        assert by_ecosystem[ecosystem].get("groups"), f"{ecosystem} must group PRs"
+    uv_applies = {
+        group.get("applies-to", "version-updates")
+        for group in by_ecosystem["uv"]["groups"].values()
+    }
+    assert uv_applies == {"version-updates", "security-updates"}
 
 
 def test_legacy_npm_token_workflow_is_removed() -> None:
