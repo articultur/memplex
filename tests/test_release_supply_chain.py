@@ -21,29 +21,29 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_release_manifest_is_frozen_canonical_and_digest_stable(tmp_path: Path) -> None:
-    artifact = tmp_path / "memplex-3.4.0-py3-none-any.whl"
+    artifact = tmp_path / "memplex-3.4.1-py3-none-any.whl"
     artifact.write_bytes(b"wheel-bytes")
 
     manifest = build_release_manifest(
         PROJECT_ROOT,
-        tag="v3.4.0",
+        tag="v3.4.1",
         artifacts=(artifact,),
     )
 
     assert manifest.schema_version == 1
-    assert manifest.version == "3.4.0"
-    assert manifest.tag == "v3.4.0"
+    assert manifest.version == "3.4.1"
+    assert manifest.tag == "v3.4.1"
     assert manifest.artifacts == (
         ReleaseArtifact(
-            name="memplex-3.4.0-py3-none-any.whl",
+            name="memplex-3.4.1-py3-none-any.whl",
             sha256="9ceb18f15662bb87e54af2f5953c0484d2ef76f5444d87913360b9ef87d7296d",
             size=11,
         ),
     )
     assert manifest.canonical_bytes() == (
-        b'{"artifacts":[{"name":"memplex-3.4.0-py3-none-any.whl",'
+        b'{"artifacts":[{"name":"memplex-3.4.1-py3-none-any.whl",'
         b'"sha256":"9ceb18f15662bb87e54af2f5953c0484d2ef76f5444d87913360b9ef87d7296d",'
-        b'"size":11}],"schema_version":1,"tag":"v3.4.0","version":"3.4.0"}'
+        b'"size":11}],"schema_version":1,"tag":"v3.4.1","version":"3.4.1"}'
     )
     assert len(manifest.digest()) == 64
     with pytest.raises(FrozenInstanceError):
@@ -135,9 +135,9 @@ def test_release_member_allowlist_accepts_public_runtime_assets() -> None:
 
 
 def test_release_manifest_json_round_trip_is_exact(tmp_path: Path) -> None:
-    artifact = tmp_path / "memplex-3.4.0.tgz"
+    artifact = tmp_path / "memplex-3.4.1.tgz"
     artifact.write_bytes(b"npm")
-    manifest = build_release_manifest(PROJECT_ROOT, tag="v3.4.0", artifacts=(artifact,))
+    manifest = build_release_manifest(PROJECT_ROOT, tag="v3.4.1", artifacts=(artifact,))
 
     decoded = json.loads(manifest.canonical_bytes())
     assert ReleaseManifest.from_dict(decoded) == manifest

@@ -4,6 +4,16 @@ All notable changes to Memplex are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [3.4.1] - 2026-12-11
+
+### Fixed
+
+- Recognize natural Chinese counting queries and surface evidence from distinct sessions.
+- Keep older Lite memory stores readable and report when recall reaches its context budget.
+- Read PostgreSQL context candidates in one authorized statement and snapshot.
+- Support current OpenClaw capture loading with the original managed identity.
+- Build release candidates from manual branch runs while keeping registry publication tag-only.
+
 ## [3.4.0] - 2026-10-24
 
 ### Added

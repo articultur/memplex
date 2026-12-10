@@ -64,38 +64,36 @@ configured warn threshold. Manual compaction remains available from the CLI.
 
 ## Install
 
-No source checkout is required. The public registry's latest stable
-release is **3.3.2** (published 2026-09-04):
+Install the public stable release from npm:
 
 ```bash
-npx memplex@3.3.2 setup
+npx memplex@latest setup
 ```
 
 Install into a specific agent:
 
 ```bash
-npx memplex@3.3.2 setup --agent codex --project-path "$PWD"
-npx memplex@3.3.2 setup --agent claude-code --project-path "$PWD"
-npx memplex@3.3.2 setup --agent openclaw --project-path "$PWD"
-npx memplex@3.3.2 setup --agent hermes --project-path "$PWD"
+npx memplex@latest setup --agent codex --project-path "$PWD"
+npx memplex@latest setup --agent claude-code --project-path "$PWD"
+npx memplex@latest setup --agent openclaw --project-path "$PWD"
+npx memplex@latest setup --agent hermes --project-path "$PWD"
 ```
 
 Install every supported local agent:
 
 ```bash
-npx memplex@3.3.2 setup --agent all --project-path "$PWD"
+npx memplex@latest setup --agent all --project-path "$PWD"
 ```
 
 Uninstall is symmetrical:
 
 ```bash
-npx memplex@3.3.2 uninstall --agent all
+npx memplex@latest uninstall --agent all
 ```
 
-The current public stable release is `3.3.2`. Its npm wrapper creates a
-persistent Python environment at `~/.local/share/memplex/agent-venv`, installs
-`memplex==3.3.2`, detects local
-agent config directories, and registers Memplex into the selected hosts. It uses
+The npm wrapper creates a persistent Python environment at
+`~/.local/share/memplex/agent-venv`, installs the matching Python package,
+detects local agent config directories, and registers Memplex into the selected hosts. It uses
 `uv` when available and falls back to `python -m venv` plus `pip`.
 
 OpenClaw 入口对宿主有 `peerDependencies` 兼容约束：`openclaw >= 2026.5.17`。
@@ -103,7 +101,7 @@ OpenClaw 入口对宿主有 `peerDependencies` 兼容约束：`openclaw >= 2026.
 Python-first users can skip npm:
 
 ```bash
-uv tool install memplex==3.3.2
+uv tool install memplex
 memplex setup --agent all --project-path "$PWD"
 ```
 
@@ -163,7 +161,7 @@ memplex --output json agent recall \
 For a no-write preview:
 
 ```bash
-npx memplex@3.3.2 setup --agent all --project-path "$PWD" --dry-run
+npx memplex@latest setup --agent all --project-path "$PWD" --dry-run
 ```
 
 ## Offline And Mainland China
@@ -172,7 +170,7 @@ Memplex's default local retrieval uses a SQLite FTS5 sidecar index with
 `bm25()` ranking plus generated trigram tokens for Chinese, code symbols,
 paths, and short memory fragments. If SQLite FTS5 is unavailable, it falls back
 to pure-Python local BM25/trigram matching. The agent hot path does not need
-HuggingFace, so `npx memplex@3.3.2 setup`, capture, recall, MCP tools, and hooks
+HuggingFace, so `npx memplex@latest setup`, capture, recall, MCP tools, and hooks
 continue to work when HuggingFace is blocked or unavailable.
 
 The embedding fallback is also local. To force that path explicitly:
@@ -264,7 +262,7 @@ reproduction commands.
 
 The source version is declared in `pyproject.toml`. Use an editable
 installation to test this checkout. `npx memplex@latest` installs the current
-public stable release (`3.3.2`) from the registry.
+public stable release from the registry.
 
 ```bash
 git clone https://github.com/articultur/memplex.git
