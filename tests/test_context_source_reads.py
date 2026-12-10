@@ -1,7 +1,10 @@
 """Committed-only source reads for the final context assembly boundary."""
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextlib import contextmanager
+from copy import deepcopy
 from threading import Barrier, Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -166,27 +169,38 @@ def test_context_read_deduplicates_before_refresh(store, monkeypatch):
     assert refresh_count == 1
 
 
-def _postgres_without_database(monkeypatch):
+def _postgres_without_database(read_rows):
     # Isolate facade/context behavior. Real RLS is covered in PG integration.
     store = object.__new__(PostgresMemoryStore)
     store._require_authorization = True
-    for name in ("get", "get_fact", "get_preference", "get_observation", "_read_context_paragraph"):
-        monkeypatch.setattr(store, name, lambda _node_id: None)
+
+    @contextmanager
+    def transaction(_binder, context):
+        assert store._authorization_context() is context
+        ids = []
+
+        def execute(_sql, args):
+            ids[:] = args[0]
+
+        yield None, SimpleNamespace(execute=execute, fetchall=lambda: deepcopy(read_rows(ids)))
+
+    store._pool_manager = SimpleNamespace(transaction=transaction)
     return store
 
 
 @pytest.mark.parametrize("bob_tenant", ["tenant-a", "tenant-b"])
-def test_context_read_postgres_facade_keeps_concurrent_principal(monkeypatch, bob_tenant):
-    store = _postgres_without_database(monkeypatch)
+def test_context_read_postgres_facade_keeps_concurrent_principal(bob_tenant):
     gate = Barrier(2)
 
-    def read_function(node_id):
+    def read_rows(ids):
+        assert ids == ["shared"]
         context = store._authorization_context()
         gate.wait(timeout=5)
         assert store._authorization_context() is context
-        return _function(node_id, f"{context.principal.tenant_id}:{context.principal.subject_id}")
+        node = _function("shared", f"{context.principal.tenant_id}:{context.principal.subject_id}")
+        return [(node.id, node.to_dict(), 0, *(None,) * 7)]
 
-    monkeypatch.setattr(store, "get", read_function)
+    store = _postgres_without_database(read_rows)
     alice = store.authorized(_context())
     bob = store.authorized(_context("bob", bob_tenant))
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -198,28 +212,30 @@ def test_context_read_postgres_facade_keeps_concurrent_principal(monkeypatch, bo
         store.read_context_nodes(["shared"])
 
 
-def test_context_read_postgres_facade_resets_scope_after_exception(monkeypatch):
-    store = _postgres_without_database(monkeypatch)
+def test_context_read_postgres_facade_resets_scope_after_exception():
+    def read_rows(ids):
+        if ids == ["missing"]:
+            assert store._authorization_context().principal.subject_id == "alice"
+            raise LookupError("database read failed")
+        node = _function(ids[0])
+        return [(node.id, node.to_dict(), 0, *(None,) * 7)]
 
-    def fail_read(_node_id):
-        assert store._authorization_context().principal.subject_id == "alice"
-        raise LookupError("database read failed")
-
-    monkeypatch.setattr(store, "get", fail_read)
+    store = _postgres_without_database(read_rows)
     with pytest.raises(LookupError, match="database read failed"):
         store.authorized(_context()).read_context_nodes(["missing"])
     with pytest.raises(PermissionError, match="authorization context"):
         store._authorization_context()
-    monkeypatch.setattr(store, "get", lambda node_id: _function(node_id))
     assert store.authorized(_context("bob")).read_context_nodes(["bob"])["bob"].id == "bob"
 
 
-def test_context_read_postgres_copies_typed_and_raw_results(monkeypatch):
-    store = _postgres_without_database(monkeypatch)
+def test_context_read_postgres_copies_typed_and_raw_results():
     fact = Fact(id="fact", subject="setting", predicate="is", object_="on")
     raw = {"raw_text": "database body", "nested": {"source": "original"}}
-    monkeypatch.setattr(store, "get_fact", lambda node_id: fact if node_id == fact.id else None)
-    monkeypatch.setattr(store, "_read_context_paragraph", lambda node_id: raw if node_id == "raw" else None)
+    rows = {
+        "fact": (fact.id, fact.to_dict(), 1, *(None,) * 7),
+        "raw": ("raw", raw, 4, "tenant-a", "alice", "workspace", "user", "agent", "session", False),
+    }
+    store = _postgres_without_database(lambda ids: [rows[node_id] for node_id in ids if node_id in rows])
     facade = store.authorized(_context())
     nodes = facade.read_context_nodes(["fact", "raw", "missing"])
     assert set(nodes) == {"fact", "raw"}
@@ -229,9 +245,8 @@ def test_context_read_postgres_copies_typed_and_raw_results(monkeypatch):
     assert facade.read_context_nodes(["raw"])["raw"]["nested"]["source"] == "original"
 
 
-def test_context_read_postgres_missing_raw_capability_never_uses_cache(monkeypatch):
-    store = _postgres_without_database(monkeypatch)
-    monkeypatch.setattr(store, "_read_context_paragraph", None)
+def test_context_read_postgres_missing_raw_row_never_uses_cache():
+    store = _postgres_without_database(lambda _ids: [])
     store._paragraphs = {"raw": {"raw_text": "untrusted cache body"}}
     assert store.authorized(_context()).read_context_nodes(["raw"]) == {}
 

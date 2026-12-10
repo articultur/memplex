@@ -77,6 +77,8 @@ class RecalledContext:
     total: int
     tokens_used: int = 0
     est_tokens: int = 0
+    max_tokens: int = 0
+    truncated: bool = False
 
 
 AGENT_PROFILES: dict[str, AgentProfile] = {
@@ -793,7 +795,7 @@ class AgentMemoryRuntime:
         return RecalledContext(
             agent=self.agent, context=assembled.context, source=source, query=query,
             total=len(assembled.memory_ids), tokens_used=assembled.tokens_used,
-            est_tokens=assembled.tokens_used,
+            est_tokens=assembled.tokens_used, max_tokens=budget, truncated=assembled.truncated,
         )
 
     def _search_memory_candidates(

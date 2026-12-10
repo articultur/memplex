@@ -145,10 +145,14 @@ def verified_report_date(body: Mapping[str, Any], header: Mapping[str, Any]) -> 
 _COLLECTION = re.compile(
     r"\b(?:how (?:many|often)|how much (?:have|did|do|in total)|(?:list|name|enumerate) "
     r"(?:all|every)|what (?:are|were) all|number of|in total|across (?:my |our |the )?"
-    r"(?:sessions|conversations)|between .+? and .+?(?:days|weeks|months))\b"
-    r"|一共|总共|总计|多少(?:次|个|场|件|天|周|月|种|本|部|小时)|列出(?:全部|所有)|历次|跨会话",
+    r"(?:sessions|conversations)|between .+? and .+?(?:days|weeks|months))\b",
     re.IGNORECASE,
 )
+_CJK_COLLECTION = re.compile(
+    r"一共|总共|总计|(?:有|了)?(?:多少|几)(?:小时|分钟|个月|[次个场件天周月种本部轮条])"
+    r"|列出(?:全部|所有)|历次|跨会话",
+)
+_CJK_COLLECTION_FRAMING = frozenset({"请", "请问", "有", "了", "共", "我们", "我"})
 _FRAMING_WORDS = frozenset({
     "a", "all", "am", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does",
     "every", "for", "from", "had", "has", "have", "how", "i", "in", "is", "it", "list",
@@ -176,11 +180,11 @@ def asks_about_user(query: str) -> bool:
 
 def collection_subject(query: str) -> str:
     """Return the topical words of a count/list query, or an empty string."""
-    if not _COLLECTION.search(query):
+    text, chinese_matches = _CJK_COLLECTION.subn(" ", query)
+    if not chinese_matches and not _COLLECTION.search(query):
         return ""
-    text = re.sub(r"列出(?:全部|所有)|一共|总共|总计|多少(?:次|个|场|件|天|周|月|种|本|部|小时)", " ", query)
     terms = re.findall(r"\w+(?:[./:-]\w+)*", text.lower())
-    return " ".join(term for term in terms if term not in _FRAMING_WORDS)
+    return " ".join(term for term in terms if term not in _FRAMING_WORDS and term not in _CJK_COLLECTION_FRAMING)
 
 
 def session_coverage(ranked: list[SearchResult], sessions: Mapping[str, Hashable]) -> list[SearchResult]:

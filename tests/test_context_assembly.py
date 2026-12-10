@@ -232,6 +232,17 @@ def test_over_budget_fragment_is_skipped_but_later_small_fragment_fits():
     assert result.truncated
 
 
+def test_repeated_function_fields_only_spend_their_context_budget_once():
+    body = "发布前按清单执行双人复核。" * 20
+    node = Function(id="allowed", name=body, domain="release-review", trigger=[FieldValue(f" {body} ")])
+    node.action = [FieldValue("保留复核记录。")]
+    expected = _assemble({"allowed": Function(id="allowed", name=body, domain=node.domain, action=node.action)})
+    result = _assemble({"allowed": node}, budget=expected.tokens_used)
+    assert result.context == expected.context
+    assert result.context.count(body) == 1
+    assert not result.truncated
+
+
 def test_zero_budget_and_empty_estimate():
     assert estimate_context_tokens("") == 0
     assert estimate_context_tokens("abcd") == 2

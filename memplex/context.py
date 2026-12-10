@@ -219,7 +219,10 @@ def current_node_text(node: Any) -> str:
             for role in (node.trigger, node.condition, node.action, node.benefit)
             for value in role if value.status == "active"
         )
-        return _join_text(fields, "\n")
+        # Rule-based captures can use the same text as both title and trigger.
+        # Keep the first identical field and preserve the order of distinct fields.
+        parts = (_join_text([value]) for value in fields)
+        return "\n".join(dict.fromkeys(part for part in parts if part))
     if isinstance(node, Fact):
         return _join_text([node.subject, node.predicate, node.object_]) or _join_text([node.name])
     if isinstance(node, Preference):
@@ -373,8 +376,7 @@ def assemble_context(
     nodes = dict(resolve(read_ids)) if ids else {}
     lookup = _SnapshotLookup(nodes)
     dates = _current_source_dates(tuple(refs), nodes, allow=allow, now=now, lookup=lookup, risk_registry=risk_registry)
-    context = ""
-    visible: list[str] = []
+    context_chars = 0
     fragments: list[ContextFragment] = []
     for memory_id in ids:
         fragment, reason = _current_fragment(
@@ -384,16 +386,16 @@ def assemble_context(
         if fragment is None:
             dropped[reason] += 1
             continue
-        proposed = f"{context}\n\n{fragment.context}" if context else fragment.context
-        if estimate_context_tokens(proposed) > max_tokens:
+        proposed_chars = context_chars + (2 if fragments else 0) + len(fragment.context)
+        if proposed_chars // 4 + 1 > max_tokens:
             dropped["budget"] += 1
             continue
-        context = proposed
-        visible.append(memory_id)
+        context_chars = proposed_chars
         stamp = _reported_at(nodes[memory_id], dates)
         fragments.append(replace(fragment, source_reported_at=stamp) if stamp else fragment)
+    context = "\n\n".join(fragment.context for fragment in fragments)
     return ContextAssembly(
-        context=context, memory_ids=tuple(visible),
+        context=context, memory_ids=tuple(fragment.memory_id for fragment in fragments),
         tokens_used=estimate_context_tokens(context),
         truncated=bool(dropped["budget"] or dropped["candidate_limit"]),
         dropped=MappingProxyType(dict(dropped)), fragments=tuple(fragments),

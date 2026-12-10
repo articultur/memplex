@@ -991,7 +991,6 @@ def _install_openclaw(
         "installer": "memplex",
         "previousMemorySlot": existing_managed.get("previousMemorySlot"),
         "addedAllowEntry": existing_managed.get("addedAllowEntry", False),
-        "addedBundledDiscovery": existing_managed.get("addedBundledDiscovery", False),
     }
     allow = plugins.get("allow", [])
     if not isinstance(allow, list):
@@ -1037,19 +1036,10 @@ def _install_openclaw(
             ("plugins", "entries", "memplex"),
             entry,
         )
-    bundled_discovery = plugins.get("bundledDiscovery")
-    if bundled_discovery is None:
-        installed_text = set_jsonc_path(
-            installed_text,
-            ("plugins", "bundledDiscovery"),
-            "allowlist",
-        )
-        managed["addedBundledDiscovery"] = True
-        installed_text = set_jsonc_path(
-            installed_text,
-            ("plugins", "entries", "memplex"),
-            entry,
-        )
+    # New OpenClaw versions keep bundled discovery in their own state. Drop
+    # the former config key only when Memplex wrote it and it still has our value.
+    if existing_managed.get("addedBundledDiscovery") is True and plugins.get("bundledDiscovery") == "allowlist":
+        installed_text = remove_jsonc_path(installed_text, ("plugins", "bundledDiscovery"))
     parsed_installed = json.loads(_strip_jsonc(installed_text))
     if parsed_installed["plugins"]["slots"]["memory"] != "memplex":
         raise ValueError("Failed to prepare the OpenClaw memory slot configuration.")

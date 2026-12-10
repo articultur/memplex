@@ -70,7 +70,9 @@ def _context(subject, session):
     return AuthorizationContext(Principal("tenant", subject), "workspace", "test-agent", session)
 
 
-@pytest.mark.parametrize("query", ["How many telescope repairs did we finish?", "列出所有望远镜维修记录"])
+@pytest.mark.parametrize("query", [
+    "How many telescope repairs did we finish?", "列出所有望远镜维修记录", "望远镜维修了几次？",
+])
 def test_count_and_list_recall_returns_distinct_source_passages_after_restart(tmp_path, query):
     documents = [
         ("First telescope repair / 望远镜维修: replaced lens.\n\n"
@@ -163,7 +165,7 @@ def test_superseded_fact_and_its_passage_leave_collection_recall(tmp_path):
         service.stop()
 
 
-@pytest.mark.parametrize("query", ["List all.", "How many?", "列出所有", "总共多少次？"])
+@pytest.mark.parametrize("query", ["List all.", "How many?", "列出所有", "总共多少次？", "请问一共有几次？"])
 def test_collection_without_a_subject_keeps_normal_search(query):
     assert collection_subject(query) == ""
 

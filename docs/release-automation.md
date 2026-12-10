@@ -30,6 +30,8 @@ git tag v3.3.0
 git push origin v3.3.0
 ```
 
+需要在打 tag 前验证候选包时，可在 `Release` 工作流中选择分支并手动运行。构建步骤读取该分支 `pyproject.toml` 的版本来标记候选包，继续检查各处版本元数据是否一致。候选包仍经过可复现构建、验签和四宿主检查。PyPI 和 npm 发布步骤只在版本 tag 上运行。
+
 工作流将：
 
 1. 使用带 SHA-256 的固定 build backend wheel，断网解析并在不同 umask 下构建两次。

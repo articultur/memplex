@@ -262,10 +262,9 @@ reproduction commands.
 
 ## From Source
 
-The checkout declares `3.3.2`, which is also the current public stable
-release (see `## [3.3.2] - 2026-09-04` in CHANGELOG.md). Use editable
-installation for source testing; `npx memplex@latest` installs the published
-stable `3.3.2` build from the registry, not this checkout.
+The source version is declared in `pyproject.toml`. Use an editable
+installation to test this checkout. `npx memplex@latest` installs the current
+public stable release (`3.3.2`) from the registry.
 
 ```bash
 git clone https://github.com/articultur/memplex.git

@@ -42,7 +42,6 @@ import uuid
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from copy import deepcopy
 from datetime import UTC, datetime, timezone
 from functools import wraps
 from hashlib import sha256
@@ -2055,24 +2054,52 @@ class PostgresMemoryStore:
     def read_context_nodes(
         self, memory_ids: Sequence[str]
     ) -> dict[str, MemoryNode | dict[str, Any]]:
-        """Read through committed typed queries in the current request scope.
+        """Read current candidates in one scoped statement and snapshot.
 
-        ``authorized(context)`` installs immutable scope around this entire
-        call; each getter retains its existing transaction-local ACL checks.
+        Apply the same ACL per table and preserve the individual getters'
+        precedence when the same ID exists in more than one table.
         """
-        self._authorization_context()
-        getters = [self.get, self.get_fact, self.get_preference, self.get_observation]
-        paragraph_getter = getattr(self, "_read_context_paragraph", None)
-        if callable(paragraph_getter):
-            getters.append(paragraph_getter)
+        context = self._authorization_context()
+        ids = list(dict.fromkeys(memory_ids))
+        if not ids:
+            return {}
+        readers = (
+            ("memplex_functions", _func_from_json),
+            ("memplex_facts", Fact.from_dict),
+            ("memplex_preferences", Preference.from_dict),
+            ("memplex_observations", Observation.from_dict),
+        )
+        requested = "id IN (SELECT id FROM requested)"
+        typed = " UNION ALL ".join(
+            f"SELECT id, data, {kind} AS kind FROM {table} WHERE {requested} AND {_acl_scope_sql()}"
+            for kind, (table, _) in enumerate(readers)
+        )
+        with self._pool_manager.transaction(self._bind_transaction_scope, context) as (_, cur):
+            cur.execute(
+                f"""WITH requested AS (SELECT unnest(%s::text[]) AS id),
+                         typed AS ({typed}),
+                         raw AS ({_context_paragraph_select()} AND {requested})
+                    SELECT id, data, kind, NULL::text, NULL::text, NULL::text,
+                           NULL::text, NULL::text, NULL::text, NULL::boolean FROM typed
+                    UNION ALL
+                    SELECT id, data, {len(readers)}, tenant_id, owner_subject, workspace,
+                           visibility, source_agent, source_session, context_historical FROM raw
+                    ORDER BY kind""",
+                (ids,),
+            )
+            rows = cur.fetchall()
         nodes: dict[str, MemoryNode | dict[str, Any]] = {}
-        for memory_id in dict.fromkeys(memory_ids):
-            for getter in getters:
-                node = getter(memory_id)
-                if node is not None:
-                    nodes[memory_id] = deepcopy(node)
-                    break
-        return nodes
+        for memory_id, payload, kind, *scope in rows:
+            if memory_id in nodes:
+                continue
+            if kind == len(readers):
+                paragraph = _context_paragraph_node((memory_id, payload, *scope), memory_id)
+                if paragraph is not None:
+                    nodes[memory_id] = paragraph
+            else:
+                data = payload if isinstance(payload, dict) else json.loads(payload)
+                nodes[memory_id] = readers[kind][1](data)
+        return {memory_id: nodes[memory_id] for memory_id in ids if memory_id in nodes}
 
     def get_neighbors(
         self,

@@ -468,6 +468,13 @@ def _validate_raw_keys(raw: dict, allowed: set[str], *, legacy: bool, label: str
         raise ValueError(f"incomplete Lite {label} schema")
 
 
+def _with_legacy_trust_tier(row: Any) -> Any:
+    """Read typed rows written before 3.4 added the trust tier to schema v2."""
+    if type(row) is dict and "trust_tier" not in row:
+        return {**row, "trust_tier": 3}
+    return row
+
+
 def _validate_raw_paragraph(row: Any) -> dict:
     """Validate one raw-paragraph row and return it (ADR-013 Stage 2).
 
@@ -3032,7 +3039,8 @@ class LiteMemoryStore:
         loaded_observations: list[Observation] = []
         loaded_facts: dict[str, Fact] = {}
         loaded_preferences: dict[str, Preference] = {}
-        for od in raw.get("observations", []):
+        for observation_row in raw.get("observations", []):
+            od = _with_legacy_trust_tier(observation_row)
             _validate_raw_observation(od, legacy=legacy)
             observation = Observation.from_dict(od)
             _validate_node_for_read(observation)
@@ -3044,7 +3052,8 @@ class LiteMemoryStore:
             loaded_observations.append(observation)
 
         # Older files (schema_version 1 without these keys) load as empty.
-        for fd in raw.get("facts", []):
+        for fact_row in raw.get("facts", []):
+            fd = _with_legacy_trust_tier(fact_row)
             _validate_raw_fact(fd, legacy=legacy)
             fact = Fact.from_dict(fd)
             _validate_node_for_read(fact)
@@ -3055,7 +3064,8 @@ class LiteMemoryStore:
                 raise ValueError(_DUPLICATE_FACT_ID)
             loaded_facts[fact.id] = fact
 
-        for pd in raw.get("preferences", []):
+        for preference_row in raw.get("preferences", []):
+            pd = _with_legacy_trust_tier(preference_row)
             _validate_raw_preference(pd, legacy=legacy)
             pref = Preference.from_dict(pd)
             _validate_node_for_read(pref)
@@ -3133,6 +3143,8 @@ class LiteMemoryStore:
                 loaded_observations.append(observation)
                 continue
 
+            if not g002_historical:
+                fd = _with_legacy_trust_tier(fd)
             _validate_raw_function(fd, legacy=legacy, g002_historical=g002_historical)
             func = Function.from_dict(fd)
             validate_func_id(func.id)

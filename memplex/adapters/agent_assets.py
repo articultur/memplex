@@ -122,7 +122,7 @@ def _write_openclaw_extension(
 def _openclaw_plugin_javascript() -> str:
     return r"""import { accessSync, constants, readFileSync, realpathSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
-import { delimiter, isAbsolute, resolve } from "node:path";
+import { delimiter, isAbsolute, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 function identityError(detail) {
@@ -259,19 +259,36 @@ function validateIdentity(value, expectedHostRoot) {
   return value;
 }
 
+function installedPluginRoot(loadedRoot, rawIdentity) {
+  // OpenClaw can import the package from a capture beneath its state root.
+  // Use the installed extension only if the copy matches its managed identity.
+  const captures = `${sep}tmp${sep}plugin-captures${sep}`;
+  const captureIndex = loadedRoot.lastIndexOf(captures);
+  if (captureIndex < 0 || !loadedRoot.endsWith(`${sep}node_modules${sep}memplex`)) {
+    return loadedRoot;
+  }
+  const original = resolve(loadedRoot.slice(0, captureIndex), "extensions", "memplex");
+  if (realpathSync(original) !== original ||
+      readFileSync(resolve(original, "memplex-agent.json"), "utf8") !== rawIdentity) {
+    throw identityError("OpenClaw capture does not match the installed identity");
+  }
+  return original;
+}
+
 function loadIdentity() {
   try {
     const raw = readFileSync(new URL("./memplex-agent.json", import.meta.url), "utf8");
+    const loadedRoot = realpathSync(fileURLToPath(new URL(".", import.meta.url)));
+    const pluginRoot = installedPluginRoot(loadedRoot, raw);
     const expectedHostRoot = realpathSync(resolve(pluginRoot, "../.."));
-    return validateIdentity(parseJsonWithoutDuplicateKeys(raw), expectedHostRoot);
+    return { pluginRoot, identity: validateIdentity(parseJsonWithoutDuplicateKeys(raw), expectedHostRoot) };
   } catch (error) {
     if (String(error).includes("reinstall required")) throw error;
     throw identityError("identity file is missing, unreadable, or invalid JSON");
   }
 }
 
-const pluginRoot = realpathSync(fileURLToPath(new URL(".", import.meta.url)));
-const identity = loadIdentity();
+const { pluginRoot, identity } = loadIdentity();
 
 function effectiveConfig(pluginConfig) {
   return {

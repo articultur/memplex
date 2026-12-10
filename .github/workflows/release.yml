@@ -65,13 +65,23 @@ jobs:
           MEMPLEX_RELEASE_NO_BUILD_ISOLATION: '1'
           UV_PYTHON: ${{ runner.temp }}/release-build-venv/bin/python
         run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            release_tag="$GITHUB_REF_NAME"
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_TYPE" == "branch" ]]; then
+            release_version="$(python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"])')"
+            release_tag="v$release_version"
+          else
+            echo 'Release requires a tag or a manual branch run.' >&2
+            exit 1
+          fi
           epoch="$(git show -s --format=%ct HEAD)"
           python scripts/build_release_artifacts.py \
             --source . --output "$RUNNER_TEMP/release-a" \
-            --tag "$GITHUB_REF_NAME" --source-date-epoch "$epoch" --umask 022
+            --tag "$release_tag" --source-date-epoch "$epoch" --umask 022
           python scripts/build_release_artifacts.py \
             --source . --output "$RUNNER_TEMP/release-b" \
-            --tag "$GITHUB_REF_NAME" --source-date-epoch "$epoch" --umask 077
+            --tag "$release_tag" --source-date-epoch "$epoch" --umask 077
           for artifact in "$RUNNER_TEMP/release-a"/*; do
             cmp "$artifact" "$RUNNER_TEMP/release-b/$(basename "$artifact")"
           done
