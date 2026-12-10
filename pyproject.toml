@@ -52,7 +52,7 @@ PyPI = "https://pypi.org/project/memplex/"
 
 [project.optional-dependencies]
 embedding = [
-    "sentence-transformers>=2.0,<6",
+    "sentence-transformers>=2.0,<7",
 ]
 extractors = [
     "pdfplumber>=0.9.0,<1",
@@ -77,8 +77,8 @@ http = [
     "uvicorn>=0.23.0,<1",
 ]
 llm = [
-    "anthropic>=0.30.0,<1",
-    "openai>=1.0.0,<3",
+    "anthropic>=0.30.0,<3",
+    "openai>=1.0.0,<4",
 ]
 postgres = [
     "psycopg2-binary>=2.9,<3",
@@ -105,9 +105,9 @@ dev = [
     # ``python -m build --no-isolation`` is an explicit release/package-data
     # contract in the test suite, so the selected backend must exist in the
     # locked development environment rather than arriving from ambient tools.
-    "setuptools>=83,<84",  # PYSEC-2026-3447
+    "setuptools>=83,<85",  # PYSEC-2026-3447
     "wheel>=0.48,<1",  # pair with setuptools 83 (dependabot PR pending)
-    "mypy>=1.13,<2",
+    "mypy>=1.13,<3",
     # PyYAML stubs: unblock yaml-importing modules (config, wiki/compiler,
     # adapters/yaml_edit, core/dictionaries) for the mypy gate.
     "types-PyYAML>=6.0,<7",
@@ -117,7 +117,7 @@ dev = [
     "pytest-timeout>=2.3,<3",  # per-test hard stop; CI passes --timeout=120
     # ruff 0.16 broadened default rule selection; the codebase is lint-clean on
     # the 0.15 line. Cap until the codebase is migrated to the newer defaults.
-    "ruff>=0.1.0,<0.17",
+    "ruff>=0.1.0,<0.18",
     # HTTP adapter deps so test_sync / test_http_api run under a plain dev install
     "fastapi>=0.100.0,<1",
     "uvicorn>=0.23.0,<1",
