@@ -40,17 +40,20 @@ All agent adapters should map their platform lifecycle into three operations:
   Python 进程桥接；对宿主版本有 `peerDependencies` 约束（`openclaw >= 2026.5.17`）。
 - **Hermes**：官方 Hermes `MemoryProvider` 子类/Provider wrapper（`plugins/memplex`），
   通过 `~/.hermes/config.yaml` 将 `memory.provider` 设为 `memplex` 以选择该 provider。
+- **Antigravity**：原生插件包（`plugins/memplex-antigravity`），包含 `plugin.json`、
+  `mcp_config.json`（Stdio MCP）、`hooks.json`（`SessionStart` / `PreInvocation` / `PostToolUse` / `Stop`
+  严格 protojson 契约）、`rules/AGENTS.md` 与 `skills/`，并在 `config.json` 中启用 `memplex-antigravity`。
 
 ## 身份、工作区、可见性语义（跨主机互操作）
 
 1. `principal`：生产身份由服务端 `MEMPLEX_PRINCIPALS_JSON` registry 中的 digest
    匹配建立；registry 只保留 `token_sha256`，客户端原始 secret 只能来自
-   `MEMPLEX_PRINCIPAL_TOKEN`。HTTP、CLI、MCP、Sync 和四宿主必须使用这个同一合同。
+   `MEMPLEX_PRINCIPAL_TOKEN`。HTTP、CLI、MCP、Sync 和所有受支持宿主必须使用同一合同。
    payload、工具参数、`owner` 或环境污染均不能升级或替换它。
 2. `user_id` / `project_path`：受管安装身份优先于 payload 与可覆盖环境变量；宿主事件
    的工作区路径会标准化为 `workspace_id`。这只保护受管进程不受普通输入覆盖；
    `local-process` 仅限 development 的同 UID 本机便利，不是多租户或同 UID 对手边界。
-3. `session_id`：从可信宿主事件上下文提取（Codex/OpenClaw/Hermes 均支持运行时注入）。
+3. `session_id`：从可信宿主事件上下文提取（Codex/OpenClaw/Hermes/Antigravity 均支持运行时注入）。
 4. `visibility`：默认 `workspace`，支持 `session`、`workspace`、`user`。
    - `session`：同 tenant + subject + workspace + 同一 `session_id` + 同一 agent。
    - `workspace`：同 tenant + 同一 `workspace_id`；允许该租户内不同 subject
@@ -71,7 +74,7 @@ provenance 的 legacy 数据加入回退链路。
 所有 MCP 数据入口都复用同一作用域合同：`search/add/get/update/delete/feedback/`
 `pending_reviews/resolve/observations` 不再直通全局 store；按 ID 的不可访问记录与
 不存在记录使用同一失败语义，避免泄露对象是否存在。`scope preview` 也只展示
-当前可信身份可见的样本，不返回全库总数。Codex 的临时 turn state 以
+当前可信身份可见的样本，不返回全库总数。Codex 与 Antigravity 的临时 turn state 均以
 `user_id + project_path + session_id` 联合分区，读取时再次校验三项身份。
 
 模型可控的运行时预算在 handler 之外仍会再次硬限制：搜索返回最多 100 项，
@@ -98,6 +101,7 @@ The portable profile registry is implemented in
 | Claude Code | plugin, MCP, lifecycle hooks, CLI | lifecycle prompt recall/tool observation plus MCP tools |
 | OpenClaw | plugin slot, CLI, MCP | triage, recall, dream shape; memory slot config |
 | Hermes | memory provider, CLI, MCP | sync after response plus candidate prefetch |
+| Antigravity | native plugin, MCP, lifecycle hooks, skills, rules, CLI | `SessionStart`/`PreInvocation` recall, `PostToolUse`/`Stop` capture, MCP tools |
 
 Discover profiles:
 
@@ -117,14 +121,18 @@ memplex --output json doctor --agent openclaw --target-dir "$OPENCLAW_CONFIG_DIR
 memplex --output json scope explain --agent openclaw --user-id alice --project-path "$PWD"
 ```
 
-`agent status --agent all` 会分别使用四个宿主的默认目录或对应环境变量；
-因为单个 `--target-dir` 无法表达四个不同根目录，组合使用会被明确拒绝。
+`agent status --agent all` 会分别使用所有受支持宿主的默认目录或对应环境变量；
+因为单个 `--target-dir` 无法表达多个不同根目录，组合使用会被明确拒绝。
 
 主机边界与升级后复核（开发边界）：
 
 - **升级要求**：每次主机升级或主机配置变更后，必须重新执行
   `memplex --output json doctor --agent <agent>` 与 `agent status --agent all`，并对齐
   host matrix 与托管路径漂移，避免把历史成功状态当作当前可用状态。
+- **Antigravity 边界**：支持通过 `~/.gemini/config`（或 `$ANTIGRAVITY_CONFIG_DIR`）安装为
+  `plugins/memplex-antigravity` 原生插件，覆盖 `plugin.json`、`mcp_config.json`、`hooks.json`、
+  `rules/AGENTS.md` 与 `skills/`；`G008` 发布级真实宿主签名门禁仍固定在自托管 runner
+  的四宿主（`claude-code`、`codex`、`hermes`、`openclaw`）上运行。
 - **Hermes 本机验真边界**：当前环境若无 `hermes` 命令，不可声称
   `Hermes` 已安装在本机可执行链路完成验真；仅可记录对官方精确
   `MemoryProvider` ABI/source 的 smoke 级验证（provider 形态与字段兼容）。
@@ -142,9 +150,11 @@ memplex agent install --agent codex
 memplex agent install --agent claude-code
 memplex agent install --agent openclaw --user-id alice --project-path /path/to/project
 memplex agent install --agent hermes --user-id alice --project-path /path/to/project
+memplex agent install --agent antigravity --user-id alice --project-path /path/to/project
 memplex agent install --agent all --user-id alice --project-path /path/to/project
 
 memplex agent uninstall --agent openclaw
+memplex agent uninstall --agent antigravity
 memplex agent uninstall --agent all
 ```
 
@@ -165,6 +175,7 @@ npx memplex setup --agent codex --project-path "$PWD"
 npx memplex setup --agent claude-code --project-path "$PWD"
 npx memplex setup --agent openclaw --project-path "$PWD"
 npx memplex setup --agent hermes --project-path "$PWD"
+npx memplex setup --agent antigravity --project-path "$PWD"
 npx memplex setup --agent all --project-path "$PWD"
 ```
 
@@ -194,13 +205,14 @@ npx memplex@3.3.0 setup
 ```
 
 Auto-detection checks local config directories and commands for Codex, Claude
-Code, OpenClaw, and Hermes. If the user knows the target, pass it explicitly:
+Code, OpenClaw, Hermes, and Antigravity. If the user knows the target, pass it explicitly:
 
 ```bash
 npx memplex@3.3.0 setup --agent codex --project-path "$PWD"
 npx memplex@3.3.0 setup --agent claude-code --project-path "$PWD"
 npx memplex@3.3.0 setup --agent openclaw --project-path "$PWD"
 npx memplex@3.3.0 setup --agent hermes --project-path "$PWD"
+npx memplex@3.3.0 setup --agent antigravity --project-path "$PWD"
 ```
 
 一次事务配置全部受支持宿主：
@@ -243,10 +255,18 @@ The installers are deliberately reversible:
   - 如果哈希不一致，卸载会回退 `memory.provider` 到安装前值或移除 provider
     键；其余用户改动保留。
   - 受管理标记约束，未被 Memplex 管理的 provider/plugin 不会被覆盖。
+- **Antigravity**：写入
+  `~/.gemini/config/config.json`（或 `$ANTIGRAVITY_CONFIG_DIR/config.json`）的
+  `plugins.memplex-antigravity.enabled = true`，并生成 `plugins/memplex-antigravity`
+  （含 `plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`、
+  `skills/` 与托管启动脚本 `scripts/antigravity-plugin.sh`）。可恢复行为：
+  - 如果配置哈希一致，卸载会完整回写安装前 `config.json` 内容与权限（若安装前不存在则删除）。
+  - 如果被改动过，卸载会清理或恢复 `plugins.memplex-antigravity`，保留其余用户配置。
+  - 受管理标记约束，未被 Memplex 管理的 `plugins/memplex-antigravity` 不会被覆盖。
 - 每个单宿主安装本身是事务性的：写入前只快照该宿主的明确托管路径；任一步
   失败都会恢复原文件内容/权限，并删除仅由本次尝试创建的托管目录。
 - `memplex agent install --agent all` 额外提供跨宿主事务：若中途安装失败，
-  顶层事务会恢复四宿主所有明确托管路径的调用前内容、目录、符号链接与完整权限
+  顶层事务会恢复所有宿主明确托管路径的调用前内容、目录、符号链接与完整权限
   位；调用前已安装的宿主会回到原状态，不会被普通卸载。
 
 ## 一键安装与卸载
@@ -256,10 +276,12 @@ memplex agent install --agent codex --user-id alice --project-path "$PWD"
 memplex agent install --agent claude-code --user-id alice --project-path "$PWD"
 memplex agent install --agent openclaw --user-id alice --project-path "$PWD"
 memplex agent install --agent hermes --user-id alice --project-path "$PWD"
+memplex agent install --agent antigravity --user-id alice --project-path "$PWD"
 
 memplex agent install --agent all --user-id alice --project-path "$PWD"
 
 memplex agent uninstall --agent openclaw
+memplex agent uninstall --agent antigravity
 memplex agent uninstall --agent all
 ```
 

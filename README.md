@@ -77,6 +77,7 @@ npx memplex@latest setup --agent codex --project-path "$PWD"
 npx memplex@latest setup --agent claude-code --project-path "$PWD"
 npx memplex@latest setup --agent openclaw --project-path "$PWD"
 npx memplex@latest setup --agent hermes --project-path "$PWD"
+npx memplex@latest setup --agent antigravity --project-path "$PWD"
 ```
 
 Install every supported local agent:
@@ -112,6 +113,7 @@ memplex setup --agent all --project-path "$PWD"
 | Codex / Claude Code | MCP / host-native wrapper | Codex: managed marketplace + plugin cache; Claude Code: registered and enabled local marketplace + lifecycle hooks |
 | OpenClaw | JS plugin + bundled Python bridge | `extensions/memplex` JS 插件 + `python -m memplex.adapters.openclaw_plugin` + `plugins.slots.memory = "memplex"` |
 | Hermes | official MemoryProvider wrapper | provider descriptor and `plugins/memplex`（使用固定官方源码与真实 CLI 验证） |
+| Antigravity | Native plugin + MCP + lifecycle hooks + rules + skills | `plugins/memplex-antigravity`（`plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`、`skills/`）+ `config.json` 启用项 |
 
 All installers are reversible and refuse to overwrite unmanaged existing
 Memplex entries.

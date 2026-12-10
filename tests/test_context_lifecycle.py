@@ -399,7 +399,7 @@ def test_final_context_missing_source_identity_never_matches_missing_caller(serv
     assert node.name not in recalled.context
 
 
-@pytest.mark.parametrize("agent", ["codex", "claude-code", "openclaw", "hermes"])
+@pytest.mark.parametrize("agent", ["codex", "claude-code", "openclaw", "hermes", "antigravity"])
 def test_final_context_team_and_cross_host_controls(service, monkeypatch, agent):
     team = _bound_node(service, "team-shared", knowledge_tier="team")
     private = _bound_node(service, "not-team")

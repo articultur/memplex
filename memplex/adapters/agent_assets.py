@@ -601,3 +601,158 @@ def register(ctx) -> None:
 ''',
         encoding="utf-8",
     )
+
+
+def _antigravity_rules_markdown() -> str:
+    return """# Memplex Cross-Host Memory
+
+- Antigravity lifecycle hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`) automatically recall relevant workspace/user/session memories before a turn and capture tool usage and completed turns afterward.
+- Explicit MCP tools (`memory_search`, `memory_add`, `memory_get`, `memory_update`, `memory_delete`, `memory_observations`, `memory_turn_begin`, `memory_turn_end`, `memory_feedback`, `memory_pending_reviews`, `memory_resolve`, `memory_health`) are exposed through the `memplex` MCP server.
+- Memories written with default `workspace` visibility under the same authenticated `user_id + canonical project_path` are shared across Antigravity, Codex, Claude Code, OpenClaw, and Hermes.
+- Do not pass identity fields (`user_id`, `agent`, `session_id`, `project_path`) in MCP tool arguments; the managed launcher binds identity at the process boundary.
+- Wrap sensitive secrets, tokens, or credentials in `<private>...</private>` so hooks and capture strip them before storage.
+"""
+
+
+def _write_antigravity_plugin(
+    plugin_dir: Path,
+    *,
+    user_id: str,
+    project_path: str,
+    source_root: str,
+    host_root: str,
+    install_state: dict[str, Any],
+) -> None:
+    from memplex.adapters._shared import get_plugin_source_dir
+    from memplex.adapters.agent_installer import (  # lazy: avoid circular import
+        _managed_identity_payload,
+        _package_version,
+    )
+
+    if plugin_dir.exists():
+        shutil.rmtree(plugin_dir)
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    source = get_plugin_source_dir()
+
+    _write_json(
+        plugin_dir / "plugin.json",
+        {
+            "name": "memplex",
+            "version": _package_version(),
+            "description": (
+                "Memplex persistent cross-host memory for Antigravity: "
+                "automatic recall/capture hooks, MCP tools, rules, and skills."
+            ),
+            "author": {
+                "name": "articultur",
+                "url": "https://github.com/articultur",
+            },
+            "homepage": "https://github.com/articultur/memplex#readme",
+            "repository": {
+                "type": "git",
+                "url": "https://github.com/articultur/memplex",
+            },
+        },
+    )
+
+    scripts_dir = plugin_dir / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    launcher_dst = scripts_dir / "antigravity-plugin.sh"
+    shutil.copy2(source / "scripts" / "antigravity-plugin.sh", launcher_dst)
+    launcher_dst.chmod(0o755)
+
+    skills_src = source / "skills"
+    if skills_src.is_dir():
+        shutil.copytree(
+            skills_src,
+            plugin_dir / "skills",
+            symlinks=False,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+
+    resolved_plugin = plugin_dir.resolve(strict=False)
+    resolved_launcher = (resolved_plugin / "scripts" / "antigravity-plugin.sh")
+    _write_json(
+        plugin_dir / "mcp_config.json",
+        {
+            "mcpServers": {
+                "memplex": {
+                    "command": "bash",
+                    "args": [str(resolved_launcher), "mcp"],
+                    "env": {
+                        "PLUGIN_ROOT": str(resolved_plugin),
+                    },
+                }
+            }
+        },
+    )
+
+    _write_json(
+        plugin_dir / "hooks.json",
+        {
+            "memplex": {
+                "enabled": True,
+                "SessionStart": [
+                    {
+                        "type": "command",
+                        "command": "bash ./scripts/antigravity-plugin.sh hook",
+                        "timeout": 30,
+                    }
+                ],
+                "PreInvocation": [
+                    {
+                        "type": "command",
+                        "command": "bash ./scripts/antigravity-plugin.sh hook",
+                        "timeout": 30,
+                    }
+                ],
+                "PostToolUse": [
+                    {
+                        "matcher": "*",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": "bash ./scripts/antigravity-plugin.sh hook",
+                                "timeout": 30,
+                            }
+                        ],
+                    }
+                ],
+                "Stop": [
+                    {
+                        "type": "command",
+                        "command": "bash ./scripts/antigravity-plugin.sh hook",
+                        "timeout": 60,
+                    }
+                ],
+            }
+        },
+    )
+
+    rules_dir = plugin_dir / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    (rules_dir / "AGENTS.md").write_text(_antigravity_rules_markdown(), encoding="utf-8")
+
+    managed = {
+        "by": "memplex",
+        "installer": "memplex",
+        "schema_version": 1,
+    }
+    identity_path = plugin_dir / "memplex-agent.json"
+    _write_json(
+        identity_path,
+        _managed_identity_payload(
+            agent="antigravity",
+            user_id=user_id,
+            project_path=project_path,
+            source_root=source_root,
+            host_root=host_root,
+            managed=managed,
+        ),
+    )
+    identity_path.chmod(0o600)
+
+    install_state_path = plugin_dir / ".memplex-install-state.json"
+    _write_json(install_state_path, install_state)
+    install_state_path.chmod(0o600)
+

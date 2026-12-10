@@ -281,7 +281,7 @@ def build_release_artifacts(
             env=env,
         )
         try:
-            npm_filename = json.loads(npm_result.stdout)[0]["filename"]
+            npm_filename = _extract_npm_pack_filename(npm_result.stdout)
         except (IndexError, KeyError, TypeError, json.JSONDecodeError) as exc:
             raise ReleaseIntegrityError("release_build_failed") from exc
 
@@ -319,6 +319,26 @@ def build_release_artifacts(
         ),
     )
     (output / "release-manifest.json").write_bytes(manifest.canonical_bytes() + b"\n")
+
+
+def _extract_npm_pack_filename(stdout: str) -> str:
+    payload = json.loads(stdout)
+    if isinstance(payload, list):
+        if len(payload) != 1 or not isinstance(payload[0], dict):
+            raise ReleaseIntegrityError("release_build_failed")
+        entry = payload[0]
+    elif isinstance(payload, dict):
+        if len(payload) != 1:
+            raise ReleaseIntegrityError("release_build_failed")
+        entry = next(iter(payload.values()))
+        if not isinstance(entry, dict):
+            raise ReleaseIntegrityError("release_build_failed")
+    else:
+        raise ReleaseIntegrityError("release_build_failed")
+    filename = entry.get("filename")
+    if not isinstance(filename, str) or not filename or Path(filename).name != filename:
+        raise ReleaseIntegrityError("release_build_failed")
+    return filename
 
 
 def _parser() -> argparse.ArgumentParser:

@@ -28,6 +28,7 @@ PACKAGED_ASSETS = (
     "_plugin/scripts/hook-runner.py",
     "_plugin/scripts/claude-hook.sh",
     "_plugin/scripts/codex-plugin.sh",
+    "_plugin/scripts/antigravity-plugin.sh",
     "_plugin/scripts/mcp-server.sh",
 )
 UV_PYTHON_INSTALL_DIR = subprocess.run(
@@ -93,6 +94,7 @@ def _isolated_env(root: Path) -> dict[str, str]:
         "CLAUDE_CONFIG_DIR": str(home / ".claude"),
         "OPENCLAW_CONFIG_DIR": str(home / ".openclaw"),
         "HERMES_CONFIG_DIR": str(home / ".hermes"),
+        "ANTIGRAVITY_CONFIG_DIR": str(home / ".gemini" / "config"),
         "UV_CACHE_DIR": str(root / "uv-cache"),
         "UV_PYTHON_INSTALL_DIR": UV_PYTHON_INSTALL_DIR,
         "npm_config_cache": str(root / "npm-cache"),
@@ -180,6 +182,7 @@ def test_wheel_fresh_install_reinstall_assets_and_uninstall_are_isolated(
             Path(env["CLAUDE_CONFIG_DIR"]),
             Path(env["OPENCLAW_CONFIG_DIR"]),
             Path(env["HERMES_CONFIG_DIR"]),
+            Path(env["ANTIGRAVITY_CONFIG_DIR"]),
         )
     )
 

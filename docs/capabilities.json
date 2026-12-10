@@ -6,7 +6,8 @@
     "claude-code",
     "codex",
     "openclaw",
-    "hermes"
+    "hermes",
+    "antigravity"
   ],
   "claims": {
     "current_test_status": "not_asserted",
@@ -250,7 +251,7 @@
       "mechanism_ref": "docs/capability-mechanisms.md#four-host-lifecycle",
       "code_refs": [
         "memplex/adapters/agent_installer.py:67-166",
-        "memplex/adapters/agent_installer.py:343-363",
+        "memplex/adapters/agent_installer.py:347-367",
         "memplex/adapters/runtime_status.py:38-151",
         "memplex/host_lifecycle.py:211-244",
         "memplex/host_lifecycle.py:282-394"

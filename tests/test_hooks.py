@@ -1719,6 +1719,7 @@ class TestCLI:
             "claude-code",
             "openclaw",
             "hermes",
+            "antigravity",
         }
         assert all(item["status"] == "planned" for item in data)
 

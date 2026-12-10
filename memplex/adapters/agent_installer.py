@@ -289,6 +289,10 @@ def inspect_agent_installation(
             errors=drift_reasons,
         )
         managed = managed and identity_valid
+    elif selected_host == "antigravity":
+        installed, selected, managed, footprint, identity = _inspect_antigravity(
+            paths, root, missing_paths, drift_reasons
+        )
     else:
         config_path = paths["config"]
         provider_path = paths["provider_config"]
@@ -365,6 +369,40 @@ def inspect_agent_installation(
     }
 
 
+def _inspect_antigravity(
+    paths: dict[str, Path],
+    root: Path,
+    missing_paths: list[str],
+    drift_reasons: list[str],
+) -> tuple[bool, bool, bool, bool, dict[str, Any]]:
+    config_path = paths["config"]
+    plugin_dir = paths["plugin"]
+    identity_path = paths["identity"]
+    required = {
+        "plugin_manifest": paths["plugin_manifest"],
+        "mcp_config": paths["mcp_config"],
+        "hooks_config": paths["hooks_config"],
+        "plugin_launcher": paths["plugin_launcher"],
+        "rules_file": paths["rules_file"],
+        "managed_marker": paths["managed_marker"],
+        "identity": identity_path,
+    }
+    config = _safe_read_json(config_path, drift_reasons) if config_path.exists() else {}
+    plugins = config.get("plugins", {}) if isinstance(config, dict) else {}
+    entry = plugins.get("memplex-antigravity", {}) if isinstance(plugins, dict) else {}
+    selected = isinstance(entry, dict) and entry.get("enabled") is True
+    managed = _is_managed_antigravity_plugin(plugin_dir)
+    installed = _required_paths_exist(required, missing_paths)
+    footprint = plugin_dir.exists() or bool(entry) or selected
+    identity, identity_valid = _installation_identity(
+        identity_path,
+        expected_agent="antigravity",
+        expected_host_root=root,
+        errors=drift_reasons,
+    )
+    return installed, selected, managed and identity_valid, footprint, identity
+
+
 
 # Re-export the split-out install-transaction machinery so existing
 # imports and bare-name calls in this module keep resolving.
@@ -434,13 +472,13 @@ def _installation_identity(
 def _expand_agents(agent: str) -> list[str]:
     requested = (agent or "auto").strip().lower()
     if requested == "all":
-        return ["codex", "claude-code", "openclaw", "hermes"]
+        return ["codex", "claude-code", "openclaw", "hermes", "antigravity"]
     if requested == "auto":
         detected = _detect_agents()
         if not detected:
             raise ValueError(
                 "No supported local agents detected. Re-run with "
-                "--agent codex|claude-code|openclaw|hermes|all."
+                "--agent codex|claude-code|openclaw|hermes|antigravity|all."
             )
         return detected
     return [get_agent_manifest(requested)["name"]]
@@ -453,6 +491,7 @@ def _detect_agents() -> list[str]:
         ("claude-code", "CLAUDE_CONFIG_DIR", ".claude", "claude"),
         ("openclaw", "OPENCLAW_CONFIG_DIR", ".openclaw", "openclaw"),
         ("hermes", "HERMES_CONFIG_DIR", ".hermes", "hermes"),
+        ("antigravity", "ANTIGRAVITY_CONFIG_DIR", ".gemini/config", "agy"),
     ]
     for name, env_name, default_name, command in checks:
         root = Path(os.environ.get(env_name, Path.home() / default_name)).expanduser()
@@ -1410,6 +1449,225 @@ def _uninstall_hermes(
     )
 
 
+def _antigravity_prior_state(
+    config_path: Path,
+    install_state_path: Path,
+) -> tuple[bool, str, dict[str, Any], bool, str, bool, int, bool, bool, Any]:
+    config_existed = config_path.exists()
+    existing_text = config_path.read_text(encoding="utf-8") if config_existed else "{}\n"
+    config = _read_json(config_path)
+    plugins = config.get("plugins", {})
+    if not isinstance(plugins, dict):
+        raise ValueError("Antigravity config.json plugins must be an object.")  # noqa: TRY004 - exact-type check is deliberate (blocks bool/int equivalence and subclass bypass)
+    existing_entry = plugins.get("memplex-antigravity")
+    if existing_entry is not None and not isinstance(existing_entry, dict):
+        raise ValueError(
+            "Antigravity config.json plugins.memplex-antigravity must be an object."
+        )
+
+    prior_state = _read_json(install_state_path) if install_state_path.exists() else {}
+    existing_hash = hashlib.sha256(existing_text.encode()).hexdigest()
+    prior_hash_matches = bool(
+        prior_state.get("installedSha256")
+        and prior_state.get("installedSha256") == existing_hash
+        and isinstance(prior_state.get("originalText"), str)
+    )
+    previous_present = "memplex-antigravity" in plugins
+    previous_entry = existing_entry
+    if prior_hash_matches:
+        return (
+            config_existed,
+            existing_text,
+            plugins,
+            True,
+            str(prior_state["originalText"]),
+            bool(prior_state.get("originalExisted", config_existed)),
+            int(prior_state.get("originalMode", 0o600)),
+            bool(prior_state.get("restoreExact", True)),
+            bool(prior_state.get("previousPluginEntryPresent", False)),
+            prior_state.get("previousPluginEntry"),
+        )
+    if prior_state:
+        return (
+            config_existed,
+            existing_text,
+            plugins,
+            False,
+            str(prior_state.get("originalText", existing_text)),
+            bool(prior_state.get("originalExisted", config_existed)),
+            int(prior_state.get("originalMode", 0o600)),
+            False,
+            bool(prior_state.get("previousPluginEntryPresent", False)),
+            prior_state.get("previousPluginEntry"),
+        )
+    original_mode = config_path.stat().st_mode & 0o777 if config_existed else 0o600
+    return (
+        config_existed,
+        existing_text,
+        plugins,
+        False,
+        existing_text,
+        config_existed,
+        original_mode,
+        True,
+        previous_present,
+        previous_entry,
+    )
+
+
+def _install_antigravity(
+    target_dir: str | Path | None,
+    user_id: str | None,
+    project_path: str | Path | None,
+    *,
+    dry_run: bool,
+) -> AgentInstallResult:
+    root = _target_dir(target_dir, "ANTIGRAVITY_CONFIG_DIR", ".gemini/config")
+    config_path = root / "config.json"
+    plugin_dir = root / "plugins" / "memplex-antigravity"
+    install_state_path = plugin_dir / ".memplex-install-state.json"
+
+    if plugin_dir.exists() and not _is_managed_antigravity_plugin(plugin_dir):
+        raise ValueError(
+            "Antigravity plugins/memplex-antigravity already exists and is not managed by "
+            "Memplex. Remove or rename it before running memplex agent install."
+        )
+
+    (
+        _config_existed,
+        existing_text,
+        _plugins,
+        _prior_matched,
+        original_text,
+        original_existed,
+        original_mode,
+        restore_exact,
+        previous_present,
+        previous_entry,
+    ) = _antigravity_prior_state(config_path, install_state_path)
+
+    installed_text = set_jsonc_path(
+        existing_text,
+        ("plugins", "memplex-antigravity", "enabled"),
+        True,
+    )
+    parsed_installed = json.loads(_strip_jsonc(installed_text))
+    if parsed_installed["plugins"]["memplex-antigravity"]["enabled"] is not True:
+        raise ValueError("Failed to prepare Antigravity plugin configuration.")
+
+    resolved_user_id = _resolved_user_id(user_id)
+    resolved_project_path = _resolved_project_path(project_path)
+    source_root = str(Path(__file__).resolve().parents[2])
+    managed = {
+        "by": "memplex",
+        "installer": "memplex",
+        "schema_version": 1,
+    }
+
+    if not dry_run:
+        snapshots, snapshot_root = _snapshot_install_paths([config_path, plugin_dir])
+        root.mkdir(parents=True, exist_ok=True)
+        try:
+            _write_antigravity_plugin(
+                plugin_dir,
+                user_id=resolved_user_id,
+                project_path=resolved_project_path,
+                source_root=source_root,
+                host_root=str(root.resolve()),
+                install_state={
+                    "managed": managed,
+                    "originalText": original_text,
+                    "originalExisted": original_existed,
+                    "originalMode": original_mode,
+                    "installedSha256": hashlib.sha256(installed_text.encode()).hexdigest(),
+                    "restoreExact": restore_exact,
+                    "previousPluginEntryPresent": previous_present,
+                    "previousPluginEntry": previous_entry,
+                },
+            )
+            _write_text_atomic(config_path, installed_text)
+        except Exception:
+            restore_errors = _restore_install_snapshot(snapshots, snapshot_root)
+            if restore_errors:
+                msg = "; ".join(restore_errors)
+                raise RuntimeError(
+                    "Memplex Antigravity install failed and rollback encountered errors: " + msg
+                )
+            raise
+        finally:
+            _cleanup_snapshot_root(snapshot_root)
+
+    return AgentInstallResult(
+        agent="antigravity",
+        action="install",
+        status="planned" if dry_run else "installed",
+        files=[
+            str(config_path),
+            str(plugin_dir / "plugin.json"),
+            str(plugin_dir / "mcp_config.json"),
+            str(plugin_dir / "hooks.json"),
+            str(plugin_dir / "scripts" / "antigravity-plugin.sh"),
+            str(plugin_dir / "rules" / "AGENTS.md"),
+            str(plugin_dir / "skills"),
+            str(plugin_dir / "memplex-agent.json"),
+        ],
+        message="Installed and enabled the native Memplex Antigravity plugin.",
+        next_steps=["Restart or open Antigravity to activate hooks, MCP tools, rules, and skills."],
+    )
+
+
+def _uninstall_antigravity(
+    target_dir: str | Path | None,
+    *,
+    dry_run: bool,
+) -> AgentInstallResult:
+    root = _target_dir(target_dir, "ANTIGRAVITY_CONFIG_DIR", ".gemini/config")
+    config_path = root / "config.json"
+    plugin_dir = root / "plugins" / "memplex-antigravity"
+    install_state_path = plugin_dir / ".memplex-install-state.json"
+    managed = plugin_dir.exists() and _is_managed_antigravity_plugin(plugin_dir)
+    if config_path.exists() and managed:
+        current_text = config_path.read_text(encoding="utf-8")
+        state = _read_json(install_state_path) if install_state_path.exists() else {}
+        current_hash = hashlib.sha256(current_text.encode()).hexdigest()
+        can_restore_exact = bool(
+            state.get("restoreExact")
+            and state.get("installedSha256") == current_hash
+            and isinstance(state.get("originalText"), str)
+        )
+        if can_restore_exact:
+            if not dry_run:
+                if state.get("originalExisted"):
+                    _write_text_atomic(config_path, str(state["originalText"]))
+                    config_path.chmod(int(state.get("originalMode", 0o600)))
+                else:
+                    config_path.unlink()
+        else:
+            if state.get("previousPluginEntryPresent"):
+                updated_text = set_jsonc_path(
+                    current_text,
+                    ("plugins", "memplex-antigravity"),
+                    state.get("previousPluginEntry"),
+                )
+            else:
+                updated_text = remove_jsonc_path(
+                    current_text,
+                    ("plugins", "memplex-antigravity"),
+                )
+            if updated_text != current_text and not dry_run:
+                _write_text_atomic(config_path, updated_text)
+    if managed and not dry_run:
+        shutil.rmtree(plugin_dir)
+    return AgentInstallResult(
+        agent="antigravity",
+        action="uninstall",
+        status="planned" if dry_run else "uninstalled",
+        files=[str(config_path), str(plugin_dir)],
+        message="Removed the managed Memplex Antigravity plugin and configuration entry.",
+        next_steps=["Restart Antigravity to unload Memplex hooks, MCP tools, rules, and skills."],
+    )
+
+
 def _target_dir(
     explicit: str | Path | None,
     env_name: str,
@@ -1541,6 +1799,7 @@ def _write_text_atomic(path: Path, text: str) -> None:
 # Re-export the split-out embedded asset writers.
 from memplex.adapters.agent_assets import (
     _openclaw_plugin_javascript,
+    _write_antigravity_plugin,
     _write_hermes_provider_plugin,
     _write_openclaw_extension,
 )
@@ -1601,6 +1860,12 @@ def _is_managed_openclaw_extension(extension_dir: Path) -> bool:
 def _is_managed_hermes_plugin(plugin_dir: Path) -> bool:
     return _is_managed_json_file(plugin_dir / "memplex-agent.json") or _is_managed_json_file(
         plugin_dir / "memplex.json"
+    )
+
+
+def _is_managed_antigravity_plugin(plugin_dir: Path) -> bool:
+    return _is_managed_json_file(plugin_dir / "memplex-agent.json") or _is_managed_json_file(
+        plugin_dir / ".memplex-install-state.json"
     )
 
 
@@ -1680,6 +1945,11 @@ _INSTALLERS: dict[str, AgentInstallerSpec] = {
     "hermes": AgentInstallerSpec(
         install=_install_hermes,
         uninstall=_uninstall_hermes,
+        needs_identity=True,
+    ),
+    "antigravity": AgentInstallerSpec(
+        install=_install_antigravity,
+        uninstall=_uninstall_antigravity,
         needs_identity=True,
     ),
 }

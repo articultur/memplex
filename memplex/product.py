@@ -60,7 +60,7 @@ SCOPE_DESCRIPTIONS: dict[str, str] = {
     "session": "Only this agent session/conversation.",
     "project": "The current project path.",
     "user": "User-wide memory for this operator.",
-    "agent": "Agent-specific memory such as codex, claude-code, openclaw, or hermes.",
+    "agent": "Agent-specific memory such as codex, claude-code, openclaw, hermes, or antigravity.",
     "global": "Explicitly shared memory. Memplex does not promote data here implicitly.",
 }
 

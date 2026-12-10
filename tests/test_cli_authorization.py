@@ -186,7 +186,7 @@ def test_production_cli_sync_pull_uses_the_principal_scoped_sync_facade(monkeypa
     assert store.contexts[0].agent_id == "cli"
 
 
-@pytest.mark.parametrize("agent", ["codex", "claude-code", "openclaw", "hermes"])
+@pytest.mark.parametrize("agent", ["codex", "claude-code", "openclaw", "hermes", "antigravity"])
 def test_agent_cli_development_preserves_local_process_scope(tmp_path, monkeypatch, capsys, agent):
     """CLI-generated development fallback must not erase local adapter scope."""
     monkeypatch.setenv("MEMPLEX_DEPLOYMENT_PROFILE", "development")

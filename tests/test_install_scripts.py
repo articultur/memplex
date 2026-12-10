@@ -326,9 +326,65 @@ def test_npm_memplex_pack_contains_only_version_bound_local_installer() -> None:
     )
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
+    assert isinstance(payload, (list, dict))
     assert len(payload) == 1
-    assert {item["path"] for item in payload[0]["files"]} == {
+    entry = payload[0] if isinstance(payload, list) else next(iter(payload.values()))
+    assert isinstance(entry, dict)
+    assert {item["path"] for item in entry["files"]} == {
         "bin/memplex.js",
         "install-agent.sh",
         "package.json",
     }
+
+
+def test_agent_installer_antigravity_dry_run_and_auto_detection(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    ag_dir = home / ".gemini" / "config"
+    ag_dir.mkdir(parents=True)
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+
+    auto_result = subprocess.run(
+        [
+            "bash",
+            str(AGENT_INSTALLER),
+            "--dry-run",
+            "--venv-dir",
+            str(tmp_path / "venv"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=env,
+        check=False,
+    )
+    assert auto_result.returncode == 0, auto_result.stderr
+    assert "detected agents: antigravity" in auto_result.stdout
+    assert "-m memplex agent install --agent antigravity" in auto_result.stdout
+
+    explicit_result = subprocess.run(
+        [
+            "bash",
+            str(AGENT_INSTALLER),
+            "--dry-run",
+            "--agent",
+            "antigravity",
+            "--antigravity-config-dir",
+            str(tmp_path / "custom-ag"),
+            "--project-path",
+            "/repo/a",
+            "--user-id",
+            "alice",
+            "--venv-dir",
+            str(tmp_path / "venv"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=env,
+        check=False,
+    )
+    assert explicit_result.returncode == 0, explicit_result.stderr
+    assert "-m memplex agent install --agent antigravity" in explicit_result.stdout
+    assert "--project-path /repo/a" in explicit_result.stdout
+    assert "--user-id alice" in explicit_result.stdout
+

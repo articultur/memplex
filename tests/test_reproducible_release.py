@@ -138,3 +138,33 @@ def test_release_builder_rejects_source_tree_symlinks(
 
     assert exc_info.value.code == "release_source_invalid"
     assert "outside-secret" not in str(exc_info.value)
+
+
+def test_extract_npm_pack_filename_supports_npm_list_and_object_shapes() -> None:
+    module = _build_module()
+
+    assert module._extract_npm_pack_filename('[{"filename": "memplex-3.4.1.tgz"}]') == (
+        "memplex-3.4.1.tgz"
+    )
+    assert (
+        module._extract_npm_pack_filename('{"memplex": {"filename": "memplex-3.4.1.tgz"}}')
+        == "memplex-3.4.1.tgz"
+    )
+
+    invalid_payloads = (
+        "[]",
+        "{}",
+        '[{"filename": "a.tgz"}, {"filename": "b.tgz"}]',
+        '{"a": {"filename": "a.tgz"}, "b": {"filename": "b.tgz"}}',
+        '["not-a-dict"]',
+        '{"memplex": "not-a-dict"}',
+        '"unexpected-string"',
+        '[{"other": "value"}]',
+        '{"memplex": {"filename": ""}}',
+        '{"memplex": {"filename": "../evil.tgz"}}',
+    )
+    for raw_payload in invalid_payloads:
+        with pytest.raises(ReleaseIntegrityError) as exc_info:
+            module._extract_npm_pack_filename(raw_payload)
+        assert exc_info.value.code == "release_build_failed"
+

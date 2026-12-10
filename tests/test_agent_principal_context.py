@@ -172,7 +172,7 @@ def test_explicit_trusted_authorization_cannot_be_replaced_by_runtime_user_argum
     assert stored.provenance["authentication_id"] == "managed-install"
 
 
-@pytest.mark.parametrize("agent", ["codex", "claude-code", "openclaw", "hermes"])
+@pytest.mark.parametrize("agent", ["codex", "claude-code", "openclaw", "hermes", "antigravity"])
 def test_registry_wildcard_credential_projects_one_production_principal_across_hosts(
     monkeypatch,
     agent,

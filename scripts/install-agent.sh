@@ -12,7 +12,7 @@ Usage:
 
 Options:
   --agent <name>          Agent to install: auto, codex, claude-code, openclaw,
-                          hermes, or all. Default: auto.
+                          hermes, antigravity, or all. Default: auto.
   --project-path <path>   Project path used for Memplex memory isolation.
                           Default: current directory.
   --user-id <id>          Memplex user id. Default: $USER or local-user.
@@ -28,6 +28,9 @@ Options:
                           OPENCLAW_CONFIG_DIR.
   --hermes-config-dir <path>
                           Hermes config directory, exported as HERMES_CONFIG_DIR.
+  --antigravity-config-dir <path>
+                          Antigravity config directory, exported as
+                          ANTIGRAVITY_CONFIG_DIR.
   --uninstall             Remove the selected Memplex integration.
   --dry-run               Print commands without executing them.
   -h, --help              Show this help.
@@ -35,11 +38,12 @@ Options:
 Environment overrides:
   MEMPLEX_AGENT, MEMPLEX_PROJECT_PATH, MEMPLEX_USER_ID,
   MEMPLEX_VENV_DIR, MEMPLEX_DRY_RUN, CODEX_HOME, CLAUDE_CONFIG_DIR,
-  OPENCLAW_CONFIG_DIR, HERMES_CONFIG_DIR, PYTHON
+  OPENCLAW_CONFIG_DIR, HERMES_CONFIG_DIR, ANTIGRAVITY_CONFIG_DIR, PYTHON
 
 Examples:
   npx memplex@3.4.1 setup
   npx memplex@3.4.1 setup --agent codex
+  npx memplex@3.4.1 setup --agent antigravity
   npx memplex@3.4.1 setup --agent all
 USAGE
 }
@@ -88,7 +92,7 @@ find_python() {
 
 agent_supported() {
   case "$1" in
-    codex|claude-code|openclaw|hermes|all|auto)
+    codex|claude-code|openclaw|hermes|antigravity|all|auto)
       return 0
       ;;
     *)
@@ -110,6 +114,9 @@ detect_agents() {
   fi
   if [[ -d "${HERMES_CONFIG_DIR:-$HOME/.hermes}" ]] || command -v hermes >/dev/null 2>&1; then
     found+=("hermes")
+  fi
+  if [[ -d "${ANTIGRAVITY_CONFIG_DIR:-$HOME/.gemini/config}" ]] || command -v agy >/dev/null 2>&1; then
+    found+=("antigravity")
   fi
   printf '%s\n' "${found[@]}"
 }
@@ -195,6 +202,11 @@ while [[ $# -gt 0 ]]; do
       export HERMES_CONFIG_DIR="$2"
       shift 2
       ;;
+    --antigravity-config-dir)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      export ANTIGRAVITY_CONFIG_DIR="$2"
+      shift 2
+      ;;
     --uninstall)
       ACTION="uninstall"
       shift
@@ -227,7 +239,7 @@ if [[ "$AGENT" == "auto" ]]; then
     [[ -n "$detected_agent" ]] && SELECTED_AGENTS+=("$detected_agent")
   done < <(detect_agents)
   if [[ "${#SELECTED_AGENTS[@]}" -eq 0 ]]; then
-    die "no supported local agents detected; rerun with --agent codex|claude-code|openclaw|hermes|all"
+    die "no supported local agents detected; rerun with --agent codex|claude-code|openclaw|hermes|antigravity|all"
   fi
   log "detected agents: ${SELECTED_AGENTS[*]}"
 else

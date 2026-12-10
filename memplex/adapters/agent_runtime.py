@@ -1,7 +1,7 @@
 """Portable agent memory runtime.
 
-This module gives Codex, Claude Code, OpenClaw, Hermes, and similar agents a
-shared production-to-consumption loop:
+This module gives Codex, Claude Code, OpenClaw, Hermes, Antigravity, and similar
+agents a shared production-to-consumption loop:
 
 1. recall relevant memories before a prompt;
 2. capture a completed turn in the background path;
@@ -217,6 +217,42 @@ AGENT_PROFILES: dict[str, AgentProfile] = {
             },
         },
     ),
+    "antigravity": AgentProfile(
+        name="antigravity",
+        display_name="Antigravity",
+        integration_modes=["native-plugin", "mcp", "lifecycle-hooks", "skills", "rules", "cli"],
+        hook_events=["SessionStart", "PreInvocation", "PostToolUse", "Stop"],
+        tools=[
+            "memory_search",
+            "memory_add",
+            "memory_get",
+            "memory_update",
+            "memory_delete",
+            "memory_feedback",
+            "memory_pending_reviews",
+            "memory_resolve",
+            "memory_health",
+            "memory_observations",
+            "memory_turn_begin",
+            "memory_turn_end",
+        ],
+        capabilities={
+            "auto_capture": True,
+            "auto_recall": True,
+            "background_consolidation": True,
+            "zero_latency_prefetch": False,
+        },
+        config={
+            "plugin": "plugins/memplex-antigravity/plugin.json",
+            "mcp": {"command": "python -m memplex.adapters.antigravity_plugin mcp"},
+            "hooks": {
+                "config": "plugins/memplex-antigravity/hooks.json",
+                "pre_invocation": "bash ./scripts/antigravity-plugin.sh hook",
+            },
+            "rules": "plugins/memplex-antigravity/rules/AGENTS.md",
+            "skills": "plugins/memplex-antigravity/skills/",
+        },
+    ),
 }
 
 def _normalise_agent(agent: str) -> str:
@@ -226,6 +262,10 @@ def _normalise_agent(agent: str) -> str:
         "claudecode": "claude-code",
         "claude_code": "claude-code",
         "open-claw": "openclaw",
+        "agy": "antigravity",
+        "anti-gravity": "antigravity",
+        "antigravity-cli": "antigravity",
+        "antigravity-ide": "antigravity",
     }
     return aliases.get(key, key)
 

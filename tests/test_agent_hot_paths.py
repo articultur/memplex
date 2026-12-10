@@ -573,6 +573,7 @@ def test_claude_hook_manifest_commands_use_configured_python(tmp_path):
         ("codex-plugin.sh", "PLUGIN_ROOT"),
         ("claude-hook.sh", "CLAUDE_PLUGIN_ROOT"),
         ("mcp-server.sh", "MEMPLEX_PLUGIN_ROOT"),
+        ("antigravity-plugin.sh", "PLUGIN_ROOT"),
     ],
 )
 def test_plugin_launchers_use_persisted_interpreter_and_fail_closed(tmp_path, launcher, root_variable):
@@ -580,11 +581,10 @@ def test_plugin_launchers_use_persisted_interpreter_and_fail_closed(tmp_path, la
 
     host_root = tmp_path / "managed-host-root"
     host_root.mkdir()
-    relative_plugin = (
-        Path("plugins/marketplaces/memplex/plugin")
-        if launcher == "codex-plugin.sh"
-        else Path("plugins/marketplaces/articultur/plugin")
-    )
+    relative_plugin = {
+        "codex-plugin.sh": Path("plugins/marketplaces/memplex/plugin"),
+        "antigravity-plugin.sh": Path("plugins/memplex-antigravity"),
+    }.get(launcher, Path("plugins/marketplaces/articultur/plugin"))
     plugin_root = host_root / relative_plugin
     plugin_root.parent.mkdir(parents=True)
     shutil.copytree(PROJECT_ROOT / "plugin", plugin_root)
@@ -596,10 +596,14 @@ def test_plugin_launchers_use_persisted_interpreter_and_fail_closed(tmp_path, la
         encoding="utf-8",
     )
     recorded_python.chmod(0o755)
+    selected_agent = {
+        "codex-plugin.sh": "codex",
+        "antigravity-plugin.sh": "antigravity",
+    }.get(launcher, "claude-code")
     (plugin_root / "memplex-agent.json").write_text(
         json.dumps(
             {
-                "agent": "codex" if launcher == "codex-plugin.sh" else "claude-code",
+                "agent": selected_agent,
                 "user_id": "launcher-test",
                 "project_path": str(tmp_path),
                 "python": str(recorded_python),
@@ -623,7 +627,7 @@ def test_plugin_launchers_use_persisted_interpreter_and_fail_closed(tmp_path, la
         "MEMPLEX_TEST_INTERPRETER_MARKER": str(marker),
     }
     command = ["bash", str(plugin_root / "scripts" / launcher)]
-    if launcher == "codex-plugin.sh":
+    if launcher in {"codex-plugin.sh", "antigravity-plugin.sh"}:
         command.append("mcp")
     elif launcher == "claude-hook.sh":
         command.append("setup")
@@ -645,6 +649,7 @@ def test_plugin_launchers_use_persisted_interpreter_and_fail_closed(tmp_path, la
         ("codex-plugin.sh", "PLUGIN_ROOT", "codex"),
         ("claude-hook.sh", "CLAUDE_PLUGIN_ROOT", "claude-code"),
         ("mcp-server.sh", "MEMPLEX_PLUGIN_ROOT", "claude-code"),
+        ("antigravity-plugin.sh", "PLUGIN_ROOT", "antigravity"),
     ],
 )
 @pytest.mark.parametrize(
@@ -667,7 +672,7 @@ def test_plugin_launchers_reject_missing_or_weak_installation_identity(
     if identity_text is not None:
         (plugin_root / "memplex-agent.json").write_text(identity_text, encoding="utf-8")
     command = ["bash", str(plugin_root / "scripts" / launcher)]
-    command.extend(["mcp"] if agent == "codex" else ["setup"])
+    command.extend(["mcp"] if agent in {"codex", "antigravity"} else ["setup"])
     result = subprocess.run(
         command,
         capture_output=True,
@@ -687,6 +692,7 @@ def test_plugin_launchers_reject_missing_or_weak_installation_identity(
         ("codex-plugin.sh", "PLUGIN_ROOT", "codex", "CODEX_HOME"),
         ("claude-hook.sh", "CLAUDE_PLUGIN_ROOT", "claude-code", "CLAUDE_CONFIG_DIR"),
         ("mcp-server.sh", "MEMPLEX_PLUGIN_ROOT", "claude-code", "CLAUDE_CONFIG_DIR"),
+        ("antigravity-plugin.sh", "PLUGIN_ROOT", "antigravity", "ANTIGRAVITY_CONFIG_DIR"),
     ],
 )
 def test_plugin_launchers_bind_runtime_to_identity_host_root(
@@ -694,11 +700,10 @@ def test_plugin_launchers_bind_runtime_to_identity_host_root(
 ):
     host_root = tmp_path / "managed-host-root"
     host_root.mkdir()
-    relative_plugin = (
-        Path("plugins/marketplaces/memplex/plugin")
-        if agent == "codex"
-        else Path("plugins/marketplaces/articultur/plugin")
-    )
+    relative_plugin = {
+        "codex": Path("plugins/marketplaces/memplex/plugin"),
+        "antigravity": Path("plugins/memplex-antigravity"),
+    }.get(agent, Path("plugins/marketplaces/articultur/plugin"))
     plugin_root = host_root / relative_plugin
     plugin_root.parent.mkdir(parents=True)
     shutil.copytree(PROJECT_ROOT / "plugin", plugin_root)
@@ -729,7 +734,7 @@ def test_plugin_launchers_bind_runtime_to_identity_host_root(
         encoding="utf-8",
     )
     command = ["bash", str(plugin_root / "scripts" / launcher)]
-    command.extend(["mcp"] if agent == "codex" else ["setup"])
+    command.extend(["mcp"] if agent in {"codex", "antigravity"} else ["setup"])
     result = subprocess.run(
         command,
         capture_output=True,
@@ -769,6 +774,12 @@ def test_plugin_launchers_bind_runtime_to_identity_host_root(
             "claude-code",
             Path("plugins/marketplaces/articultur/plugin"),
         ),
+        (
+            "antigravity-plugin.sh",
+            "PLUGIN_ROOT",
+            "antigravity",
+            Path("plugins/memplex-antigravity"),
+        ),
     ],
 )
 def test_plugin_launchers_reject_identity_for_another_host_root(
@@ -801,7 +812,7 @@ def test_plugin_launchers_reject_identity_for_another_host_root(
         encoding="utf-8",
     )
     command = ["bash", str(plugin_root / "scripts" / launcher)]
-    command.extend(["mcp"] if agent == "codex" else ["setup"])
+    command.extend(["mcp"] if agent in {"codex", "antigravity"} else ["setup"])
     result = subprocess.run(
         command,
         capture_output=True,
@@ -824,6 +835,7 @@ SYNCED_PLUGIN_FILES = [
     ".codex-plugin/plugin.json",
     "hooks/hooks.json",
     "hooks/hooks-codex.json",
+    "scripts/antigravity-plugin.sh",
     "scripts/codex-plugin.sh",
     "scripts/claude-hook.sh",
     "scripts/hook-runner.py",

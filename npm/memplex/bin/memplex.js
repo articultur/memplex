@@ -17,7 +17,7 @@ Usage:
   npx memplex --version
 
 Common options:
-  --agent <name>          auto, codex, claude-code, openclaw, hermes, or all
+  --agent <name>          auto, codex, claude-code, openclaw, hermes, antigravity, or all
   --project-path <path>   Project path for memory isolation
   --user-id <id>          User id for memory namespace
   --dry-run               Show planned commands/files

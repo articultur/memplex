@@ -228,6 +228,7 @@ files = [
     # Remaining clean adapters.  hermes_memory_provider stays out: it imports
     # the external Hermes ``agent.memory_provider`` package.
     "memplex/adapters/__init__.py",
+    "memplex/adapters/antigravity_plugin.py",
     "memplex/adapters/claude_skill.py",
     "memplex/adapters/codex_plugin.py",
     "memplex/adapters/jsonc_edit.py",
@@ -438,6 +439,7 @@ forbidden_modules = [
     "memplex.adapters.cli",
     "memplex.adapters.http_api",
     "memplex.adapters.mcp_server",
+    "memplex.adapters.antigravity_plugin",
     "memplex.adapters.claude_skill",
     "memplex.adapters.codex_plugin",
     "memplex.adapters.openclaw_plugin",

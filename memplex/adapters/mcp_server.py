@@ -341,13 +341,13 @@ _TOOL_DEFINITIONS = [
     },
     {
         "name": "memory_agent_manifest",
-        "description": "Return integration manifest for Codex, Claude Code, OpenClaw, Hermes, or another supported agent.",
+        "description": "Return integration manifest for Codex, Claude Code, OpenClaw, Hermes, Antigravity, or another supported agent.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "agent": {
                     "type": "string",
-                    "description": "Agent id: codex | claude-code | openclaw | hermes",
+                    "description": "Agent id: codex | claude-code | openclaw | hermes | antigravity",
                     "default": "codex",
                 },
             },

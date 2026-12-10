@@ -448,6 +448,7 @@ def test_ci_type_postgres_and_supply_chain_gates_cover_real_release_boundaries()
         "memplex/sync_protocol.py",
         "memplex/worker.py",
         "memplex/adapters/__init__.py",
+        "memplex/adapters/antigravity_plugin.py",
         "memplex/adapters/claude_skill.py",
         "memplex/adapters/codex_plugin.py",
         "memplex/adapters/jsonc_edit.py",
