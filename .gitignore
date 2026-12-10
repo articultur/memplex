@@ -33,7 +33,8 @@ htmlcov/
 .superpowers/
 .claude/
 .codex/
-.agents/
+.agents/*
+!.agents/environment.json
 .gitnexus/
 .zcode/
 
