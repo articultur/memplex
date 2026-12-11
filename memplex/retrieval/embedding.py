@@ -20,14 +20,111 @@ Usage::
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import math
 import os
+import re
 import threading
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Optional
 
 from memplex.models import Function, RefreshResult
+
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+_WORD_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_EN_SUFFIXES = (
+    "ation",
+    "ition",
+    "ments",
+    "ment",
+    "ness",
+    "ings",
+    "ing",
+    "ies",
+    "ied",
+    "ers",
+    "er",
+    "est",
+    "ed",
+    "ly",
+    "es",
+    "s",
+)
+
+
+def _light_stem(token: str) -> str:
+    """Strip one common English inflection suffix while keeping >=3-char root."""
+    for suffix in _EN_SUFFIXES:
+        if token.endswith(suffix) and len(token) - len(suffix) >= 3:
+            return token[: -len(suffix)]
+    return token
+
+
+_LEXICAL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a", "about", "am", "an", "and", "any", "are", "as", "at", "be", "been",
+        "being", "but", "by", "can", "could", "did", "do", "does", "for", "from",
+        "had", "has", "have", "he", "her", "here", "him", "his", "how", "i", "if",
+        "in", "into", "is", "it", "its", "just", "may", "me", "might", "mine",
+        "must", "my", "no", "not", "of", "on", "or", "our", "ours", "shall",
+        "she", "should", "so", "some", "than", "that", "the", "their", "them",
+        "then", "there", "these", "they", "this", "those", "to", "too", "us",
+        "very", "was", "we", "were", "what", "when", "where", "which", "who",
+        "whom", "why", "will", "with", "would", "you", "your", "yours",
+    }
+)
+_CJK_STOP_CHARS: frozenset[str] = frozenset(
+    {"的", "了", "是", "在", "和", "有", "我", "你", "他", "她", "它", "们", "这", "那", "个", "就", "都", "也", "很", "不", "吗", "呢", "吧", "啊"}
+)
+
+
+def _tfidf_features(text: str) -> list[tuple[str, float]]:
+    """Extract Unicode tokens, English stems/boundary 3-grams, and CJK bigrams."""
+    lowered = text.lower()
+    features: list[tuple[str, float]] = []
+    for match in _CJK_RUN_RE.finditer(lowered):
+        run = match.group(0)
+        cjk_unigrams = [(f"u:{ch}", 0.35) for ch in run if ch not in _CJK_STOP_CHARS]
+        if cjk_unigrams:
+            features.extend(cjk_unigrams)
+        else:
+            features.extend((f"u:{ch}", 0.35) for ch in run)
+        for i in range(len(run) - 1):
+            features.append((f"c:{run[i : i + 2]}", 1.0))
+    non_cjk = _CJK_RUN_RE.sub(" ", lowered)
+    raw_words = _WORD_TOKEN_RE.findall(non_cjk)
+    content_words = [tok for tok in raw_words if tok not in _LEXICAL_STOPWORDS]
+    selected_words = content_words if content_words else (raw_words if not features else [])
+    include_boundary_ngrams = len(text) <= 256
+    for tok in selected_words:
+        features.append((tok, 1.0))
+        if tok.isascii() and tok.isalpha() and len(tok) >= 3:
+            features.append((f"s:{_light_stem(tok)}", 0.5))
+            if include_boundary_ngrams and len(tok) >= 5:
+                features.append((f"g:{tok[:3]}", 0.25))
+                features.append((f"g:{tok[-3:]}", 0.25))
+    return features
+
+
+def _weighted_feature_counts(
+    features: list[tuple[str, float]],
+) -> tuple[dict[str, float], float]:
+    tf: dict[str, float] = {}
+    total_weight = 0.0
+    for feat, weight in features:
+        tf[feat] = tf.get(feat, 0.0) + weight
+        total_weight += weight
+    return tf, total_weight
+
+
+def _bucket_and_sign(feature: str, dimension: int) -> tuple[int, float]:
+    """Deterministic signed blake2b feature hashing (invariant across cold/warm states)."""
+    digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=8).digest()
+    hashed = int.from_bytes(digest, "little")
+    sign = 1.0 if ((hashed >> 63) & 1) == 0 else -1.0
+    return hashed % dimension, sign
 
 if TYPE_CHECKING:
     from memplex.storage.base import MemoryStore
@@ -125,13 +222,11 @@ class _SimpleTFIDFEmbedder:
                     self._vocab[w] = len(self._vocab)
                 self._idf[w] = self._idf.get(w, 0) + 1
 
-        # TF-IDF vector
+        # TF-IDF vector (legacy modulo-overwrite contract preserved for model="tfidf")
         vec = [0.0] * self.dimension
-        tf = {}
+        tf: dict[str, int] = {}
         for w in words:
             tf[w] = tf.get(w, 0) + 1
-
-        import math
 
         for w, count in tf.items():
             # Transform-only texts have no coordinate for unknown terms.
@@ -156,6 +251,50 @@ class _SimpleTFIDFEmbedder:
         """Transform-only batch: query-time encoding must never drift the
         corpus statistics (same contract as :meth:`encode_query`)."""
         return [self.encode_query(t) for t in texts]
+
+
+class _HashedLexicalEmbedder(_SimpleTFIDFEmbedder):
+    """Enhanced lexical TF-IDF with EN stems, 3-grams, CJK bigrams, and signed hashing."""
+
+    def _encode(self, text: str, update_stats: bool) -> Vector:
+        features = _tfidf_features(text)
+        if not features:
+            return [0.0] * self.dimension
+
+        if update_stats:
+            self._doc_count += 1
+            for feat in {f for f, _ in features}:
+                if feat not in self._vocab:
+                    self._vocab[feat] = len(self._vocab)
+                self._idf[feat] = self._idf.get(feat, 0) + 1
+
+        vec = [0.0] * self.dimension
+        tf, total_weight = _weighted_feature_counts(features)
+        denom = total_weight if total_weight > 0.0 else 1.0
+
+        # Cold/unfitted transform-only mode (e.g., fresh store or post-restart
+        # where no document has mutated _doc_count): project every feature via
+        # deterministic signed hashing without mutating corpus stats so the
+        # default vector leg and reranker remain live instead of all-zeros.
+        stateless_hash = (not update_stats) and self._doc_count == 0
+        for feat, weight in tf.items():
+            if stateless_hash:
+                idx, sign = _bucket_and_sign(feat, self.dimension)
+                vec[idx] += sign * math.log1p(weight) / denom
+                continue
+            # Transform-only texts on a fitted corpus skip unseen terms.
+            if not update_stats and feat not in self._vocab:
+                continue
+            if feat not in self._vocab:
+                continue
+            idx, sign = _bucket_and_sign(feat, self.dimension)
+            idf = self._doc_count / (self._idf.get(feat, 1) + 1)
+            vec[idx] += sign * (weight / denom) * math.log(idf + 1)
+
+        norm = sum(x * x for x in vec) ** 0.5
+        if norm > 0:
+            vec = [x / norm for x in vec]
+        return vec
 
 
 class _LocalONNXEmbedder:
@@ -202,6 +341,10 @@ class _LocalONNXEmbedder:
 
     def encode_batch(self, texts: list[str], batch_size: int = 32) -> list[Vector]:
         return [self.encode(text) for text in texts]
+
+    def encode_query_batch(self, texts: list[str]) -> list[Vector]:
+        """Stateless ONNX backend: identical to :meth:`encode_batch`."""
+        return self.encode_batch(texts)
 
     def _encode_inputs(self, text: str) -> dict:
         encoding = self._tokenizer.encode(text)
@@ -383,7 +526,16 @@ class EmbeddingService:
         layer).
     """
 
-    _OFFLINE_MODELS: ClassVar[set[str]] = {"default", "tfidf", "offline", "lite", "local"}
+    _OFFLINE_MODELS: ClassVar[set[str]] = {
+        "default",
+        "tfidf",
+        "offline",
+        "lite",
+        "local",
+        "lexical",
+        "hashed",
+        "tfidf-v2",
+    }
     _HF_PREFIX = "hf:"
     _LOCAL_ONNX_MODELS: ClassVar[set[str]] = {"local-onnx", "onnx"}
     _LOCAL_ONNX_PREFIXES = ("local-onnx:", "onnx:")
@@ -429,6 +581,11 @@ class EmbeddingService:
         self._sparse_model: object | None = None
 
     # ── Public API ──────────────────────────────────────────────────
+
+    @property
+    def supports_stateless_query(self) -> bool:
+        """True when transform-only query encoding works without prior fitting."""
+        return type(self._embedder) is not _SimpleTFIDFEmbedder
 
     def embed(self, text: str) -> Vector:
         """Generate an embedding vector for a single text."""
@@ -516,13 +673,16 @@ class EmbeddingService:
         chunk = min(batch_size or self.batch_size, 16) or 16
         with self._model_lock:
             encode_query_batch = getattr(self._embedder, "encode_query_batch", None)
+            encode_batch = getattr(self._embedder, "encode_batch", None)
             vectors: list[Vector] = []
             for start in range(0, len(clamped), chunk):
                 part = clamped[start : start + chunk]
                 if callable(encode_query_batch):
                     vectors.extend(encode_query_batch(part))
+                elif callable(encode_batch):
+                    vectors.extend(encode_batch(part))
                 else:
-                    vectors.extend(self._embedder.encode(part))
+                    vectors.extend(self._embedder.encode(item) for item in part)
             return vectors
 
     def embed_function(
@@ -647,11 +807,11 @@ class EmbeddingService:
                     ) from exc
                 logger.warning(
                     "Failed to load local ONNX embedding model %s: %s. "
-                    "Falling back to TF-IDF embedder",
+                    "Falling back to hashed lexical embedder",
                     onnx_model_path,
                     exc,
                 )
-                return _SimpleTFIDFEmbedder(dimension=dimension)
+                return _HashedLexicalEmbedder(dimension=dimension)
 
         if onnx_explicit:
             raise ValueError(
@@ -660,9 +820,13 @@ class EmbeddingService:
                 "MEMPLEX_EMBEDDING_MODEL=local-onnx:/path/to/model.onnx."
             )
 
-        if model_lookup_key in self._OFFLINE_MODELS:
-            logger.debug("Using local TF-IDF embedder for embedding model %s", model_key)
+        if model_lookup_key == "tfidf":
+            logger.debug("Using legacy TF-IDF embedder for embedding model %s", model_key)
             return _SimpleTFIDFEmbedder(dimension=dimension)
+
+        if model_lookup_key in self._OFFLINE_MODELS:
+            logger.debug("Using hashed lexical embedder for embedding model %s", model_key)
+            return _HashedLexicalEmbedder(dimension=dimension)
 
         if model_lookup_key in {"remote", "http", "api"}:
             if not self._remote_url:

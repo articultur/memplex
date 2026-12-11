@@ -19,12 +19,62 @@ Semantics:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from datetime import UTC, datetime, timezone
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from memplex.models import Fact
+
+_SPEAKER_PREFIX_RE = re.compile(
+    r"^(?:[\s*#>`\-]+|(?:user|assistant|system|human|ai)\s*:\s*)+",
+    re.IGNORECASE,
+)
+_DISCOURSE_PREFIX_RE = re.compile(
+    r"^(?:sure|yes|no|well|ok|okay|actually|also|remember|note|please|keep\s+in\s+mind\s+that|"
+    r"based\s+on\s+[^,]{1,40})[\s,:\-]*",
+    re.IGNORECASE,
+)
+_NON_REFERENTIAL_SUBJECTS: frozenset[str] = frozenset(
+    {
+        "here", "there", "this", "that", "these", "those", "it", "they",
+        "what", "which", "who", "whom", "whose", "where", "when", "why", "how",
+        "one", "some", "many", "all", "both", "each", "another", "other", "others",
+        "something", "anything", "everything", "nothing", "someone", "anyone",
+        "everyone", "below", "above", "following", "the following",
+        "这", "那", "这里", "那里", "这些", "那些", "什么", "哪些", "谁",
+        "怎么", "如何", "以下", "如下",
+    }
+)
+_DEICTIC_TAIL_WORDS: frozenset[str] = frozenset(
+    {"here", "there", "this", "that", "these", "those", "what", "which", "who"}
+)
+
+
+def is_generic_fact_slot(subject: str, predicate: str) -> bool:
+    """Return True when *(subject, predicate)* is too generic for auto-supersession.
+
+    Prose paragraphs extracted via copula splitting frequently produce deictic,
+    interrogative, or discourse-marker subjects (e.g. ``"here"``/``"are"``,
+    ``"these"``/``"are"``, ``"User: What"``/``"is"``, ``"Assistant: It"``/``"is"``)
+    or the generic fallback predicate ``"states"``. Treating such slots as
+    single-valued contradictions silently invalidates unrelated history.
+    """
+    pred = (predicate or "").strip().lower()
+    if pred == "states":
+        return True
+    cleaned = _SPEAKER_PREFIX_RE.sub("", (subject or "").strip()).strip()
+    for _ in range(2):
+        next_cleaned = _DISCOURSE_PREFIX_RE.sub("", cleaned).strip()
+        if next_cleaned == cleaned:
+            break
+        cleaned = next_cleaned
+    cleaned = cleaned.strip(" \t\n\r*#>`\"'.,:;!?()[]{}").lower()
+    if not cleaned or cleaned in _NON_REFERENTIAL_SUBJECTS:
+        return True
+    words = cleaned.split()
+    return bool(len(words) <= 4 and words[-1] in _DEICTIC_TAIL_WORDS)
 
 
 def now_iso() -> str:
@@ -81,6 +131,8 @@ def supersede_contradicted(
     """
     stamp = now or now_iso()
     slot = _key(new_fact)
+    if is_generic_fact_slot(slot[0], slot[1]):
+        return []
     new_id = getattr(new_fact, "id", None)
     superseded: list[Fact] = []
     for fact in existing:

@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 class TermMapper:
     """Maps terms between documents using dictionary lookup."""
 
-    def __init__(self, dictionary: TermDictionary = None):
+    def __init__(self, dictionary: TermDictionary | None = None) -> None:
         self.dictionary = dictionary or TermDictionary()
 
     def embed_text(self, text: str) -> list[float] | None:

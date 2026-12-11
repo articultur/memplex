@@ -142,7 +142,8 @@ def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
 def _requested_hermes_home(kwargs: dict[str, Any]) -> Path:
     explicit = kwargs.get("hermes_home")
     if explicit not in (None, ""):
-        return Path(explicit).expanduser().resolve(strict=False)
+        explicit_path = explicit if isinstance(explicit, os.PathLike) else str(explicit)
+        return Path(explicit_path).expanduser().resolve(strict=False)
 
     config_dir = os.environ.get("HERMES_CONFIG_DIR")
     hermes_home = os.environ.get("HERMES_HOME")
@@ -278,8 +279,10 @@ class MemplexMemoryProvider(MemoryProvider):
         if not user_id or user_id == "default":
             raise ValueError("Hermes Memplex provider requires a non-default user_id")
         config["user_id"] = user_id
+        raw_project = config.get("project_path") or os.getcwd()
+        project_path = raw_project if isinstance(raw_project, os.PathLike) else str(raw_project)
         config["project_path"] = str(
-            Path(config.get("project_path") or os.getcwd()).expanduser().resolve(strict=False)
+            Path(project_path).expanduser().resolve(strict=False)
         )
         self._config = config
         self._runtimes.clear()

@@ -296,6 +296,94 @@ class PostgresStorageResources:
                 # The original pool fault remains the stable resource cause.
                 logger.debug("suppressed BaseException: %s", exc)
 
+    def _claim_ready_or_init_locked(
+        self, request: VectorCapabilityRequest, profile: str
+    ) -> VectorCapabilityStatus | None:
+        if self._state is ResourceState.NEW:
+            self._request = request
+            self._profile = profile
+            self._state = ResourceState.INITIALIZING
+            return None
+        if self._state is ResourceState.INITIALIZING:
+            if not self._same_request_locked(request, profile):
+                raise RuntimeError(
+                    "PostgreSQL storage resources are already initialized differently"
+                )
+            while self._state is ResourceState.INITIALIZING:
+                self._condition.wait()
+            if self._state is ResourceState.READY:
+                assert self.vector_capability_status is not None
+                return self.vector_capability_status
+            if self._state in {ResourceState.CLOSING, ResourceState.CLOSED}:
+                raise self._closed_error_locked()
+            raise self._fault_error_locked()
+        if self._state is ResourceState.READY:
+            if not self._same_request_locked(request, profile):
+                raise RuntimeError(
+                    "PostgreSQL storage resources are already initialized differently"
+                )
+            assert self.vector_capability_status is not None
+            return self.vector_capability_status
+        if self._state in {ResourceState.CLOSING, ResourceState.CLOSED}:
+            raise self._closed_error_locked()
+        raise self._fault_error_locked()
+
+    def _prepare_targets_and_migrate(
+        self, request: VectorCapabilityRequest, profile: str
+    ) -> tuple[Any, Any, ApplicationAclContract, VectorCapabilityStatus]:
+        application_runner = _pool._new_migration_runner(self.dsn)
+        application_target = application_runner.inspect_target()
+        _target_key(application_target)
+        if (
+            self._expected_target is not None
+            and _target_key(application_target) != _target_key(self._expected_target)
+        ):
+            raise MigrationIntegrityError(
+                "PostgreSQL application target does not match expected target"
+            )
+        application_principal = application_runner.inspect_application_principal(
+            expected_target=application_target
+        )
+        application_acl = ApplicationAclContract(application_principal.role)
+        migration_runner = _pool._new_migration_runner(self.migration_dsn)
+        migration_target = migration_runner.inspect_target()
+        if _target_key(migration_target) != _target_key(application_target):
+            raise MigrationIntegrityError(
+                "PostgreSQL migration target does not match application target"
+            )
+        if profile == "production":
+            migration_principal = migration_runner.inspect_application_principal(
+                expected_target=migration_target
+            )
+            application_roles = {
+                application_principal.role,
+                application_principal.session_role,
+            }
+            migration_roles = {
+                migration_principal.role,
+                migration_principal.session_role,
+            }
+            if application_roles & migration_roles:
+                raise MigrationIntegrityError(
+                    "PostgreSQL application and migration principals must be distinct"
+                )
+        extra_acl: dict[str, Any] = {
+            "expected_target": application_target,
+            "application_acl": application_acl,
+        }
+        if self._ingress_acl is not None:
+            extra_acl["ingress_acl"] = self._ingress_acl
+        if request.policy == "disabled":
+            migration_runner.apply(**extra_acl)
+        else:
+            migration_runner.ensure_vector_capability(request, profile, **extra_acl)
+        with self._condition:
+            if self._state is not ResourceState.INITIALIZING:
+                raise self._closed_error_locked()
+        verifier = _pool._new_migration_runner(self.migration_dsn)
+        status = verifier.verify_storage_readiness(request, profile, **extra_acl)
+        return application_target, application_principal, application_acl, status
+
     def ensure_ready(
         self,
         request: VectorCapabilityRequest,
@@ -306,115 +394,15 @@ class PostgresStorageResources:
         profile = self._profile_for(deployment_profile)
         self._validate_request_profile(request, profile)
         with self._condition:
-            if self._state is ResourceState.NEW:
-                self._request = request
-                self._profile = profile
-                self._state = ResourceState.INITIALIZING
-            elif self._state is ResourceState.INITIALIZING:
-                if not self._same_request_locked(request, profile):
-                    raise RuntimeError(
-                        "PostgreSQL storage resources are already initialized differently"
-                    )
-                while self._state is ResourceState.INITIALIZING:
-                    self._condition.wait()
-                if self._state is ResourceState.READY:
-                    assert self.vector_capability_status is not None
-                    return self.vector_capability_status
-                if self._state in {ResourceState.CLOSING, ResourceState.CLOSED}:
-                    raise self._closed_error_locked()
-                raise self._fault_error_locked()
-            elif self._state is ResourceState.READY:
-                if not self._same_request_locked(request, profile):
-                    raise RuntimeError(
-                        "PostgreSQL storage resources are already initialized differently"
-                    )
-                assert self.vector_capability_status is not None
-                return self.vector_capability_status
-            elif self._state in {ResourceState.CLOSING, ResourceState.CLOSED}:
-                raise self._closed_error_locked()
-            else:
-                raise self._fault_error_locked()
+            existing = self._claim_ready_or_init_locked(request, profile)
+            if existing is not None:
+                return existing
 
         raw_pool: Any | None = None
         manager: _pool.PostgresPoolManager | None = None
         try:
-            application_runner = _pool._new_migration_runner(self.dsn)
-            application_target = application_runner.inspect_target()
-            _target_key(application_target)
-            if (
-                self._expected_target is not None
-                and _target_key(application_target) != _target_key(self._expected_target)
-            ):
-                raise MigrationIntegrityError(
-                    "PostgreSQL application target does not match expected target"
-                )
-            application_principal = application_runner.inspect_application_principal(
-                expected_target=application_target
-            )
-            application_acl = ApplicationAclContract(application_principal.role)
-            migration_runner = _pool._new_migration_runner(self.migration_dsn)
-            migration_target = migration_runner.inspect_target()
-            if _target_key(migration_target) != _target_key(application_target):
-                raise MigrationIntegrityError(
-                    "PostgreSQL migration target does not match application target"
-                )
-            if profile == "production":
-                migration_principal = migration_runner.inspect_application_principal(
-                    expected_target=migration_target
-                )
-                application_roles = {
-                    application_principal.role,
-                    application_principal.session_role,
-                }
-                migration_roles = {
-                    migration_principal.role,
-                    migration_principal.session_role,
-                }
-                if application_roles & migration_roles:
-                    raise MigrationIntegrityError(
-                        "PostgreSQL application and migration principals must be distinct"
-                    )
-            if request.policy == "disabled":
-                apply_kwargs: dict[str, Any] = {
-                    "expected_target": application_target,
-                    "application_acl": application_acl,
-                }
-                if self._ingress_acl is not None:
-                    apply_kwargs["ingress_acl"] = self._ingress_acl
-                migration_runner.apply(**apply_kwargs)
-            else:
-                # The mutator's return value is intentionally provisional.
-                # A distinct readonly connection below supplies the only
-                # status that may become a seal.
-                ensure_kwargs: dict[str, Any] = {
-                    "expected_target": application_target,
-                    "application_acl": application_acl,
-                }
-                if self._ingress_acl is not None:
-                    ensure_kwargs["ingress_acl"] = self._ingress_acl
-                migration_runner.ensure_vector_capability(
-                    request,
-                    profile,
-                    **ensure_kwargs,
-                )
-            with self._condition:
-                if self._state is not ResourceState.INITIALIZING:
-                    raise self._closed_error_locked()
-            # Structural/ACL verification is deliberately completed before a
-            # candidate business pool exists.  An unverified catalogue must
-            # never cause a pool_factory side effect or leave a connection to
-            # clean up; only the final DML proof needs the future pool.
-            verifier = _pool._new_migration_runner(self.migration_dsn)
-            verify_kwargs: dict[str, Any] = {
-                "expected_target": application_target,
-                "application_acl": application_acl,
-            }
-            if self._ingress_acl is not None:
-                verify_kwargs["ingress_acl"] = self._ingress_acl
-            status = verifier.verify_storage_readiness(
-                request,
-                profile,
-                **verify_kwargs,
+            application_target, application_principal, _acl, status = (
+                self._prepare_targets_and_migrate(request, profile)
             )
             effective_dim = self._validate_status(request, profile, status)
             kwargs: dict[str, Any] = {}
@@ -425,15 +413,15 @@ class PostgresStorageResources:
                     if self._state is not ResourceState.INITIALIZING:
                         raise self._closed_error_locked()
                 kwargs["pool"] = raw_pool
-            kwargs["on_closed"] = self._on_pool_closed
-            kwargs["on_fault"] = self._on_pool_fault
-            kwargs["expected_target"] = application_target
-            kwargs["expected_application_principal"] = application_principal
-            kwargs["deployment_profile"] = profile
+            kwargs.update(
+                on_closed=self._on_pool_closed,
+                on_fault=self._on_pool_fault,
+                expected_target=application_target,
+                expected_application_principal=application_principal,
+                deployment_profile=profile,
+            )
             manager = _pool.PostgresPoolManager(self.dsn, **kwargs)
             manager.verify_target(application_target)
-            # Production and development both prove the application role can both
-            # read and write required business tables.
             manager.verify_application_access(
                 target=application_target,
                 profile=profile,
@@ -461,12 +449,17 @@ class PostgresStorageResources:
                 self._condition.notify_all()
                 return status
         except BaseException as exc:
-            self._finish_initialization_failure(
-                exc,
-                manager,
-                raw_pool,
-            )
+            self._finish_initialization_failure(exc, manager, raw_pool)
             raise
+
+    def _wait_for_closing_completion_locked(self, *, wait: bool) -> bool:
+        if not wait:
+            return False
+        while self._state is ResourceState.CLOSING:
+            self._condition.wait()
+        if self._state is ResourceState.CLOSED:
+            return True
+        raise self._fault_error_locked()
 
     def close(self, *, wait: bool = True) -> bool:
         manager: _pool.PostgresPoolManager | None = None
@@ -482,13 +475,7 @@ class PostgresStorageResources:
             if self._state is ResourceState.INITIALIZING:
                 self._state = ResourceState.CLOSING
                 self._condition.notify_all()
-                if not wait:
-                    return False
-                while self._state is ResourceState.CLOSING:
-                    self._condition.wait()
-                if self._state is ResourceState.CLOSED:
-                    return True
-                raise self._fault_error_locked()
+                return self._wait_for_closing_completion_locked(wait=wait)
             if self._state is ResourceState.CLOSING and self._close_in_progress:
                 if not wait:
                     return False
@@ -503,13 +490,7 @@ class PostgresStorageResources:
                 self._revoke_ready_pool_locked()
             manager = self._pool_manager
             if manager is None:
-                if not wait:
-                    return False
-                while self._state is ResourceState.CLOSING:
-                    self._condition.wait()
-                if self._state is ResourceState.CLOSED:
-                    return True
-                raise self._fault_error_locked()
+                return self._wait_for_closing_completion_locked(wait=wait)
             self._close_in_progress = True
 
         try:
@@ -844,46 +825,52 @@ class PostgresSyncStorageResources:
                 self._condition.notify_all()
             raise
 
+    def _claim_sync_close_locked(self, *, wait: bool) -> tuple[bool | None, Any, Any]:
+        if self._state is ResourceState.NEW:
+            self._state = ResourceState.CLOSED
+            self._condition.notify_all()
+            return True, None, None
+        if self._state is ResourceState.CLOSED:
+            return True, None, None
+        if self._state is ResourceState.FAULTED:
+            raise self._fault_error_locked()
+        if self._state is ResourceState.INITIALIZING:
+            self._state = ResourceState.CLOSING
+            if not wait:
+                return False, None, None
+            while self._state is ResourceState.CLOSING:
+                self._condition.wait()
+            if self._state is ResourceState.CLOSED:
+                return True, None, None
+            raise self._fault_error_locked()
+        if self._state is ResourceState.CLOSING and self._close_in_progress:
+            if not wait:
+                return False, None, None
+            while self._state is ResourceState.CLOSING and self._close_in_progress:
+                self._condition.wait()
+            if self._state is ResourceState.CLOSED:
+                return True, None, None
+            if self._state is ResourceState.FAULTED:
+                raise self._fault_error_locked()
+        if self._state is ResourceState.READY:
+            self._state = ResourceState.CLOSING
+        app_resources = self._app_resources
+        inbound_manager = self._inbound_manager
+        self._ready_pool = None
+        self._executor = None
+        self._status = None
+        self._close_in_progress = True
+        return None, app_resources, inbound_manager
+
     def close(self, *, wait: bool = True) -> bool:
         inbound_result = True
         app_result = True
         close_error: BaseException | None = None
 
         with self._condition:
-            if self._state is ResourceState.NEW:
-                self._state = ResourceState.CLOSED
-                self._condition.notify_all()
-                return True
-            if self._state is ResourceState.CLOSED:
-                return True
-            if self._state is ResourceState.FAULTED:
-                raise self._fault_error_locked()
-            if self._state is ResourceState.INITIALIZING:
-                self._state = ResourceState.CLOSING
-                if not wait:
-                    return False
-                while self._state is ResourceState.CLOSING:
-                    self._condition.wait()
-                if self._state is ResourceState.CLOSED:
-                    return True
-                raise self._fault_error_locked()
-            if self._state is ResourceState.CLOSING and self._close_in_progress:
-                if not wait:
-                    return False
-                while self._state is ResourceState.CLOSING and self._close_in_progress:
-                    self._condition.wait()
-                if self._state is ResourceState.CLOSED:
-                    return True
-                if self._state is ResourceState.FAULTED:
-                    raise self._fault_error_locked()
-            if self._state is ResourceState.READY:
-                self._state = ResourceState.CLOSING
-            app_resources = self._app_resources
-            inbound_manager = self._inbound_manager
-            self._ready_pool = None
-            self._executor = None
-            self._status = None
-            self._close_in_progress = True
+            immediate, app_resources, inbound_manager = self._claim_sync_close_locked(wait=wait)
+            if immediate is not None:
+                return immediate
 
         if inbound_manager is not None:
             try:

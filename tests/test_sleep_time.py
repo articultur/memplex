@@ -58,10 +58,11 @@ def test_run_once_improves_and_reports(tmp_path):
         )
         agent = SleepTimeAgent(svc)
         report = agent.run_once()
-        assert set(report) == {"improved", "pinned_inferences", "consolidated"}
+        assert set(report) == {"improved", "pinned_inferences", "consolidated", "premises_resolved"}
         assert report["improved"]["index_rebuilt"] is True
         assert report["pinned_inferences"] == 0  # no working memory tier
         assert report["consolidated"]["enabled"] is False  # opt-in default
+        assert report["premises_resolved"]["enabled"] is False  # opt-in default
     finally:
         svc.stop()
 
@@ -109,3 +110,47 @@ def test_stop_is_idempotent_after_service_stop(tmp_path):
     svc = _service(tmp_path, sleep_enabled=True)
     svc.stop()
     assert svc._sleep_time._thread is None
+
+
+def test_run_once_resolves_premises_when_enabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEMPLEX_PREMISE_RESOLUTION", "1")
+    svc = _service(tmp_path, working_memory=False)
+    try:
+        old_fact = Fact(
+            id="f-old",
+            tenant_id="local",
+            owner_subject_id="local",
+            workspace_id="local",
+            name="home city",
+            subject="user",
+            predicate="lives_in",
+            object_="Berlin city",
+            updated_at="2026-01-01T00:00:00+00:00",
+        )
+        new_fact = Fact(
+            id="f-new",
+            tenant_id="local",
+            owner_subject_id="local",
+            workspace_id="local",
+            name="home city",
+            subject="user",
+            predicate="lives_in",
+            object_="Vienna city",
+            updated_at="2026-02-01T00:00:00+00:00",
+        )
+        svc.store.add_fact(old_fact)
+        svc.store.add_fact(new_fact)
+
+        class _FakeLLM:
+            async def complete(self, prompt: str) -> str:
+                assert "Berlin" in prompt and "Vienna" in prompt
+                return "YES"
+
+        svc._llm = _FakeLLM()
+        agent = SleepTimeAgent(svc)
+        report = agent.run_once()
+        assert report["premises_resolved"] == {"enabled": True, "superseded": 1}
+        assert svc.store.get_fact("f-old").namespace.get("premise_superseded")
+        assert not svc.store.get_fact("f-new").namespace.get("premise_superseded")
+    finally:
+        svc.stop()

@@ -89,6 +89,9 @@ class _TypedNodeLookup:
         return getattr(self._store, name)
 
 
+_ORIGINAL_TYPED_LOOKUP_GET = _TypedNodeLookup.get
+
+
 class _RawParagraphView:
     """ACL-visible facade over one raw-paragraph row (dict-native).
 
@@ -502,11 +505,50 @@ class AuthorizationGate:
         self, results: list[SearchResult], context: AuthorizationContext
     ) -> list[SearchResult]:
         """Drop inaccessible search candidates before any ranking side effect."""
+        if not results:
+            return []
+        scoped_store = self.store_for(context)
+        read_nodes = getattr(scoped_store, "read_context_nodes", None)
+        if not (
+            callable(read_nodes)
+            and getattr(scoped_store, "_commit_defer_depth", 0) == 0
+            and "get" not in getattr(scoped_store, "__dict__", {})
+            and _TypedNodeLookup.get is _ORIGINAL_TYPED_LOOKUP_GET
+        ):
+            return [
+                result
+                for result in results
+                if self.visible_node(result.func_id, context) is not None
+            ]
+        try:
+            raw_nodes = read_nodes([result.func_id for result in results])
+        except Exception as exc:  # noqa: BLE001 - logged fail-closed fallback
+            logger.debug("batch authorization read failed; falling back per-id: %s", exc)
+            return [
+                result
+                for result in results
+                if self.visible_node(result.func_id, context) is not None
+            ]
         kept: list[SearchResult] = []
         for result in results:
-            node = self.visible_node(result.func_id, context)
-            if node is not None:
-                kept.append(result)
+            raw = raw_nodes.get(result.func_id)
+            if raw is None:
+                continue
+            if isinstance(raw, dict):
+                if raw.get("id") != result.func_id:
+                    continue
+                node: Any = _RawParagraphView(raw)
+            else:
+                node = raw
+            if not self._is_node_in_scope(node, context):
+                continue
+            has_lineage = bool(self._source_ids(node)) or (
+                (getattr(node, "provenance", None) or {}).get("extraction")
+                == "factual_capture_v1"
+            )
+            if has_lineage and not self.is_node_visible(node, context):
+                continue
+            kept.append(result)
         return kept
 
     @staticmethod

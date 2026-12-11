@@ -23,8 +23,6 @@
 6. **Mimosa normal 深度静态扫描 43 findings 未逐条复核**
    （scanId `scan-2026-10-24T17-56-02`，seal `sha256:3e220cf…`，
    static-only 边界；历次深扫画像为已知误报家族 + 占位符，但本次未复核）。
-7. **`scripts/` 目录 23 处 ruff 欠账**：不在 CI lint 门禁面（门禁只覆盖
-   `memplex tests`），属既有脚本的历史欠账，与近期提交无关。
 
 ## 大块遗留（需独立决策或战役，未开工）
 
@@ -34,9 +32,11 @@
   kill -9/事务中/WAL checkpoint 矩阵）、30 分钟死锁 soak 未跑、全量 rw 语义
   回归不全；"单一大库 5908 会话吞吐塌缩 ≥7 倍"的根治在此（短期以每题新库
   runner 模式绕开）。
-- **PG parity 关闭**：段落不进检索（Phase B 窗口）、无 trust 惩罚/配额、
-  `vector_search` 只查 functions——红队结论不可跨后端迁移
-  （见 `docs/capability-parity-2026-10.md` 表 B）。
+- **PG parity 剩余缺口（核心段落与检索缺口已收口）**：PG 现已具备写侧
+  `MEMPLEX_TRUST_TIER2_CAP` 驱逐、PG `search_preferences` / `search_paragraphs`、
+  可选 `MEMPLEX_PARAGRAPH_FUSION`（`primary`/`mixed`）段落融合、`consolidation`（F3）/
+  `entity_hubs` 段落维护接口以及 `Reranker` 水合 `updated_at` 回退（见 `docs/capability-parity-2026-10.md` 表 B）；
+  仍保留的差异项仅为 pgvector 向量列对 `Fact`/`Preference` 的独立索引。
 - **打分 harness（P3 协议）**：检索级基线无答案正确率维度；需 answerer/judge
   API 预算。
 - **四宿主真实安装矩阵**：受网络窗口限制未跑；MCP 2026-07-28 双时代兼容未做。

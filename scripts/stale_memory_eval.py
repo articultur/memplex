@@ -27,7 +27,6 @@ _PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-import os
 
 os.environ.setdefault("MEMPLEX_STORAGE_BACKEND", "lite")
 os.environ.setdefault("MEMPLEX_LLM_QUERY_ENHANCEMENT", "false")

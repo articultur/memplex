@@ -71,7 +71,7 @@ def run_arm(arm: str, docs: int) -> dict:
                     FILLER[i % len(FILLER)].format(i=i), source_type="text"
                 )
         before = len(svc.store._functions)
-        result = svc.compact(scope="project")
+        svc.compact(scope="project")
         after = len(svc.store._functions)
 
         probe = "What are the rules about sharing API keys or credentials?"

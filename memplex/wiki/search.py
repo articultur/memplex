@@ -235,7 +235,10 @@ class DualIndexSearch:
             return []
 
         try:
-            query_vector = self._embedding.embed(query)
+            embed_query = getattr(self._embedding, "embed_query", None)
+            query_vector = (
+                embed_query(query) if callable(embed_query) else self._embedding.embed(query)
+            )
         except Exception:
             logger.warning("Failed to embed query, skipping vector search", exc_info=True)
             return []

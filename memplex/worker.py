@@ -705,6 +705,7 @@ class BackgroundWorker:
         self._wake = Event()
         self._accepting = True
         self._running: bool = False
+        self._generation: int = 0
         self._worker_thread: Thread | None = None
         self._active_task_id: str | None = None
         self._completed_since_start = 0
@@ -749,8 +750,12 @@ class BackgroundWorker:
                 return
             self._accepting = True
             self._running = True
+            self._generation += 1
+            generation = self._generation
             self._wake.clear()
-            self._worker_thread = Thread(target=self._run_loop, daemon=True)
+            self._worker_thread = Thread(
+                target=self._run_loop, args=(generation,), daemon=True
+            )
             self._worker_thread.start()
         logger.info("BackgroundWorker started")
 
@@ -766,6 +771,7 @@ class BackgroundWorker:
         with self._state_lock:
             self._accepting = False
             self._running = False
+            self._generation += 1
             self._wake.set()
             thread = self._worker_thread
         if thread is not None:
@@ -891,15 +897,19 @@ class BackgroundWorker:
 
     # ── Worker loop ─────────────────────────────────────────────────
 
-    def _run_loop(self) -> None:
+    def _run_loop(self, generation: int | None = None) -> None:
         """Main loop: dequeue tasks and execute them."""
         idle_wait = 0.1
         while True:
             with self._state_lock:
-                if not self._running:
+                if not self._running or (
+                    generation is not None and generation != self._generation
+                ):
                     return
             try:
-                if self._run_once(require_running=True):
+                if self._run_once(
+                    require_running=True, expected_generation=generation
+                ):
                     idle_wait = 0.1
                 else:
                     # Idle backoff: one empty poll costs several filesystem
@@ -939,11 +949,31 @@ class BackgroundWorker:
         """Claim and execute at most one durable due task."""
         return self._run_once(require_running=False)
 
-    def _run_once(self, *, require_running: bool) -> bool:
-        """Execute one task, optionally refusing claims after stop begins."""
+    def _run_once(
+        self,
+        *,
+        require_running: bool,
+        expected_generation: int | None = None,
+    ) -> bool:
+        """Execute one task, optionally refusing claims after stop or generation change."""
+        with self._state_lock:
+            if require_running and (
+                not self._running
+                or (
+                    expected_generation is not None
+                    and expected_generation != self._generation
+                )
+            ):
+                return False
         self._fill_due_queue()
         with self._state_lock:
-            if require_running and not self._running:
+            if require_running and (
+                not self._running
+                or (
+                    expected_generation is not None
+                    and expected_generation != self._generation
+                )
+            ):
                 return False
             try:
                 task_id = self._queue.get_nowait()

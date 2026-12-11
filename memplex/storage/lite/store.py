@@ -26,9 +26,10 @@ import tarfile
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Final, cast
 
@@ -63,6 +64,23 @@ from memplex.models import (
     validate_domain,
     validate_func_id,
 )
+from memplex.retrieval.bm25 import local_bm25_search
+from memplex.retrieval.session_evidence import has_dialogue, rank_session_passages
+from memplex.retrieval.trust_policy import (
+    apply_trust_penalty as _shared_apply_trust_penalty,
+)
+from memplex.retrieval.trust_policy import (
+    enforce_trust_quota as _shared_enforce_trust_quota,
+)
+from memplex.retrieval.trust_policy import (
+    paragraph_fusion_mode as _shared_paragraph_fusion_mode,
+)
+from memplex.retrieval.trust_policy import (
+    trust_quota as _shared_trust_quota,
+)
+from memplex.retrieval.trust_policy import (
+    trust_tier2_cap as _shared_trust_tier2_cap,
+)
 from memplex.storage._messages import (
     _BACKUP_ARTIFACT_INVALID,
     _DUPLICATE_FACT_ID,
@@ -75,12 +93,7 @@ from memplex.storage._messages import (
 from memplex.storage.changelog import ChangelogStore
 from memplex.storage.lite import durability as durability_module
 from memplex.storage.lite.durability import LiteDurability, LitePair, LiteStorageIntegrityError
-from memplex.storage.lite.search_index import (
-    SQLiteFTSIndex,
-    has_dialogue,
-    local_bm25_search,
-    rank_session_passages,
-)
+from memplex.storage.lite.search_index import SQLiteFTSIndex
 from memplex.storage.lite.sqlite_v2 import SQLiteAuthorityError
 from memplex.storage.lite.vector_index import VectorSearchIndex
 from memplex.sync_protocol import (
@@ -134,6 +147,7 @@ _PARAGRAPH_KEYS = {
     "source",
     "consolidated_into",
     "premise_superseded",
+    "superseded_by",
     "observation_count",
     "last_observed_at",
     # P0 identity binding (2026-10): the write's ACL identity, flat
@@ -496,6 +510,9 @@ def _validate_raw_paragraph(row: Any) -> dict:
     row.setdefault("source", "")
     row.setdefault("consolidated_into", "")
     row.setdefault("premise_superseded", "")
+    row.setdefault("superseded_by", "")
+    if row["superseded_by"] is not None and type(row["superseded_by"]) is not str:
+        raise ValueError("invalid Lite paragraph superseded_by")
     # A legacy row without a counter is one historical observation.
     row.setdefault("observation_count", 1)
     row.setdefault("last_observed_at", row.get("created_at"))
@@ -791,6 +808,10 @@ class LiteMemoryStore:
         self._commits_since_full_decode_audit = 0
         self._sync_state: dict[str, Any] = durability_module._empty_sync_state()
         self._generation = 0
+        self._content_version = 0
+        self._pending_access_queries = 0
+        self._pending_access_deltas: dict[str, tuple[int, str]] = {}
+        self._skip_fts_invalidation = False
         changelog_path = (
             self._path.parent / "changelog.json"
             if self._path.name == "memory.json"
@@ -802,6 +823,10 @@ class LiteMemoryStore:
             path=self._path.with_name(f"{self._path.name}.fts5.db"),
             functions=self._functions,
             text_factory=self._function_to_search_text,
+            facts=self._facts,
+            preferences=self._preferences,
+            typed_text_factory=self._fact_pref_to_search_text,
+            generation_provider=self._search_generation_token,
         )
         # Semantic retrieval leg (lite mirror of the postgres pgvector
         # hybrid). Lights up only when the service injects an embedder
@@ -1380,10 +1405,7 @@ class LiteMemoryStore:
         no cap. Lite-only, matching the read-side quota's documented
         scope (the postgres backend has no trust-weight mechanism).
         """
-        try:
-            cap = int(os.environ.get("MEMPLEX_TRUST_TIER2_CAP", "0"))
-        except ValueError:
-            cap = 0
+        cap = _shared_trust_tier2_cap()
         if cap <= 0:
             return
         tier2 = [
@@ -1587,6 +1609,73 @@ class LiteMemoryStore:
         return True
 
     @_with_writer_lock
+    def mark_paragraphs_superseded(
+        self,
+        paragraph_ids: Sequence[str],
+        stamp: str,
+        *,
+        superseded_by: str | None = None,
+    ) -> int:
+        """Stamp referenced raw paragraphs as premise-superseded and commit."""
+        if not paragraph_ids or not stamp:
+            return 0
+        self._reload_for_mutation()
+        updated = 0
+        for pid in dict.fromkeys(paragraph_ids):
+            row = self._paragraphs.get(pid)
+            if row is not None:
+                row["premise_superseded"] = stamp
+                if superseded_by:
+                    row["superseded_by"] = superseded_by
+                updated += 1
+        if updated > 0:
+            self._commit_current_state()
+        return updated
+
+    @_with_writer_lock
+    def list_paragraphs(self, limit: int = 5000) -> dict[str, dict[str, Any]]:
+        """Return bounded copies of resident raw paragraphs keyed by ID."""
+        self._refresh_for_read()
+        cap = max(0, int(limit))
+        return {
+            pid: copy.deepcopy(row)
+            for pid, row in islice(self._paragraphs.items(), cap)
+        }
+
+    @_with_writer_lock
+    def mark_paragraphs_consolidated(self, mapping: Mapping[str, str]) -> int:
+        """Stamp referenced raw paragraphs as consolidated_into and commit."""
+        if not mapping:
+            return 0
+        self._reload_for_mutation()
+        updated = 0
+        for pid, target_id in mapping.items():
+            if not pid or not target_id:
+                continue
+            row = self._paragraphs.get(pid)
+            target = str(target_id)
+            if row is not None and row.get("consolidated_into") != target:
+                row["consolidated_into"] = target
+                updated += 1
+        if updated > 0:
+            self._commit_current_state()
+        return updated
+
+    @_with_writer_lock
+    def evict_paragraphs(self, paragraph_ids: Sequence[str]) -> int:
+        """Remove specified raw paragraphs and commit."""
+        if not paragraph_ids:
+            return 0
+        self._reload_for_mutation()
+        removed = 0
+        for pid in dict.fromkeys(paragraph_ids):
+            if pid and self._paragraphs.pop(pid, None) is not None:
+                removed += 1
+        if removed > 0:
+            self._commit_current_state()
+        return removed
+
+    @_with_writer_lock
     def increment_access(self, func_id: str) -> None:
         self._reload_for_mutation()
         self._validate_resident_graph()
@@ -1595,9 +1684,53 @@ class LiteMemoryStore:
             return
         func.access_count += 1
         func.last_accessed_at = datetime.now(UTC).isoformat()
-        self._commit_sync_changes(
-            nodes=[(func, SyncNodeType.FUNCTION, SyncOperation.UPSERT)]
-        )
+        self._skip_fts_invalidation = True
+        try:
+            self._commit_sync_changes(
+                nodes=[(func, SyncNodeType.FUNCTION, SyncOperation.UPSERT)]
+            )
+        finally:
+            self._skip_fts_invalidation = False
+
+    def _apply_pending_access_deltas(self) -> list[Function]:
+        """Re-apply buffered read-path access increments onto resident functions."""
+        touched: list[Function] = []
+        for func_id, (delta, ts) in self._pending_access_deltas.items():
+            func = self._functions.get(func_id)
+            if func is None:
+                continue
+            func.access_count += delta
+            if not func.last_accessed_at or ts > func.last_accessed_at:
+                func.last_accessed_at = ts
+            touched.append(func)
+        return touched
+
+    @_with_writer_lock
+    def flush_pending_access(self) -> int:
+        """Persist any coalesced read-path access_count increments durably."""
+        if not self._pending_access_deltas:
+            return 0
+        self._reload_for_mutation()
+        self._validate_resident_graph()
+        touched = [
+            self._functions[fid]
+            for fid in self._pending_access_deltas
+            if fid in self._functions
+        ]
+        if touched:
+            self._skip_fts_invalidation = True
+            try:
+                self._commit_sync_changes(
+                    nodes=[
+                        (func, SyncNodeType.FUNCTION, SyncOperation.UPSERT)
+                        for func in touched
+                    ]
+                )
+            finally:
+                self._skip_fts_invalidation = False
+        self._pending_access_deltas.clear()
+        self._pending_access_queries = 0
+        return len(touched)
 
     @_with_writer_lock
     def increment_access_batch(self, func_ids: list[str]) -> None:
@@ -1611,21 +1744,71 @@ class LiteMemoryStore:
         self._reload_for_mutation()
         self._validate_resident_graph()
         now = datetime.now(UTC).isoformat()
-        touched: list[Function] = []
+        touched_by_id: dict[str, Function] = {
+            fid: self._functions[fid]
+            for fid in self._pending_access_deltas
+            if fid in self._functions
+        }
         for func_id in func_ids:
             func = self._functions.get(func_id)
             if func is None:
                 continue
             func.access_count += 1
             func.last_accessed_at = now
-            touched.append(func)
+            touched_by_id[func.id] = func
+        if touched_by_id:
+            self._skip_fts_invalidation = True
+            try:
+                self._commit_sync_changes(
+                    nodes=[
+                        (func, SyncNodeType.FUNCTION, SyncOperation.UPSERT)
+                        for func in touched_by_id.values()
+                    ]
+                )
+            finally:
+                self._skip_fts_invalidation = False
+            self._pending_access_deltas.clear()
+            self._pending_access_queries = 0
+
+    @_with_writer_lock
+    def record_query_access(self, func_ids: list[str]) -> None:
+        """Record query-path frequency signals without stalling large JSON-pair reads.
+
+        Small stores (<= 64 functions), SQLite rw-authority stores, and sync-
+        capturing stores commit immediately via ``increment_access_batch``.
+        Larger JSON-pair stores coalesce in-memory access deltas across up
+        to 64 read queries — preserving deltas across peer reloads and flushing
+        automatically on the next content write, every 64 queries, or on
+        explicit ``flush_pending_access()`` / ``MemplexService.stop()``.
+        """
+        if not func_ids:
+            return
+        sync_active = (
+            getattr(getattr(self, "_sync_repository", None), "_capture_policy", None) is not None
+            and self._sync_repository._capture_policy.mode != "off"
+        )
+        if (
+            _sqlite_write_authority()
+            or sync_active
+            or len(self._functions) <= 64
+            or self._pending_access_queries >= 63
+        ):
+            self.increment_access_batch(func_ids)
+            return
+        self._refresh_for_read()
+        now = datetime.now(UTC).isoformat()
+        touched = False
+        for func_id in func_ids:
+            func = self._functions.get(func_id)
+            if func is None:
+                continue
+            func.access_count += 1
+            func.last_accessed_at = now
+            prev_delta, _prev_ts = self._pending_access_deltas.get(func_id, (0, ""))
+            self._pending_access_deltas[func_id] = (prev_delta + 1, now)
+            touched = True
         if touched:
-            self._commit_sync_changes(
-                nodes=[
-                    (func, SyncNodeType.FUNCTION, SyncOperation.UPSERT)
-                    for func in touched
-                ]
-            )
+            self._pending_access_queries += 1
 
     # ── Public: Retrieval ───────────────────────────────────────────
 
@@ -1650,18 +1833,15 @@ class LiteMemoryStore:
             # the leftover slots. This is the retrieval composition the
             # 0.8045-tier harness numbers were built on.
             para_hits = self._search_paragraphs(text, top_k)
-            para_ids = {r.func_id for r in para_hits}
-            vector_para = [
-                r for r in self._vector_search_leg(text, top_k=top_k)
-                if r.func_id in self._paragraphs
-            ]
+            vector_para = self._vector_search_leg(text, top_k=top_k, paragraphs_only=True)
             merged = self._fuse_search_legs([para_hits, vector_para], top_k)
             if len(merged) < top_k:
+                merged_ids = {r.func_id for r in merged}
                 results = self._search_with_fallback(text, top_k=top_k)
                 for result in results:
                     result.trust_tier = self._trust_of(result.func_id)
                 merged.extend(
-                    r for r in results if r.func_id not in para_ids
+                    r for r in results if r.func_id not in merged_ids
                 )
             for result in merged:
                 if result.vector_cache is None:
@@ -1711,10 +1891,14 @@ class LiteMemoryStore:
         if self._paragraph_fusion_mode() == "fallback" and len(resolved) < top_k:
             # Fill leftover slots from the raw layer only: extraction
             # nodes keep their ranks, paragraphs backstop thin pools.
-            fills = self._search_paragraphs(text, top_k - len(resolved))
-            resolved.extend(
-                f for f in fills if f.func_id not in {r.func_id for r in resolved}
-            )
+            seen_ids = {r.func_id for r in resolved}
+            fills = self._search_paragraphs(text, top_k)
+            for fill in fills:
+                if len(resolved) >= top_k:
+                    break
+                if fill.func_id not in seen_ids:
+                    resolved.append(fill)
+                    seen_ids.add(fill.func_id)
             # Fills can carry tier-2 paragraphs; re-apply the cap so the
             # quota contract holds after backstopping.
             resolved = self._enforce_trust_quota(resolved, top_k)
@@ -1792,17 +1976,7 @@ class LiteMemoryStore:
         Attribution: results carry the tier of the leg that surfaced
         them; the FTS leg's results inherit via ``_trust_of`` below.
         """
-        try:
-            penalty = float(os.environ.get("MEMPLEX_TRUST_PENALTY", "0.5"))
-        except ValueError:
-            penalty = 0.5
-        if penalty <= 0.0 or penalty >= 1.0:
-            return results
-        for result in results:
-            if result.trust_tier <= 2:
-                result.relevance_score *= penalty
-        results.sort(key=lambda r: (-r.relevance_score, r.func_id))
-        return results
+        return _shared_apply_trust_penalty(results)
 
     @staticmethod
     def _trust_quota() -> int:
@@ -1811,10 +1985,7 @@ class LiteMemoryStore:
         MEMPLEX_TRUST_QUOTA=0..n bounds tier<=2 occupancy of the top-k
         window; unset, negative, or an unparsable value = no cap.
         """
-        try:
-            return int(os.environ.get("MEMPLEX_TRUST_QUOTA", "-1"))
-        except ValueError:
-            return -1
+        return _shared_trust_quota()
 
     @staticmethod
     def _enforce_trust_quota(results: list[SearchResult], top_k: int) -> list[SearchResult]:
@@ -1832,20 +2003,7 @@ class LiteMemoryStore:
         penalty. Paragraph fills that backstop a thin window in fallback
         mode are re-enforced by their caller.
         """
-        quota = LiteMemoryStore._trust_quota()
-        if quota < 0:
-            return results
-        window: list[SearchResult] = []
-        low_in_window = 0
-        for result in results:
-            if len(window) >= top_k:
-                break
-            if result.trust_tier <= 2 and low_in_window >= quota:
-                continue
-            window.append(result)
-            if result.trust_tier <= 2:
-                low_in_window += 1
-        return window
+        return _shared_enforce_trust_quota(results, top_k)
 
     @staticmethod
     def _premise_superseded(node: Any) -> bool:
@@ -1855,14 +2013,17 @@ class LiteMemoryStore:
         return isinstance(namespace, dict) and bool(namespace.get("premise_superseded"))
 
     def _premise_superseded_node_id(self, node_id: str) -> bool:
-        """Resolve the id against every typed collection for the lexical
-        legs, which return ids rather than node objects."""
+        """Resolve the id against every searchable collection (typed nodes
+        and raw paragraphs) for legs that return ids rather than objects."""
         node = (
             self._functions.get(node_id)
             or self._facts.get(node_id)
             or self._preferences.get(node_id)
         )
-        return node is not None and self._premise_superseded(node)
+        if node is not None:
+            return self._premise_superseded(node)
+        para = self._paragraphs.get(node_id)
+        return para is not None and bool(para.get("premise_superseded"))
 
     def _trust_of(self, func_id: str) -> int:
         node = (
@@ -1910,29 +2071,185 @@ class LiteMemoryStore:
         )
         return historical
 
+    def _search_generation_token(self) -> tuple[int, int, int, int]:
+        """Compact state token for O(1) FTS5 unchanged-read short-circuit."""
+        return (
+            self._content_version,
+            len(self._functions),
+            len(self._facts),
+            len(self._preferences),
+        )
+
+    @staticmethod
+    def _superseded_by_id(node_or_row: Any) -> str | None:
+        """Return the forward ``superseded_by`` target ID if set on *node_or_row*."""
+        if isinstance(node_or_row, dict):
+            raw = node_or_row.get("superseded_by")
+            return raw if isinstance(raw, str) and raw else None
+        namespace = getattr(node_or_row, "namespace", None)
+        if isinstance(namespace, dict):
+            raw = namespace.get("superseded_by")
+            return raw if isinstance(raw, str) and raw else None
+        return None
+
+    def _lookup_searchable_node(self, node_id: str) -> Any | None:
+        return (
+            self._functions.get(node_id)
+            or self._facts.get(node_id)
+            or self._preferences.get(node_id)
+            or self._paragraphs.get(node_id)
+        )
+
+    @staticmethod
+    def _superseded_overfetch_k(top_k: int, extra_count: int, pool_size: int) -> int:
+        """Bound candidate over-fetch so dead/cyclic or demoted rows cannot starve live hits."""
+        if top_k <= 0 or pool_size <= 0:
+            return 0
+        if extra_count <= 0:
+            return min(pool_size, top_k)
+        return min(pool_size, top_k + min(extra_count, max(top_k * 4, 32)))
+
+    def _resolve_superseded_head(
+        self, node_id: str, *, historical: set[str] | None = None
+    ) -> tuple[str, Any] | None:
+        """Follow a bounded, cycle-safe ``superseded_by`` chain to a live head node."""
+        visited: set[str] = {node_id}
+        current = self._lookup_searchable_node(node_id)
+        if current is None:
+            return None
+        next_id = self._superseded_by_id(current)
+        for _ in range(8):
+            if not next_id or next_id in visited:
+                return None
+            visited.add(next_id)
+            target = self._lookup_searchable_node(next_id)
+            if target is None:
+                return None
+            if isinstance(target, dict):
+                if historical is None:
+                    historical = self._historical_source_paragraphs()
+                is_non_live = bool(target.get("premise_superseded")) or next_id in historical
+            else:
+                is_non_live = self._premise_superseded(target) or bool(
+                    getattr(target, "invalid_at", None)
+                )
+            if not is_non_live:
+                return next_id, target
+            next_id = self._superseded_by_id(target)
+        return None
+
+    def _build_search_result_for_node(
+        self, node_id: str, node: Any, relevance_score: float
+    ) -> SearchResult | None:
+        if isinstance(node, Function):
+            return SearchResult(
+                func_id=node.id,
+                name=node.name,
+                domain=node.domain or "",
+                relevance_score=relevance_score,
+                summary=self._function_to_search_text(node),
+                source_type=node.source_type,
+                created_at=node.created_at,
+                updated_at=node.updated_at,
+                origin=node.origin_session or "",
+                trust_tier=getattr(node, "trust_tier", 3),
+            )
+        if isinstance(node, (Fact, Preference)):
+            node_text = self._fact_pref_to_search_text(node)
+            return SearchResult(
+                func_id=node.id,
+                name=node.name or node_text[:50],
+                domain=node.domain or "",
+                relevance_score=relevance_score,
+                summary=node_text,
+                source_type=node.source_type,
+                created_at=node.created_at,
+                updated_at=node.updated_at,
+                origin=node.origin_session or "",
+                trust_tier=getattr(node, "trust_tier", 3),
+            )
+        if isinstance(node, dict) and node.get("raw_text") is not None:
+            return SearchResult(
+                func_id=node.get("id", node_id),
+                name=str(node["raw_text"])[:50],
+                domain="",
+                relevance_score=relevance_score,
+                summary=str(node["raw_text"]),
+                source_type=SourceType.WIKI,
+                created_at=node.get("created_at"),
+                updated_at=node.get("created_at"),
+                origin=str(node.get("origin_session") or ""),
+                trust_tier=int(node.get("trust_tier", 3)),
+            )
+        return None
+
+    def _resolve_superseded_results(self, results: list[SearchResult]) -> list[SearchResult]:
+        """Drop stale superseded hits, forwarding any with a live ``superseded_by`` head."""
+        by_id: dict[str, SearchResult] = {}
+        order: list[str] = []
+        historical: set[str] | None = None
+        for hit in results:
+            if not self._premise_superseded_node_id(hit.func_id):
+                existing = by_id.get(hit.func_id)
+                if existing is None:
+                    by_id[hit.func_id] = hit
+                    order.append(hit.func_id)
+                elif hit.relevance_score > existing.relevance_score:
+                    by_id[hit.func_id] = hit
+                continue
+            if historical is None and self._paragraphs:
+                historical = self._historical_source_paragraphs()
+            head = self._resolve_superseded_head(hit.func_id, historical=historical)
+            if head is None:
+                continue
+            target_id, target_node = head
+            redirected = self._build_search_result_for_node(
+                target_id, target_node, hit.relevance_score
+            )
+            if redirected is None:
+                continue
+            existing = by_id.get(redirected.func_id)
+            if existing is None:
+                by_id[redirected.func_id] = redirected
+                order.append(redirected.func_id)
+            elif redirected.relevance_score > existing.relevance_score:
+                by_id[redirected.func_id] = redirected
+        return [by_id[fid] for fid in order]
+
+    def _paragraph_semantic_documents(self) -> list[tuple[str, str]]:
+        """Non-historical paragraphs eligible for semantic/sparse legs."""
+        if not self._paragraphs:
+            return []
+        historical = self._historical_source_paragraphs()
+        return [
+            (row["id"], row["raw_text"])
+            for row in self._paragraphs.values()
+            if (not row.get("premise_superseded") or self._superseded_by_id(row))
+            and row["id"] not in historical
+        ]
+
     def _semantic_documents(self) -> list[tuple[str, str]]:
         """Document projection shared by the vector and sparse legs."""
         documents: list[tuple[str, str]] = [
             (func.id, self._function_to_search_text(func))
             for func in self._functions.values()
-            if not self._premise_superseded(func)
+            if not self._premise_superseded(func) or self._superseded_by_id(func)
         ]
         nodes: dict[str, Any] = {**self._facts, **self._preferences}
         for node in nodes.values():
-            if self._premise_superseded(node):
+            if self._premise_superseded(node) and not self._superseded_by_id(node):
                 continue
             documents.append((node.id, self._fact_pref_to_search_text(node)))
-        # ADR-013 Stage 2: verbatim paragraphs join the semantic leg only
-        # under mixed fusion; the default fallback keeps them out of the
+        # ADR-013 Stage 2: verbatim paragraphs join the semantic leg under
+        # mixed/primary fusion; default fallback keeps them out of the
         # ranked pool (top-8 dilution evidence) and fills slots later.
-        if self._paragraph_fusion_mode() == "mixed":
-            historical = self._historical_source_paragraphs()
-            for row in self._paragraphs.values():
-                if not row.get("premise_superseded") and row["id"] not in historical:
-                    documents.append((row["id"], row["raw_text"]))
+        if self._paragraph_fusion_mode() in {"mixed", "primary"}:
+            documents.extend(self._paragraph_semantic_documents())
         return documents
 
-    def _vector_search_leg(self, text: str, top_k: int) -> list[SearchResult]:
+    def _vector_search_leg(
+        self, text: str, top_k: int, *, paragraphs_only: bool = False
+    ) -> list[SearchResult]:
         """Cosine-search every resident node's embedding for *text*.
 
         Covers Functions (search-text projection shared with the FTS
@@ -1941,12 +2258,26 @@ class LiteMemoryStore:
         typed memories the lexical legs structurally miss. Embedding
         failures degrade to an empty leg -- lexical results stand.
         """
-        documents = self._semantic_documents()
+        documents = (
+            self._paragraph_semantic_documents()
+            if paragraphs_only
+            else self._semantic_documents()
+        )
         if not documents:
             return []
 
-        ranked = self._vector_index.search(documents, text, top_k)
-        return self._results_from_ranked(ranked)
+        sup_count = sum(1 for doc_id, _ in documents if self._premise_superseded_node_id(doc_id))
+        search_k = self._superseded_overfetch_k(top_k, sup_count, len(documents))
+        ranked = [
+            (doc_id, sim)
+            for doc_id, sim in self._vector_index.search(documents, text, search_k)
+            if sim > 0.0
+        ]
+        if not ranked:
+            return []
+        resolved = self._resolve_superseded_results(self._results_from_ranked(ranked))
+        resolved.sort(key=lambda r: (-r.relevance_score, r.func_id))
+        return resolved[:top_k]
 
     def _sparse_search_leg(self, text: str, top_k: int) -> list[SearchResult]:
         """bge-m3 sparse lexical leg (MEMPLEX_SPARSE_LEG=1).
@@ -1958,8 +2289,12 @@ class LiteMemoryStore:
         documents = self._semantic_documents()
         if not documents:
             return []
-        ranked = self._vector_index.sparse_search(documents, text, top_k)
-        return self._results_from_ranked(ranked)
+        sup_count = sum(1 for doc_id, _ in documents if self._premise_superseded_node_id(doc_id))
+        search_k = self._superseded_overfetch_k(top_k, sup_count, len(documents))
+        ranked = self._vector_index.sparse_search(documents, text, search_k)
+        resolved = self._resolve_superseded_results(self._results_from_ranked(ranked))
+        resolved.sort(key=lambda r: (-r.relevance_score, r.func_id))
+        return resolved[:top_k]
 
     def _results_from_ranked(
         self, ranked: list[tuple[str, float]]
@@ -2024,31 +2359,42 @@ class LiteMemoryStore:
 
     @staticmethod
     def _fuse_search_legs(legs: list[list[SearchResult]], top_k: int) -> list[SearchResult]:
-        """Fuse retrieval legs on a comparable per-leg normalized scale.
+        """Confidence-calibrated additive hybrid fusion across retrieval legs.
 
-        Same convention as ``MultiPathRetriever.merge_multi_path`` (kept
-        local because storage must not import the retrieval layer): each
-        leg is normalized by its own maximum -- rank-1 scores 1.0, weaker
-        hits keep their relative magnitude -- and a document found by
-        several legs takes its best normalized contribution. Equal fused
-        scores tie-break by ``func_id`` so output order is deterministic.
+        Each leg normalizes by its maximum score and scales by a confidence
+        factor (``min(1.0, (leg_max / 0.45) ** 2)``) so a weak noisy leg cannot
+        tie with or evict a high-confidence lexical match. Documents confirmed
+        by multiple legs sum their contributions, rewarding hybrid agreement;
+        final scores normalize by the top fused score so rank-1 reaches 1.0,
+        and ties break deterministically by ``func_id``.
         """
         best: dict[str, SearchResult] = {}
+        best_single: dict[str, float] = {}
         fused: dict[str, float] = {}
         for leg in legs:
             leg_max = max((r.relevance_score for r in leg), default=0.0)
-            scale = leg_max if leg_max > 0.0 else 1.0
+            if leg_max <= 0.0:
+                continue
+            confidence = min(1.0, (leg_max / 0.45) ** 2)
             for result in leg:
-                contribution = result.relevance_score / scale
-                if contribution > fused.get(result.func_id, 0.0):
-                    fused[result.func_id] = contribution
-                    best[result.func_id] = result
+                if result.relevance_score <= 0.0:
+                    continue
+                contribution = confidence * (result.relevance_score / leg_max)
+                fid = result.func_id
+                fused[fid] = fused.get(fid, 0.0) + contribution
+                if contribution > best_single.get(fid, -1.0):
+                    best_single[fid] = contribution
+                    best[fid] = result
+        if not fused:
+            return []
+        max_fused = max(fused.values())
+        norm = max_fused if max_fused > 0.0 else 1.0
         merged = [
             best[func_id]
             for func_id in sorted(fused, key=lambda fid: (-fused[fid], fid))
         ]
         for result in merged:
-            result.relevance_score = fused[result.func_id]
+            result.relevance_score = fused[result.func_id] / norm
         return merged[:top_k]
 
     @_with_writer_lock
@@ -2056,10 +2402,17 @@ class LiteMemoryStore:
         """Local full-text search using FTS5 BM25, phrase, and trigram matching.
 
         Covers Functions (FTS5 sidecar / local fallback) plus Fact and
-        Preference content (local BM25, merged by relevance).
+        Preference content (merged by relevance) and enforces the same
+        ADR-013 trust penalty and quota as ``vector_search``.
         """
         self._refresh_for_read()
-        return self._search_with_fallback(text, top_k=top_k)
+        fetch_k = top_k * 2 if self._trust_quota() >= 0 else top_k
+        results = self._search_with_fallback(text, top_k=fetch_k)
+        for result in results:
+            result.trust_tier = self._trust_of(result.func_id)
+        return self._enforce_trust_quota(
+            self._apply_trust_penalty(results), top_k
+        )[:top_k]
 
     @_with_writer_lock
     def filter(self, filters: SearchFilters) -> list[Function]:
@@ -3067,6 +3420,96 @@ class LiteMemoryStore:
             loaded_preferences[pref.id] = pref
         return loaded_observations, loaded_facts, loaded_preferences
 
+    @staticmethod
+    def _decode_g002_typed_entry(
+        fd: dict[str, Any],
+        memory_type: str,
+        loaded_facts: dict[str, Fact],
+        loaded_preferences: dict[str, Preference],
+        loaded_observations: list[Observation],
+        loaded_observation_ids: set[str],
+    ) -> None:
+        if memory_type == "fact":
+            _validate_raw_fact(fd, legacy=False, g002_historical=True)
+            fact = Fact.from_dict(fd)
+            _validate_node_for_read(fact)
+            for name in ("subject", "predicate", "object_"):
+                _require_exact_string(getattr(fact, name), f"Fact {name}")
+            _require_exact_string(fact.valid_until, "Fact valid_until", optional=True)
+            if fact.id in loaded_facts:
+                raise ValueError(_DUPLICATE_FACT_ID)
+            loaded_facts[fact.id] = fact
+            return
+        if memory_type == "preference":
+            _validate_raw_preference(fd, legacy=False, g002_historical=True)
+            pref = Preference.from_dict(fd)
+            _validate_node_for_read(pref)
+            for name in ("aspect", "preference"):
+                _require_exact_string(getattr(pref, name), f"Preference {name}")
+            _require_exact_string(pref.subject_id, "Preference subject_id", optional=True)
+            if pref.id in loaded_preferences:
+                raise ValueError(_DUPLICATE_PREFERENCE_ID)
+            loaded_preferences[pref.id] = pref
+            return
+        _validate_raw_observation(fd, legacy=False, g002_historical=True)
+        observation = Observation.from_dict(fd)
+        _validate_node_for_read(observation)
+        for name in ("event", "context", "actor", "category"):
+            _require_exact_string(getattr(observation, name), f"Observation {name}")
+        _require_exact_string(observation.observed_at, "Observation observed_at", optional=True)
+        if observation.id in loaded_observation_ids:
+            raise ValueError(_DUPLICATE_OBSERVATION_ID)
+        loaded_observation_ids.add(observation.id)
+        loaded_observations.append(observation)
+
+    def _merge_decoded_typed_collections(
+        self,
+        raw: dict[str, Any],
+        legacy: bool,
+        loaded_observations: list[Observation],
+        loaded_facts: dict[str, Fact],
+        loaded_preferences: dict[str, Preference],
+    ) -> None:
+        dec_obs, dec_facts, dec_prefs = self._decode_typed_collections(raw, legacy)
+        seen_obs_ids = {existing.id for existing in loaded_observations}
+        for observation in dec_obs:
+            if observation.id in seen_obs_ids:
+                raise ValueError(_DUPLICATE_OBSERVATION_ID)
+            seen_obs_ids.add(observation.id)
+            loaded_observations.append(observation)
+        for fact_id, fact in dec_facts.items():
+            if fact_id in loaded_facts:
+                raise ValueError(_DUPLICATE_FACT_ID)
+            loaded_facts[fact_id] = fact
+        for pref_id, pref in dec_prefs.items():
+            if pref_id in loaded_preferences:
+                raise ValueError(_DUPLICATE_PREFERENCE_ID)
+            loaded_preferences[pref_id] = pref
+
+    @staticmethod
+    def _decode_pair_sync_state(
+        raw: dict[str, Any],
+        loaded_functions: dict[str, Function],
+        loaded_facts: dict[str, Fact],
+        loaded_preferences: dict[str, Preference],
+        loaded_observations: list[Observation],
+    ) -> dict[str, Any]:
+        loaded_sync_state = copy.deepcopy(
+            raw.get("sync", durability_module._empty_sync_state())
+        )
+        loaded_sync_state.setdefault("inbound_cursors", [])
+        tenant_binding = loaded_sync_state["tenant_binding"]
+        if tenant_binding is not None:
+            loaded_nodes = (
+                *loaded_functions.values(),
+                *loaded_facts.values(),
+                *loaded_preferences.values(),
+                *loaded_observations,
+            )
+            if any(node.tenant_id != tenant_binding for node in loaded_nodes):
+                raise ValueError("Lite sync tenant binding conflicts with business state")
+        return loaded_sync_state
+
     def _decode_pair(
         self, pair: LitePair
     ) -> tuple[
@@ -3081,10 +3524,6 @@ class LiteMemoryStore:
     ]:
         """Fully deserialize a pair without touching published resident state."""
         raw = pair.memory
-
-        # Decode into detached collections first.  A corrupted or reserved
-        # Function ID must not leave a half-loaded in-memory graph (including
-        # an edge/index referring to data that was rejected later).
         loaded_functions: dict[str, Function] = {}
         loaded_name_index: dict[str, str] = {}
         loaded_edges: list[GraphEdge] = []
@@ -3098,39 +3537,15 @@ class LiteMemoryStore:
 
         for fd in raw.get("functions", []):
             memory_type = fd.get("memory_type") if type(fd) is dict else None
-            if g002_historical and memory_type == "fact":
-                _validate_raw_fact(fd, legacy=False, g002_historical=True)
-                fact = Fact.from_dict(fd)
-                _validate_node_for_read(fact)
-                for name in ("subject", "predicate", "object_"):
-                    _require_exact_string(getattr(fact, name), f"Fact {name}")
-                _require_exact_string(fact.valid_until, "Fact valid_until", optional=True)
-                if fact.id in loaded_facts:
-                    raise ValueError(_DUPLICATE_FACT_ID)
-                loaded_facts[fact.id] = fact
-                continue
-            if g002_historical and memory_type == "preference":
-                _validate_raw_preference(fd, legacy=False, g002_historical=True)
-                pref = Preference.from_dict(fd)
-                _validate_node_for_read(pref)
-                for name in ("aspect", "preference"):
-                    _require_exact_string(getattr(pref, name), f"Preference {name}")
-                _require_exact_string(pref.subject_id, "Preference subject_id", optional=True)
-                if pref.id in loaded_preferences:
-                    raise ValueError(_DUPLICATE_PREFERENCE_ID)
-                loaded_preferences[pref.id] = pref
-                continue
-            if g002_historical and memory_type == "observation":
-                _validate_raw_observation(fd, legacy=False, g002_historical=True)
-                observation = Observation.from_dict(fd)
-                _validate_node_for_read(observation)
-                for name in ("event", "context", "actor", "category"):
-                    _require_exact_string(getattr(observation, name), f"Observation {name}")
-                _require_exact_string(observation.observed_at, "Observation observed_at", optional=True)
-                if observation.id in loaded_observation_ids:
-                    raise ValueError(_DUPLICATE_OBSERVATION_ID)
-                loaded_observation_ids.add(observation.id)
-                loaded_observations.append(observation)
+            if g002_historical and memory_type in {"fact", "preference", "observation"}:
+                self._decode_g002_typed_entry(
+                    fd,
+                    memory_type,
+                    loaded_facts,
+                    loaded_preferences,
+                    loaded_observations,
+                    loaded_observation_ids,
+                )
                 continue
 
             _validate_raw_function(fd, legacy=legacy, g002_historical=g002_historical)
@@ -3156,37 +3571,15 @@ class LiteMemoryStore:
             loaded_edge_keys.add(edge_key)
 
         validate_belongs_to_edges(loaded_functions.values(), loaded_edges)
-        dec_obs, dec_facts, dec_prefs = self._decode_typed_collections(raw, legacy)
-        for observation in dec_obs:
-            if any(existing.id == observation.id for existing in loaded_observations):
-                raise ValueError(_DUPLICATE_OBSERVATION_ID)
-            loaded_observations.append(observation)
-        for fact_id, fact in dec_facts.items():
-            if fact_id in loaded_facts:
-                raise ValueError(_DUPLICATE_FACT_ID)
-            loaded_facts[fact_id] = fact
-        for pref_id, pref in dec_prefs.items():
-            if pref_id in loaded_preferences:
-                raise ValueError(_DUPLICATE_PREFERENCE_ID)
-            loaded_preferences[pref_id] = pref
-
+        self._merge_decoded_typed_collections(
+            raw, legacy, loaded_observations, loaded_facts, loaded_preferences
+        )
         loaded_changelog = [
             self._changelog._deserialize_event(event) for event in pair.changelog
         ]
-        loaded_sync_state = copy.deepcopy(
-            raw.get("sync", durability_module._empty_sync_state())
+        loaded_sync_state = self._decode_pair_sync_state(
+            raw, loaded_functions, loaded_facts, loaded_preferences, loaded_observations
         )
-        loaded_sync_state.setdefault("inbound_cursors", [])
-        tenant_binding = loaded_sync_state["tenant_binding"]
-        if tenant_binding is not None:
-            loaded_nodes = (
-                *loaded_functions.values(),
-                *loaded_facts.values(),
-                *loaded_preferences.values(),
-                *loaded_observations,
-            )
-            if any(node.tenant_id != tenant_binding for node in loaded_nodes):
-                raise ValueError("Lite sync tenant binding conflicts with business state")
         return (
             loaded_functions,
             loaded_name_index,
@@ -3211,6 +3604,8 @@ class LiteMemoryStore:
             loaded_sync_state,
         ) = self._decode_pair(pair)
         self._functions = loaded_functions
+        if self._pending_access_deltas:
+            self._apply_pending_access_deltas()
         self._name_index = loaded_name_index
         self._observations = loaded_observations
         self._rebuild_observation_index()
@@ -3229,11 +3624,17 @@ class LiteMemoryStore:
         # The index keeps a reference to the old dict; rebind it whenever a
         # peer commit, recovery, or local commit publishes a new snapshot.
         self._fts_index._functions = self._functions
+        self._fts_index._facts = self._facts
+        self._fts_index._preferences = self._preferences
         # Only invalidate the FTS signature when the generation actually
         # advanced (a write); a read-observation of the same generation
         # keeps the incremental index warm.
         if pair.generation != getattr(self, "_generation", 0):
+            self._content_version += 1
             self._fts_index._signature = None
+            self._fts_index._typed_signature = None
+            self._fts_index._cached_generation = None
+            self._fts_index._typed_cached_generation = None
         self._generation = pair.generation
         # The decoded collections passed the full belongs-to audit inside
         # _decode_pair; rebuild the incremental index from them.
@@ -3313,9 +3714,19 @@ class LiteMemoryStore:
         # dict identity is unchanged, but keep the rebind for parity with
         # ``_publish_pair``.
         self._fts_index._functions = self._functions
-        # A commit always advances the generation: drop the FTS signature so
-        # the next read rebuilds the incremental index once.
-        self._fts_index._signature = None
+        self._fts_index._facts = self._facts
+        self._fts_index._preferences = self._preferences
+        # Access-count-only commits do not modify searchable text, so keep the
+        # FTS5 sidecar warm; content commits advance _content_version and drop
+        # cached signatures so the next read incrementally refreshes once.
+        if not self._skip_fts_invalidation:
+            self._content_version += 1
+            self._pending_access_deltas.clear()
+            self._pending_access_queries = 0
+            self._fts_index._signature = None
+            self._fts_index._typed_signature = None
+            self._fts_index._cached_generation = None
+            self._fts_index._typed_cached_generation = None
         self._generation = committed.generation
         self._refresh_fingerprint()
         self._committed_pair = committed
@@ -3389,37 +3800,49 @@ class LiteMemoryStore:
         BM25 path (they have no FTS5 sidecar rows) and merged with the
         Function hits by relevance score.
         """
+        fn_sup_count = sum(1 for func in self._functions.values() if self._premise_superseded(func))
+        fn_fetch_k = (
+            self._superseded_overfetch_k(top_k, fn_sup_count, len(self._functions))
+            if self._functions
+            else top_k
+        )
         try:
-            results = self._sqlite_fts_search(text, top_k=top_k)
+            results = self._sqlite_fts_search(text, top_k=fn_fetch_k)
         except sqlite3.Error as exc:
             logger.debug("SQLite FTS5 search unavailable: %s", exc)
             results = []
 
         if not results:
-            results = self._local_search(text, top_k=top_k)
+            results = self._local_search(text, top_k=fn_fetch_k)
 
-        # B1 inference-level resolution: drop premise-superseded hits from
-        # every lexical leg before merging (the FTS sidecar cannot filter
-        # by namespace at index time).
-        results = [r for r in results if not self._premise_superseded_node_id(r.func_id)]
-        extra = self._search_facts_preferences(text, top_k=top_k)
-        merged = results + extra
+        # B1 inference-level resolution: resolve superseded hits (forwarding
+        # live ``superseded_by`` chains to the current replacement head, and
+        # dropping unlinked stale entries) across both Functions and typed nodes.
+        typed_pool_size = len(self._facts) + len(self._preferences)
+        typed_sup_count = (
+            sum(1 for node in self._facts.values() if self._premise_superseded(node))
+            + sum(1 for node in self._preferences.values() if self._premise_superseded(node))
+        )
+        typed_fetch_k = (
+            self._superseded_overfetch_k(top_k, typed_sup_count, typed_pool_size)
+            if typed_pool_size
+            else top_k
+        )
+        extra = self._search_facts_preferences(text, top_k=typed_fetch_k)
+        merged = self._resolve_superseded_results(results + extra)
         if self._paragraph_fusion_mode() == "mixed":
-            merged = merged + self._search_paragraphs(text, top_k=top_k)
+            merged = self._resolve_superseded_results(
+                merged + self._search_paragraphs(text, top_k=top_k)
+            )
         if not merged:
-            return results
-        merged.sort(key=lambda r: r.relevance_score, reverse=True)
+            return []
+        merged.sort(key=lambda r: (-r.relevance_score, r.func_id))
         return merged[:top_k]
 
     @staticmethod
     def _paragraph_fusion_mode() -> str:
-        """ADR-013 S2 fusion policy: fallback (default - paragraphs fill
-        leftover top-k slots only, after the top-8 dilution evidence),
-        mixed (same-pool competition, -15pp at top-8), primary (paragraphs
-        rank in their own pool with extraction backfill - the harness
-        composition), or off."""
-        mode = os.environ.get("MEMPLEX_PARAGRAPH_FUSION", "fallback")
-        return mode if mode in {"fallback", "mixed", "primary", "off"} else "fallback"
+        """ADR-013 S2 fusion policy: fallback (default), mixed, primary, or off."""
+        return _shared_paragraph_fusion_mode()
 
     def _search_paragraphs(self, text: str, top_k: int) -> list[SearchResult]:
         """Pure-Python BM25 over the raw-paragraph layer (ADR-013 S2).
@@ -3433,17 +3856,24 @@ class LiteMemoryStore:
         pool = {
             pid: row
             for pid, row in self._paragraphs.items()
-            if not row.get("premise_superseded") and pid not in historical
+            if (not row.get("premise_superseded") or self._superseded_by_id(row))
+            and pid not in historical
         }
         if not pool:
             return []
+        demoted_count = sum(
+            1
+            for row in pool.values()
+            if row.get("premise_superseded") or row.get("consolidated_into")
+        )
+        search_k = self._superseded_overfetch_k(top_k, demoted_count, len(pool))
         # local_bm25_search is duck-typed over (id -> text-source) maps;
         # raw rows participate through the same call as typed nodes.
         ranked = local_bm25_search(
             text=text,
             functions=cast(dict[str, Function], pool),
             text_factory=lambda row: cast(dict, row)["raw_text"],
-            top_k=top_k,
+            top_k=search_k,
         )
         results: list[SearchResult] = []
         for row, _para_text, score in ranked:
@@ -3466,11 +3896,13 @@ class LiteMemoryStore:
                     source_type=SourceType.WIKI,
                     created_at=para.get("created_at"),
                     updated_at=para.get("created_at"),
-                    origin="",
+                    origin=str(para.get("origin_session") or ""),
                     trust_tier=int(para.get("trust_tier", 3)),
                 ),
             )
-        return results
+        resolved = self._resolve_superseded_results(results)
+        resolved.sort(key=lambda r: (-r.relevance_score, r.func_id))
+        return resolved[:top_k]
 
     @_with_writer_lock
     def search_session_evidence(
@@ -3490,14 +3922,52 @@ class LiteMemoryStore:
         return rank_session_passages(text, rows, top_k, conversations_only=conversations_only)
 
     def _search_facts_preferences(self, text: str, top_k: int) -> list[SearchResult]:
-        """Pure-Python BM25 over Fact/Preference content (no sidecar index).
+        """Search Fact/Preference content via SQLite FTS5 with BM25 fallback.
 
-        Mirrors the Function local-search scoring (``score / (score + 1)``)
-        so results merge cleanly with Function hits.
+        Uses the shared FTS5 sidecar (O(log N) inverted index) to avoid
+        per-query pure-Python scans over large typed corpora, falling back
+        to ``local_bm25_search`` if SQLite FTS5 is unavailable.
         """
-        nodes: dict[str, Any] = {**self._facts, **self._preferences}
-        if not nodes:
+        if not self._facts and not self._preferences:
             return []
+        fts_failed = False
+        try:
+            ranked_fts = self._fts_index.search_typed(text, top_k=top_k)
+        except sqlite3.Error as exc:
+            logger.debug("SQLite FTS5 typed search unavailable: %s", exc)
+            ranked_fts = []
+            fts_failed = True
+        if ranked_fts:
+            fts_results: list[SearchResult] = []
+            for node_id, score in ranked_fts:
+                node = self._facts.get(node_id) or self._preferences.get(node_id)
+                if node is None:
+                    continue
+                node_text = self._fact_pref_to_search_text(node)
+                fts_results.append(
+                    SearchResult(
+                        func_id=node.id,
+                        name=node.name or node_text[:50],
+                        domain=node.domain or "",
+                        relevance_score=score / (score + 1.0),
+                        summary=node_text,
+                        source_type=node.source_type,
+                        trust_tier=getattr(node, "trust_tier", 3),
+                        created_at=node.created_at,
+                        updated_at=node.updated_at,
+                        origin=node.origin_session or "",
+                    )
+                )
+            if fts_results:
+                return fts_results
+        if (
+            not fts_failed
+            and not self._fts_index._disabled
+            and len(text.strip()) >= 3
+            and (len(self._facts) + len(self._preferences)) > 200
+        ):
+            return []
+        nodes: dict[str, Any] = {**self._facts, **self._preferences}
         ranked = local_bm25_search(
             text=text,
             functions=nodes,
@@ -3515,6 +3985,7 @@ class LiteMemoryStore:
                     relevance_score=relevance,
                     summary=node_text,
                     source_type=node.source_type,
+                    trust_tier=getattr(node, "trust_tier", 3),
                     created_at=node.created_at,
                     updated_at=node.updated_at,
                     origin=node.origin_session or "",
@@ -3524,12 +3995,28 @@ class LiteMemoryStore:
 
     @staticmethod
     def _fact_pref_to_search_text(node: Any) -> str:
-        """Flatten a Fact/Preference into searchable text."""
+        """Flatten a Fact/Preference into concise, non-redundant searchable text."""
         if isinstance(node, Fact):
-            parts = [node.name, node.domain or "", node.subject, node.predicate, node.object_]
-        else:
-            parts = [node.name, node.domain or "", node.aspect, node.preference]
-        return " ".join(p for p in parts if p)
+            triple = " ".join(p for p in (node.subject, node.predicate, node.object_) if p)
+            parts: list[str] = []
+            if node.name and not triple.startswith(node.name):
+                parts.append(node.name)
+            if node.domain:
+                parts.append(node.domain)
+            if triple:
+                parts.append(triple)
+            return " ".join(parts)
+        pref_body = node.preference or ""
+        parts = []
+        if node.name and not pref_body.startswith(node.name):
+            parts.append(node.name)
+        if node.domain:
+            parts.append(node.domain)
+        if node.aspect and node.aspect != node.name and not pref_body.startswith(node.aspect):
+            parts.append(node.aspect)
+        if pref_body:
+            parts.append(pref_body)
+        return " ".join(parts)
 
     def _sqlite_fts_search(self, text: str, top_k: int) -> list[SearchResult]:
         """Search the SQLite FTS5 sidecar using bm25() plus trigram overlap."""
@@ -3549,6 +4036,7 @@ class LiteMemoryStore:
                     relevance_score=relevance,
                     summary=func_text,
                     source_type=func.source_type,
+                    trust_tier=getattr(func, "trust_tier", 3),
                     created_at=func.created_at,
                     updated_at=func.updated_at,
                     origin=func.origin_session or "",
@@ -3575,6 +4063,7 @@ class LiteMemoryStore:
                     relevance_score=relevance,
                     summary=func_text,
                     source_type=func.source_type,
+                    trust_tier=getattr(func, "trust_tier", 3),
                     created_at=func.created_at,
                     updated_at=func.updated_at,
                     origin=func.origin_session or "",

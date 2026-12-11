@@ -461,6 +461,9 @@ def test_ci_type_postgres_and_supply_chain_gates_cover_real_release_boundaries()
         "memplex/processing/merger/confidence_calculator.py",
         "memplex/processing/merger/conflict_resolver.py",
         "memplex/retrieval/__init__.py",
+        "memplex/retrieval/bm25.py",
+        "memplex/retrieval/session_evidence.py",
+        "memplex/retrieval/trust_policy.py",
         "memplex/storage/__init__.py",
         "memplex/storage/_messages.py",
         "memplex/storage/feedback.py",
@@ -479,6 +482,23 @@ def test_ci_type_postgres_and_supply_chain_gates_cover_real_release_boundaries()
         "memplex/storage/postgres_sync.py",
         "memplex/wiki/__init__.py",
         "memplex/wiki/compiler.py",
+        "memplex/adapters/hermes_memory_provider.py",
+        "memplex/adapters/http_api.py",
+        "memplex/capacity_chaos.py",
+        "memplex/capture_identity.py",
+        "memplex/core/associator/term_mapper.py",
+        "memplex/core/extractors/docx.py",
+        "memplex/core/extractors/image.py",
+        "memplex/core/extractors/pdf.py",
+        "memplex/factual_capture.py",
+        "memplex/factual_lineage.py",
+        "memplex/llm/factual_capture.py",
+        "memplex/llm/providers/anthropic.py",
+        "memplex/llm/providers/local.py",
+        "memplex/peer_mesh.py",
+        "memplex/peer_mesh_transport.py",
+        "memplex/premise_resolution.py",
+        "memplex/storage/lite/single_writer.py",
     ]
 
     workflow = _workflow(CI)
@@ -503,6 +523,7 @@ def test_ci_type_postgres_and_supply_chain_gates_cover_real_release_boundaries()
     assert "--ignore=tests/test_g004_postgres_probe_isolation.py" in test_steps
 
     postgres_job = workflow["jobs"]["test-postgres"]
+    assert postgres_job["runs-on"] == "ubuntu-24.04"
     assert postgres_job["services"]["postgres"]["image"] == (
         "pgvector/pgvector:0.8.6-pg16@"
         "sha256:a36250871de0833b8757561c72f2477ef1ddd1101afa4e617fb552e0de514c6b"

@@ -142,17 +142,43 @@ def _sessions_from_paragraphs(
     return sessions[:_MAX_SESSIONS]
 
 
+def _resolve_paragraphs(store: Any) -> dict[str, dict[str, Any]] | None:
+    """Resolve visible raw paragraphs via ``_paragraphs`` or ``list_paragraphs``."""
+    direct = getattr(store, "_paragraphs", None)
+    if isinstance(direct, dict):
+        return direct
+    list_fn = getattr(store, "list_paragraphs", None)
+    if callable(list_fn):
+        rows = list_fn()
+        if isinstance(rows, dict):
+            return dict(rows)
+    return None
+
+
+def _hub_exists(store: Any, node_id: str) -> bool:
+    """Return True when *node_id* already exists in a Lite or PG store."""
+    if node_id in getattr(store, "_functions", {}):
+        return True
+    get_fn = getattr(store, "get", None)
+    if callable(get_fn):
+        try:
+            return get_fn(node_id) is not None
+        except Exception as exc:  # noqa: BLE001 - fail-open idempotency check
+            logger.debug("entity-hub lookup failed for %s: %s", node_id, exc)
+    return False
+
+
 def build_entity_hubs(store: Any, complete_fn: Any) -> HubReport:
     """Run one hub-building maintenance pass over *store*.
 
-    *store* is any store exposing ``_paragraphs`` (dict rows) and an
-    ``add`` upsert; *complete_fn* is an LLM callable taking a prompt and
-    returning text. Facades without the paragraph layer make the pass a
-    no-op (reported, never raised).
+    *store* is any store exposing ``_paragraphs`` or ``list_paragraphs()``
+    plus an ``add`` upsert; *complete_fn* is an LLM callable taking a
+    prompt and returning text. Facades without a paragraph layer make
+    the pass a no-op (reported, never raised).
     """
     if os.environ.get(_ENABLED_KEY) != "1":
         return HubReport(note=f"{_ENABLED_KEY}=1 required (off by default)")
-    paragraphs = getattr(store, "_paragraphs", None)
+    paragraphs = _resolve_paragraphs(store)
     if not isinstance(paragraphs, dict) or not paragraphs:
         return HubReport(enabled=True, note="no paragraph layer exposed")
 
@@ -186,7 +212,7 @@ def build_entity_hubs(store: Any, complete_fn: Any) -> HubReport:
         node_id = "hub-" + hashlib.sha256(
             f"{entity}|{sorted(nums)}".encode()
         ).hexdigest()[:12]
-        if node_id in getattr(store, "_functions", {}):
+        if _hub_exists(store, node_id):
             report.skipped_existing += 1
             continue
         first = sessions[nums[0]] if nums[0] < len(sessions) else None

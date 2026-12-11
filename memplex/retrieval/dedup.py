@@ -218,7 +218,7 @@ class MemoryDeduplicator:
             return []
 
         texts = [self._memory_to_text(m) for m in memories]
-        raw_vecs = np.array(self.embedder.embed_batch(texts), dtype="float32")
+        raw_vecs = np.array(self._embed_texts(texts), dtype="float32")
 
         # Normalise to unit vectors so IP == cosine
         norms = np.linalg.norm(raw_vecs, axis=1, keepdims=True)
@@ -265,6 +265,23 @@ class MemoryDeduplicator:
 
         return result
 
+    def _embed_texts(self, texts: list[str]) -> list[list]:
+        """Embed texts for dedup without poisoning hashed/stateless corpus stats.
+
+        Legacy ``_SimpleTFIDFEmbedder`` (exact class) requires ``embed_batch``
+        to build vocabulary when cold; ``_HashedLexicalEmbedder`` and neural
+        embedders use ``embed_query_batch`` so compaction never partially fits
+        vocabulary on Functions alone.
+        """
+        from memplex.retrieval.embedding import _SimpleTFIDFEmbedder
+
+        inner = getattr(self.embedder, "_embedder", self.embedder)
+        if type(inner) is not _SimpleTFIDFEmbedder:
+            embed_query_batch = getattr(self.embedder, "embed_query_batch", None)
+            if callable(embed_query_batch):
+                return embed_query_batch(texts)
+        return self.embedder.embed_batch(texts)
+
     # ── NumPy matrix dedup ──────────────────────────────────────────
 
     def _semantic_dedup_chunk(self, memories: list[Memory]) -> list[Memory]:
@@ -273,7 +290,7 @@ class MemoryDeduplicator:
             return []
 
         texts = [self._memory_to_text(m) for m in memories]
-        embeddings = self.embedder.embed_batch(texts)
+        embeddings = self._embed_texts(texts)
 
         # Try numpy; fall back to pure Python
         try:

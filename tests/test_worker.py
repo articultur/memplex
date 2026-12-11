@@ -827,3 +827,37 @@ def test_handle_compile_wiki_via_submit_roundtrip(tmp_path):
         assert (wiki_dir / "index.md").exists()
     finally:
         worker.stop(timeout=5.0)
+
+
+def test_stale_worker_generation_exits_without_claiming_after_restart(tmp_path):
+    store = _store_with_function(tmp_path)
+    worker = BackgroundWorker(
+        storage_path=tmp_path / "tasks.json",
+        store=store,
+        config=_wiki_config(tmp_path / "wiki"),
+    )
+    claim_calls = 0
+    orig_claim_due = worker._task_store.claim_due
+
+    def tracked_claim_due(*args, **kwargs):
+        nonlocal claim_calls
+        claim_calls += 1
+        return orig_claim_due(*args, **kwargs)
+
+    worker._task_store.claim_due = tracked_claim_due
+    worker.submit(BackgroundTask.COMPILE_WIKI, {})
+
+    with worker._state_lock:
+        worker._running = True
+        worker._generation = 3
+
+    # Stale worker thread from generation 1 must exit and refuse claim_due.
+    assert worker._run_once(require_running=True, expected_generation=1) is False
+    worker._run_loop(generation=1)
+    assert claim_calls == 0
+
+    # Active generation 3 proceeds normally.
+    assert worker._run_once(require_running=True, expected_generation=3) is True
+    assert claim_calls == 1
+    with worker._state_lock:
+        worker._running = False

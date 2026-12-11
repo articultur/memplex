@@ -139,3 +139,36 @@ def test_no_paragraph_layer_noop(monkeypatch):
     report = build_entity_hubs(Bare(), _fake_llm)
     assert report.enabled
     assert "no paragraph layer" in report.note
+
+
+def test_build_entity_hubs_supports_sql_style_store_without_private_dicts(monkeypatch):
+    """Stores implementing list_paragraphs/get/add (PG parity) build and deduplicate hubs."""
+    monkeypatch.setenv("MEMPLEX_ENTITY_HUBS", "1")
+    base = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+
+    class _SqlHubStore:
+        def __init__(self):
+            self._rows = {
+                "p1": _row("p1", "Maya practiced violin for the recital.", "s1", base),
+                "p2": _row("p2", "Maya performed at Carnegie Hall.", "s2", base + timedelta(days=5)),
+            }
+            self.stored = {}
+
+        def list_paragraphs(self):
+            return dict(self._rows)
+
+        def get(self, fid):
+            return self.stored.get(fid)
+
+        def add(self, func, source=None):
+            self.stored[func.id] = func
+
+    store = _SqlHubStore()
+    first = build_entity_hubs(store, _fake_llm)
+    assert len(first.created) == 2
+    assert first.sessions == 2
+    assert len(store.stored) == 2
+
+    second = build_entity_hubs(store, _fake_llm)
+    assert second.created == []
+    assert second.skipped_existing == 2

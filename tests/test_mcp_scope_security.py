@@ -654,3 +654,88 @@ def test_actual_mcp_metadata_cannot_forge_memory_wrapper(current_context_server,
     assert node.id not in text
     assert "FRAMING SECRET" not in text
     assert "CURRENT CONTROL" in text
+
+
+def test_mcp_memory_get_batch_treats_cross_tenant_and_invalidated_as_missing(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from memplex.models import Fact
+
+    server = _server(tmp_path)
+    workspace_a = tmp_path / "workspace-batch-a"
+    workspace_b = tmp_path / "workspace-batch-b"
+    workspace_a.mkdir()
+    workspace_b.mkdir()
+
+    _identity(monkeypatch, user="alice", project=workspace_a)
+    alice_id = _add(server, "mcp-batch-alice-secret")
+
+    _identity(monkeypatch, user="bob", project=workspace_b)
+    bob_id = _add(server, "mcp-batch-bob-owned")
+    runtime = server._agent_runtime({})
+    from memplex.auth import bind_node_identity
+
+    expired = bind_node_identity(
+        Fact(
+            id="fact_expired_batch",
+            subject="user",
+            predicate="lived_in",
+            object_="OldCity",
+            invalid_at=datetime(2020, 1, 1, tzinfo=UTC).isoformat(),
+        ),
+        runtime.authorization_context,
+    )
+    server._service.store.add_fact(expired)
+
+    batch = server._tool_memory_get(
+        {"memory_ids": [bob_id, alice_id, expired.id, "never-existed"]}
+    )
+    assert [m["id"] for m in batch["memories"]] == [bob_id]
+    assert batch["missing"] == [alice_id, expired.id, "never-existed"]
+
+
+def test_mcp_memory_search_detail_index_returns_compact_layer1_without_summary(current_context_server, monkeypatch, tmp_path):
+    server, service, _config = current_context_server
+    context = server._agent_runtime({}).authorization_context
+    node = _put_context_fact(service, context, "index-node", "INDEX SAFE BODY")
+    other_ws = tmp_path / "isolated-other-workspace"
+    other_ws.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("MEMPLEX_PROJECT_ROOT", str(other_ws))
+        other_ctx = server._agent_runtime({}).authorization_context
+    other = _put_context_fact(service, other_ctx, "index-denied", "INDEX SECRET BODY")
+    expired = _put_context_fact(
+        service,
+        context,
+        "index-expired",
+        "INDEX EXPIRED BODY",
+        invalid_at="2020-01-01T00:00:00+00:00",
+    )
+
+    index_res = server._handle_request({
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "tools/call",
+        "params": {"name": "memory_search", "arguments": {"query": "reviewalpha", "detail": "index"}},
+    })
+    payload = json.loads(index_res["result"]["content"][0]["text"])
+    assert payload["detail"] == "index"
+    assert [item["id"] for item in payload["results"]] == [node.id]
+    assert "summary" not in payload["results"][0]
+    assert payload["results"][0]["est_tokens"] > 0
+    serialized = json.dumps(payload)
+    assert other.id not in serialized
+    assert expired.id not in serialized
+
+    # Default detail="full" preserves existing body-bearing payload shape.
+    full_payload = server._tool_memory_search({"query": "reviewalpha"})
+    assert "detail" not in full_payload
+    assert "INDEX SAFE BODY" in full_payload["results"][0]["summary"]
+
+    bad_res = server._handle_request({
+        "jsonrpc": "2.0",
+        "id": 102,
+        "method": "tools/call",
+        "params": {"name": "memory_search", "arguments": {"query": "reviewalpha", "detail": "raw"}},
+    })
+    assert bad_res["error"]["code"] == -32602

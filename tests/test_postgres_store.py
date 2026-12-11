@@ -321,29 +321,8 @@ class _MockCursor:
         if "set_config('memplex.tenant_id'" in sql:
             self._probe_tenant = params[0]
 
-    def fetchone(self):  # noqa: C901  documented known debt
-        if not self.executed:
-            return self._fetchone_val
-        sql, params = self.executed[-1]
-        if any(
-            denied in str(param)
-            for denied in ("memplex_sync_local_identity", "memplex_sync_ingress_principals")
-            for param in params
-        ):
-            return (False,)
-        if any(
-            "memplex_configure_sync_local_identity" in str(param)
-            for param in params
-        ):
-            return (False,)
-        if "pg_catalog.current_database()" in sql:
-            return getattr(self, "_target_row", ("fake", "public", None, None))
-        if "role.rolsuper" in sql:
-            return ("fake", "fake", False, False)
-        if "SELECT current_user, session_user" in sql:
-            return ("fake", "fake")
-        if getattr(self, "_force_returning_none", False) and "RETURNING" in sql:
-            return None
+    @staticmethod
+    def _fetchone_returning(sql: str, params: tuple) -> tuple | None:
         if "RETURNING source, target, edge_type" in sql:
             return tuple(params[:3])
         if "RETURNING task_id" in sql:
@@ -354,34 +333,65 @@ class _MockCursor:
             if len(params) > 1 and isinstance(params[0], str) and params[0].startswith("{"):
                 return (params[-1],)
             return (params[0],)
-        if "has_schema_privilege" in sql:
-            return (True,) * 9
-        if "attribute.atttypid" in sql and "embedding" in sql:
-            return (1, 4, "public", "vector")
-        if "has_sequence_privilege" in sql or "has_type_privilege" in sql:
-            return (True,)
-        if "has_function_privilege" in sql:
-            return (True,)
-        if "memplex_sync_local_identity" in sql:
-            return (False,)
-        if "memplex_configure_sync_local_identity" in sql:
-            return (False,)
-        if "session_user = current_user" in sql:
-            return (True,) * 5
-        if "SELECT %s::" in sql:
-            return ("[]",)
         if "RETURNING memory_id" in sql:
             return (params[1] if "WHERE tenant_id" in sql else params[0],)
         if "RETURNING source" in sql:
             return (params[1],)
+        return None
+
+    @staticmethod
+    def _fetchone_privilege_probe(sql: str, params: tuple) -> tuple | None:
+        if any(
+            denied in str(param)
+            for denied in ("memplex_sync_local_identity", "memplex_sync_ingress_principals")
+            for param in params
+        ):
+            return (False,)
+        if any("memplex_configure_sync_local_identity" in str(param) for param in params):
+            return (False,)
+        if "has_schema_privilege" in sql:
+            return (True,) * 9
+        if "attribute.atttypid" in sql and "embedding" in sql:
+            return (1, 4, "public", "vector")
+        if (
+            "has_sequence_privilege" in sql
+            or "has_type_privilege" in sql
+            or "has_function_privilege" in sql
+        ):
+            return (True,)
+        if "memplex_sync_local_identity" in sql or "memplex_configure_sync_local_identity" in sql:
+            return (False,)
+        if "session_user = current_user" in sql:
+            return (True,) * 5
+        return None
+
+    def fetchone(self):
+        if not self.executed:
+            return self._fetchone_val
+        sql, params = self.executed[-1]
+        priv = self._fetchone_privilege_probe(sql, params)
+        if priv is not None:
+            return priv
+        if "pg_catalog.current_database()" in sql:
+            return getattr(self, "_target_row", ("fake", "public", None, None))
+        if "role.rolsuper" in sql:
+            return ("fake", "fake", False, False)
+        if "SELECT current_user, session_user" in sql:
+            return ("fake", "fake")
+        if "RETURNING" in sql:
+            if getattr(self, "_force_returning_none", False):
+                return None
+            ret = self._fetchone_returning(sql, params)
+            if ret is not None:
+                return ret
+        if "SELECT %s::" in sql:
+            return ("[]",)
         if (
             "SELECT id FROM" in sql
             or "SELECT memory_id FROM" in sql
             or "SELECT task_id FROM" in sql
         ):
-            if "-other" in getattr(self, "_probe_tenant", ""):
-                return None
-            return (params[-1],)
+            return None if "-other" in getattr(self, "_probe_tenant", "") else (params[-1],)
         if "SELECT source FROM memplex_edges" in sql:
             return (params[1],)
         return self._fetchone_val
@@ -5719,3 +5729,968 @@ def test_authorized_store_preserves_capture_audit_but_rebinds_identity(pg_store,
     stored = json.loads(params[1])
     assert stored["provenance"] == fact.provenance
     assert stored["trust_tier"] == 1
+
+
+def test_vector_search_prefers_embed_query_without_drifting_tfidf():
+    from memplex.retrieval.embedding import EmbeddingService
+
+    svc = EmbeddingService(model="default", dimension=4)
+    svc.embed("login authentication handler")
+    doc_count_before = svc._embedder._doc_count
+    vocab_before = dict(svc._embedder._vocab)
+
+    store = PostgresMemoryStore(
+        dsn="dbname=fake", ready_pool=_test_ready_pool(dim=svc.dimension), embedder=svc
+    )
+    mock_conn = store._pool_manager._pool.connection
+    mock_conn._cursor._result = []
+
+    store.vector_search("unseenquerytokenxyz login", top_k=5)
+
+    assert svc._embedder._doc_count == doc_count_before
+    assert svc._embedder._vocab == vocab_before
+    assert "unseenquerytokenxyz" not in svc._embedder._vocab
+    assert any("embedding <=>" in sql for sql, _ in mock_conn._cursor.executed)
+
+
+def test_vector_search_falls_back_to_embed_when_embed_query_absent():
+    seen: list[str] = []
+
+    class _EmbedOnly:
+        def embed(self, text: str) -> list[float]:
+            seen.append(text)
+            return [0.1, 0.2, 0.3, 0.4]
+
+    store = PostgresMemoryStore(
+        dsn="dbname=fake", ready_pool=_test_ready_pool(dim=4), embedder=_EmbedOnly()
+    )
+    store.vector_search("login", top_k=5)
+    assert seen == ["login"]
+
+
+def test_read_context_nodes_batches_multi_id_reads_in_single_transaction():
+    from memplex.models import Fact, Function, Observation, Preference
+
+    store = PostgresMemoryStore(dsn="dbname=fake", ready_pool=_test_ready_pool())
+    mock_conn = store._pool_manager._pool.connection
+
+    fn = Function(id="id-fn", name="fn-name")
+    fact = Fact(id="id-fact", name="fact-name", subject="u", predicate="likes", object_="tea")
+    pref = Preference(id="id-pref", name="pref-name", subject_id="u", preference="dark mode")
+    obs = Observation(id="id-obs", name="obs-name", event="deployed v2")
+    para_row = (
+        "id-para",
+        {"raw_text": "raw paragraph text"},
+        "tenant-a",
+        "alice",
+        "workspace",
+        "user",
+        "agent",
+        "session",
+        False,
+    )
+
+    class _BatchCursor(_PoolMockCursor):
+        def fetchall(self):
+            sql, _ = self.executed[-1]
+            if "FROM memplex_functions WHERE" in sql:
+                return [("id-fn", fn.to_dict())]
+            if "FROM memplex_facts WHERE" in sql:
+                return [("id-fact", fact.to_dict())]
+            if "FROM memplex_preferences WHERE" in sql:
+                return [("id-pref", pref.to_dict())]
+            if "FROM memplex_observations WHERE" in sql:
+                return [("id-obs", obs.to_dict())]
+            if "FROM memplex_paragraphs WHERE" in sql:
+                return [para_row]
+            return super().fetchall()
+
+    mock_conn.cursor_instance = _BatchCursor()
+    commits_before = mock_conn.commits
+
+    nodes = store.read_context_nodes(
+        ["id-fn", "id-fact", "id-pref", "id-fn", "id-obs", "id-para", "id-missing"]
+    )
+
+    assert mock_conn.commits == commits_before + 1
+    assert list(nodes.keys()) == ["id-fn", "id-fact", "id-pref", "id-obs", "id-para"]
+    assert isinstance(nodes["id-fn"], Function) and nodes["id-fn"].name == "fn-name"
+    assert isinstance(nodes["id-fact"], Fact) and nodes["id-fact"].object_ == "tea"
+    assert isinstance(nodes["id-pref"], Preference) and nodes["id-pref"].preference == "dark mode"
+    assert isinstance(nodes["id-obs"], Observation) and nodes["id-obs"].event == "deployed v2"
+    assert nodes["id-para"]["raw_text"] == "raw paragraph text"
+
+    any_queries = [
+        (sql, params) for sql, params in mock_conn.cursor_instance.executed if "id = ANY(%s)" in sql
+    ]
+    assert len(any_queries) == 5
+    assert "memplex_functions" in any_queries[0][0]
+    assert "memplex_facts" in any_queries[1][0] and any_queries[1][1] == (
+        ["id-fact", "id-pref", "id-obs", "id-para", "id-missing"],
+    )
+    assert "memplex_paragraphs" in any_queries[4][0] and any_queries[4][1] == (
+        ["id-para", "id-missing"],
+    )
+
+
+def test_read_context_nodes_short_circuits_when_all_ids_found_in_functions():
+    from memplex.models import Function
+
+    store = PostgresMemoryStore(dsn="dbname=fake", ready_pool=_test_ready_pool())
+    mock_conn = store._pool_manager._pool.connection
+
+    fn1 = Function(id="fn-1", name="one")
+    fn2 = Function(id="fn-2", name="two")
+
+    class _FuncOnlyCursor(_PoolMockCursor):
+        def fetchall(self):
+            sql, _ = self.executed[-1]
+            if "FROM memplex_functions WHERE" in sql:
+                return [("fn-1", fn1.to_dict()), ("fn-2", fn2.to_dict())]
+            return super().fetchall()
+
+    mock_conn.cursor_instance = _FuncOnlyCursor()
+    nodes = store.read_context_nodes(["fn-1", "fn-2"])
+
+    assert list(nodes.keys()) == ["fn-1", "fn-2"]
+    any_queries = [sql for sql, _ in mock_conn.cursor_instance.executed if "id = ANY(%s)" in sql]
+    assert len(any_queries) == 1
+    assert "FROM memplex_functions" in any_queries[0]
+
+
+def test_rrf_merge_filters_premise_superseded_functions_and_facts():
+    superseded_fn = {
+        "name": "stale fn",
+        "trigger_text": "stale fn",
+        "namespace": {"premise_superseded": True},
+        "trust_tier": 4,
+    }
+    superseded_fact = {
+        "memory_type": "fact",
+        "name": "stale fact",
+        "subject": "u",
+        "predicate": "uses",
+        "object": "old",
+        "namespace": {"premise_superseded": True},
+        "trust_tier": 4,
+    }
+    active_fn = {"name": "active fn", "trigger_text": "active fn", "trust_tier": 4}
+    tsv_rows = [
+        ("fn-stale", superseded_fn, 0.9, "function"),
+        ("fact-stale", superseded_fact, 0.8, "fact"),
+        ("fn-active", active_fn, 0.7, "function"),
+    ]
+    hits = PostgresMemoryStore._rrf_merge(tsv_rows, [], top_k=5)
+    assert [h.func_id for h in hits] == ["fn-active"]
+
+
+def test_rrf_merge_populates_trust_tier_and_applies_default_penalty():
+    low_fn = {"name": "low tier fn", "trigger_text": "low tier fn", "trust_tier": 2}
+    high_fact = {
+        "memory_type": "fact",
+        "name": "user fact",
+        "subject": "u",
+        "predicate": "prefers",
+        "object": "rust",
+        "trust_tier": 4,
+    }
+    tsv_rows = [
+        ("fn-low", low_fn, 0.95, "function"),
+        ("fact-high", high_fact, 0.80, "fact"),
+    ]
+    hits = PostgresMemoryStore._rrf_merge(tsv_rows, [], top_k=5)
+    assert [h.func_id for h in hits] == ["fact-high", "fn-low"]
+    assert hits[0].trust_tier == 4
+    assert hits[1].trust_tier == 2
+
+
+def test_rrf_merge_enforces_trust_quota_and_vector_search_widens_fetch_limit(monkeypatch):
+    monkeypatch.setenv("MEMPLEX_TRUST_PENALTY", "0")
+    monkeypatch.setenv("MEMPLEX_TRUST_QUOTA", "1")
+    low1 = {"name": "low1", "trigger_text": "low1", "trust_tier": 2}
+    low2 = {"name": "low2", "trigger_text": "low2", "trust_tier": 1}
+    high = {"name": "high", "trigger_text": "high", "trust_tier": 4}
+    # Rank order before quota: low1 (rank 0 in both legs), low2 (rank 1), high (rank 2).
+    tsv_rows = [
+        ("low-1", low1, 0.9, "function"),
+        ("low-2", low2, 0.8, "function"),
+        ("high-1", high, 0.7, "function"),
+    ]
+    vec_rows = [
+        ("low-1", low1, 0.9),
+        ("low-2", low2, 0.8),
+        ("high-1", high, 0.7),
+    ]
+    hits = PostgresMemoryStore._rrf_merge(tsv_rows, vec_rows, top_k=2)
+    assert [h.func_id for h in hits] == ["low-1", "high-1"]
+
+    class _FixedEmbedder:
+        def embed_query(self, _text: str) -> list[float]:
+            return [0.1, 0.2, 0.3, 0.4]
+
+    store = PostgresMemoryStore(
+        dsn="dbname=fake", ready_pool=_test_ready_pool(dim=4), embedder=_FixedEmbedder()
+    )
+    mock_conn = store._pool_manager._pool.connection
+    mock_conn._cursor.executed.clear()
+    mock_conn._cursor._result = []
+    store.vector_search("login", top_k=3)
+
+    tsv_params = next(
+        params for sql, params in mock_conn._cursor.executed if "lexical_matches" in sql
+    )
+    vec_params = next(
+        params for sql, params in mock_conn._cursor.executed if "embedding <=>" in sql
+    )
+    assert tsv_params[1:] == (12, 12, 12)
+    assert vec_params[2] == 12
+
+
+def test_fact_search_result_preserves_fact_trust_tier():
+    from memplex.storage.postgres import _fact_search_result
+
+    fact_payload = {
+        "memory_type": "fact",
+        "name": "ext fact",
+        "subject": "svc",
+        "predicate": "runs_on",
+        "object": "k8s",
+        "trust_tier": 2,
+    }
+    res = _fact_search_result("f-1", fact_payload, 0.75)
+    assert res is not None and res.trust_tier == 2
+
+    bad_tier_payload = dict(fact_payload, trust_tier=99)
+    res_bad = _fact_search_result("f-2", bad_tier_payload, 0.75)
+    assert res_bad is not None and res_bad.trust_tier == 3
+
+
+def test_postgres_mark_paragraphs_superseded_and_session_evidence_filtering():
+    store = PostgresMemoryStore(dsn="dbname=fake", ready_pool=_test_ready_pool())
+    mock_conn = store._pool_manager._pool.connection
+
+    class _MarkCursor(_PoolMockCursor):
+        def fetchall(self):
+            sql, params = self.executed[-1]
+            if "UPDATE memplex_paragraphs" in sql:
+                return [(pid,) for pid in params[1]]
+            return super().fetchall()
+
+    mock_conn.cursor_instance = _MarkCursor()
+    assert store.mark_paragraphs_superseded([], "2026-01-01T00:00:00+00:00") == 0
+    assert store.mark_paragraphs_superseded(["p1"], "") == 0
+
+    count = store.mark_paragraphs_superseded(["p1", "p2", "p1"], "2026-03-01T00:00:00+00:00")
+    assert count == 2
+    update_sql, update_params = next(
+        (sql, params)
+        for sql, params in mock_conn.cursor_instance.executed
+        if "UPDATE memplex_paragraphs" in sql
+    )
+    assert "jsonb_set" in update_sql
+    assert "{premise_superseded}" in update_sql
+    assert update_params == ("2026-03-01T00:00:00+00:00", ["p1", "p2"])
+
+    stale_row = (
+        "p-stale",
+        {
+            "raw_text": "User: We live in Berlin\nAssistant: Noted Berlin",
+            "premise_superseded": "2026-03-01T00:00:00+00:00",
+        },
+        "local",
+        "local",
+        "local",
+        "workspace",
+        "",
+        "s1",
+        False,
+    )
+    fresh_row = (
+        "p-fresh",
+        {"raw_text": "User: We moved to Vienna\nAssistant: Noted Vienna"},
+        "local",
+        "local",
+        "local",
+        "workspace",
+        "",
+        "s2",
+        False,
+    )
+    fresh_row_2 = (
+        "p-other",
+        {"raw_text": "User: Working in Vienna office\nAssistant: Great"},
+        "local",
+        "local",
+        "local",
+        "workspace",
+        "",
+        "s3",
+        False,
+    )
+
+    class _SessionCursor(_PoolMockCursor):
+        def fetchall(self):
+            sql, _ = self.executed[-1]
+            if "FROM memplex_paragraphs WHERE" in sql and "id = ANY(%s)" in sql:
+                return [stale_row, fresh_row, fresh_row_2]
+            if "FROM memplex_paragraphs" in sql or "SELECT id FROM passages" in sql:
+                return [("p-stale",), ("p-fresh",), ("p-other",)]
+            return super().fetchall()
+
+    mock_conn.cursor_instance = _SessionCursor()
+    hits = store.search_session_evidence("Where do we live Vienna Berlin?", 5, lambda _r: True)
+    assert [h.func_id for h in hits]
+    assert "p-stale" not in [h.func_id for h in hits]
+
+
+def test_postgres_persist_paragraphs_enforces_tier2_cap(monkeypatch):
+    monkeypatch.setenv("MEMPLEX_TRUST_TIER2_CAP", "2")
+    store = PostgresMemoryStore(dsn="dbname=fake", ready_pool=_test_ready_pool())
+    mock_conn = store._pool_manager._pool.connection
+    cap_cursor = _PoolMockCursor()
+    mock_conn.cursor_instance = cap_cursor
+
+    store.persist_paragraphs(
+        ["First summary.", "Second summary.", "Third summary."],
+        trust_tier=2,
+        source_hint="s1",
+    )
+    delete_queries = [
+        (sql, params)
+        for sql, params in cap_cursor.executed
+        if "DELETE FROM memplex_paragraphs" in sql
+    ]
+    assert len(delete_queries) == 1
+    sql, params = delete_queries[0]
+    assert "trust_tier" in sql and "consolidated_into" in sql
+    assert params[-1] == 2
+
+
+def test_postgres_paragraph_maintenance_list_mark_and_evict():
+    store = PostgresMemoryStore(dsn="dbname=fake", ready_pool=_test_ready_pool())
+    mock_conn = store._pool_manager._pool.connection
+
+    class _MaintCursor(_PoolMockCursor):
+        def fetchall(self):
+            sql, _ = self.executed[-1]
+            if "SELECT id, data, updated_at, visibility FROM memplex_paragraphs" in sql:
+                return [
+                    ("p1", {"raw_text": "hello world", "trust_tier": 4, "observation_count": 2}, None, "workspace"),
+                ]
+            if "DELETE FROM memplex_paragraphs" in sql:
+                return [("p1",)]
+            return super().fetchall()
+
+        def fetchone(self):
+            sql, _ = self.executed[-1]
+            if "UPDATE memplex_paragraphs" in sql:
+                return ("p1",)
+            return super().fetchone()
+
+    cur = _MaintCursor()
+    mock_conn.cursor_instance = cur
+    rows = store.list_paragraphs(limit=10)
+    assert list(rows.keys()) == ["p1"]
+    assert rows["p1"]["observation_count"] == 2
+    assert store.mark_paragraphs_consolidated({"p1": "consol-123"}) == 1
+    assert store.evict_paragraphs(["p1", "p1"]) == 1
+
+
+def test_postgres_search_preferences_excludes_superseded_and_ranks_bm25():
+    from memplex.models import Preference
+
+    store = PostgresMemoryStore(dsn="dbname=fake", ready_pool=_test_ready_pool())
+    mock_conn = store._pool_manager._pool.connection
+
+    active = Preference(
+        id="pref-active",
+        name="Coffee Preference",
+        domain="food",
+        aspect="coffee",
+        preference="I strongly prefer Ethiopian pour-over coffee.",
+        trust_tier=4,
+    ).to_dict()
+    superseded = Preference(
+        id="pref-old",
+        name="Legacy Coffee",
+        domain="food",
+        aspect="coffee",
+        preference="Used to drink instant decaf coffee.",
+        trust_tier=4,
+        namespace={"premise_superseded": True},
+    ).to_dict()
+
+    class _PrefCursor(_PoolMockCursor):
+        def fetchall(self):
+            sql, _ = self.executed[-1]
+            if "FROM memplex_preferences" in sql:
+                return [
+                    ("pref-old", superseded, None),
+                    ("pref-active", active, None),
+                ]
+            return super().fetchall()
+
+    mock_conn.cursor_instance = _PrefCursor()
+    hits = store.search_preferences("Ethiopian pour-over coffee", top_k=5)
+    assert [h.func_id for h in hits] == ["pref-active"]
+    assert "Ethiopian" in hits[0].summary
+
+
+def test_postgres_vector_search_paragraph_fusion_primary(monkeypatch):
+    monkeypatch.setenv("MEMPLEX_PARAGRAPH_FUSION", "primary")
+    store = PostgresMemoryStore(dsn="dbname=fake", ready_pool=_test_ready_pool())
+    mock_conn = store._pool_manager._pool.connection
+
+    class _FusionCursor(_PoolMockCursor):
+        def fetchall(self):
+            sql, _ = self.executed[-1]
+            if "FROM memplex_paragraphs" in sql:
+                return [
+                    (
+                        "p-plain",
+                        {"raw_text": "Espresso grinder burr size 18", "trust_tier": 4},
+                        None,
+                        "workspace",
+                    ),
+                    (
+                        "p-consol",
+                        {
+                            "raw_text": "Espresso grinder burr size 18 routine",
+                            "trust_tier": 4,
+                            "consolidated_into": "consol-9",
+                        },
+                        None,
+                        "workspace",
+                    ),
+                ]
+            if "lexical_matches" in sql:
+                return [
+                    ("f-base", {"name": "espresso_guide", "trigger_text": "Espresso guide", "domain": "coffee", "trust_tier": 4}, 0.9),
+                ]
+            return super().fetchall()
+
+    mock_conn.cursor_instance = _FusionCursor()
+    para_hits = store.search_paragraphs("espresso grinder burr size 18", top_k=5)
+    para_scores = {h.func_id: h.relevance_score for h in para_hits}
+    assert para_scores["p-plain"] > para_scores["p-consol"]
+
+    fused = store.vector_search("espresso grinder burr size 18", top_k=3)
+    ids = [h.func_id for h in fused]
+    assert ids[0] == "p-plain"
+    assert "f-base" in ids
+
+
+def test_postgres_mark_paragraphs_superseded_by_and_forward_resolution():
+    store = PostgresMemoryStore(dsn="dbname=fake", ready_pool=_test_ready_pool())
+    mock_conn = store._pool_manager._pool.connection
+
+    class _SupByCursor(_PoolMockCursor):
+        def fetchall(self):
+            sql, params = self.executed[-1]
+            if "UPDATE memplex_paragraphs" in sql:
+                return [(pid,) for pid in params[2]]
+            return super().fetchall()
+
+    mock_conn.cursor_instance = _SupByCursor()
+    count = store.mark_paragraphs_superseded(
+        ["p1"], "2026-04-01T00:00:00+00:00", superseded_by="fn-live"
+    )
+    assert count == 1
+    sql, params = next(
+        (s, p) for s, p in mock_conn.cursor_instance.executed if "UPDATE memplex_paragraphs" in s
+    )
+    assert "superseded_by" in sql
+    assert params == ("2026-04-01T00:00:00+00:00", "fn-live", ["p1"])
+
+    live_fn = Function(id="fn-live", name="Moved to Vienna flat", trust_tier=4)
+    store.read_context_nodes = lambda ids: {"fn-live": live_fn} if "fn-live" in ids else {}
+    sup_row = (
+        "fn-old",
+        {
+            "name": "I live in Berlin",
+            "namespace": {
+                "premise_superseded": "2026-04-01T00:00:00+00:00",
+                "superseded_by": "fn-live",
+            },
+            "trust_tier": 4,
+        },
+        0.9,
+        "function",
+    )
+    forwarded = store._append_superseded_targets([sup_row], [], [], top_k=5)
+    assert [h.func_id for h in forwarded] == ["fn-live"]
+    assert "Vienna" in forwarded[0].summary
+
+
+def test_postgres_append_superseded_targets_multihop_no_double_penalty_and_function_body():
+    """PG forwarding must chase multi-hop chains (A->B->C), preserve Function
+    trigger/action text, and never double-penalize already-penalized base_hits."""
+    from memplex.models import Fact, FieldValue, SearchResult
+
+    store = PostgresMemoryStore(dsn="dbname=fake", ready_pool=_test_ready_pool())
+    fact_b = Fact(
+        id="fact-b",
+        name="B",
+        subject="I",
+        predicate="live in",
+        object_="Munich",
+        namespace={
+            "premise_superseded": "2026-02-01T00:00:00+00:00",
+            "superseded_by": "func-c",
+        },
+        trust_tier=4,
+    )
+    func_c = Function(
+        id="func-c",
+        name="residence_update",
+        domain="life",
+        trigger=[FieldValue(desc="moving boxes arrived in Vienna", status="active")],
+        action=[FieldValue(desc="unpacked at Vienna apartment", status="active")],
+        trust_tier=4,
+    )
+    nodes = {"fact-b": fact_b, "func-c": func_c}
+    store.read_context_nodes = lambda ids: {i: nodes[i] for i in ids if i in nodes}
+
+    sup_a = (
+        "fact-a",
+        {
+            "name": "I live in Berlin",
+            "namespace": {
+                "premise_superseded": "2026-01-01T00:00:00+00:00",
+                "superseded_by": "fact-b",
+            },
+            "trust_tier": 4,
+        },
+        0.9,
+        "fact",
+    )
+    # base_low already received the 0.5x trust penalty inside _rrf_merge.
+    base_low = [
+        SearchResult(
+            func_id="base-low",
+            name="low",
+            domain="",
+            relevance_score=0.5,
+            summary="low trust hit",
+            trust_tier=2,
+        )
+    ]
+    forwarded = store._append_superseded_targets([sup_a], [], base_low, top_k=5)
+    by_id = {h.func_id: h for h in forwarded}
+    assert "func-c" in by_id
+    assert "moving boxes arrived in Vienna" in by_id["func-c"].summary
+    assert by_id["base-low"].relevance_score == 0.5, "base_hits must not be double-penalized"
+
+
+def test_relaxed_tsquery_expr_strips_stopwords_and_preserves_pure_keywords():
+    from memplex.storage.postgres import _relaxed_tsquery_expr
+
+    assert _relaxed_tsquery_expr("Where do I live?") == "live"
+    assert _relaxed_tsquery_expr("Which company do I work for?") == "company | work"
+    assert _relaxed_tsquery_expr("What's my diet?") == "diet"
+    assert _relaxed_tsquery_expr("owner's nebula ); DROP TABLE memplex_facts; --") is None
+    assert _relaxed_tsquery_expr("nebula") is None
+    assert _relaxed_tsquery_expr("is the a") is None
+    # Stopword-bearing SQL-injection string produces only sanitized alphanumeric tokens.
+    expr = _relaxed_tsquery_expr("where is ); DROP TABLE memplex_facts; --")
+    assert expr == "drop | table | memplex | facts"
+
+
+def test_postgres_vector_search_natural_language_fallback_uses_to_tsquery():
+    store = PostgresMemoryStore(dsn="dbname=fake", ready_pool=_test_ready_pool())
+    mock_conn = store._pool_manager._pool.connection
+
+    class _FallbackCursor(_PoolMockCursor):
+        def fetchall(self):
+            sql, params = self.executed[-1]
+            if "to_tsquery('simple'" in sql and "plainto_tsquery" not in sql:
+                assert params[0] == "live"
+                return [
+                    (
+                        "fn-berlin",
+                        {
+                            "name": "residence",
+                            "trigger_text": "I live in Berlin with my two cats.",
+                            "trust_tier": 4,
+                        },
+                        0.85,
+                        "function",
+                    )
+                ]
+            return []
+
+    mock_conn.cursor_instance = _FallbackCursor()
+    hits = store.vector_search("Where do I live?", top_k=5)
+    assert [h.func_id for h in hits] == ["fn-berlin"]
+    sqls = [sql for sql, _ in mock_conn.cursor_instance.executed]
+    assert any("plainto_tsquery('simple', %s)" in s for s in sqls)
+    assert any("SELECT to_tsquery('simple', %s)" in s for s in sqls)
+
+    # When strict plainto_tsquery already hits, relaxed fallback must NOT run.
+    class _StrictHitCursor(_PoolMockCursor):
+        def fetchall(self):
+            sql, _ = self.executed[-1]
+            if "plainto_tsquery('simple', %s)" in sql:
+                return [
+                    (
+                        "fn-strict",
+                        {"name": "strict", "trigger_text": "where do i live", "trust_tier": 4},
+                        0.9,
+                        "function",
+                    )
+                ]
+            return []
+
+    mock_conn.cursor_instance = _StrictHitCursor()
+    strict_hits = store.vector_search("Where do I live?", top_k=5)
+    assert [h.func_id for h in strict_hits] == ["fn-strict"]
+    assert not any(
+        "SELECT to_tsquery('simple', %s)" in s for s, _ in mock_conn.cursor_instance.executed
+    )
+
+
+def test_postgres_search_preferences_forwards_superseded_by_and_guards_cycles():
+    from memplex.models import Function, Preference
+
+    store = PostgresMemoryStore(dsn="dbname=fake", ready_pool=_test_ready_pool())
+    mock_conn = store._pool_manager._pool.connection
+
+    sup_pref = Preference(
+        id="pref-old",
+        name="Editor Preference",
+        aspect="editor",
+        preference="I use Neovim for everything.",
+        trust_tier=4,
+        namespace={
+            "premise_superseded": "2026-04-01T00:00:00+00:00",
+            "superseded_by": "pref-mid",
+        },
+    ).to_dict()
+    cyc_pref = Preference(
+        id="pref-cyc",
+        name="Cyclic Editor",
+        aspect="editor",
+        preference="I use Neovim cyclic anchor.",
+        trust_tier=4,
+        namespace={
+            "premise_superseded": "2026-04-01T00:00:00+00:00",
+            "superseded_by": "pref-cyc",
+        },
+    ).to_dict()
+
+    mid_pref = Preference(
+        id="pref-mid",
+        name="Mid Editor",
+        aspect="editor",
+        preference="Tried Helix briefly.",
+        trust_tier=4,
+        namespace={
+            "premise_superseded": "2026-04-02T00:00:00+00:00",
+            "superseded_by": "fn-zed",
+        },
+    )
+    live_fn = Function(id="fn-zed", name="Switched editor to Zed", trust_tier=4)
+    nodes = {"pref-mid": mid_pref, "fn-zed": live_fn, "pref-cyc": Preference.from_dict(cyc_pref)}
+    store.read_context_nodes = lambda ids: {i: nodes[i] for i in ids if i in nodes}
+
+    class _PrefCursor(_PoolMockCursor):
+        def fetchall(self):
+            sql, _ = self.executed[-1]
+            if "FROM memplex_preferences" in sql:
+                return [("pref-cyc", cyc_pref, None), ("pref-old", sup_pref, None)]
+            return super().fetchall()
+
+    mock_conn.cursor_instance = _PrefCursor()
+    hits = store.search_preferences("Neovim", top_k=1)
+    assert [h.func_id for h in hits] == ["fn-zed"]
+    assert "Zed" in hits[0].summary
+    assert "Neovim" not in hits[0].summary
+
+
+def test_postgres_search_paragraphs_forwards_superseded_by_and_rejects_historical():
+    from memplex.models import Function
+
+    store = PostgresMemoryStore(dsn="dbname=fake", ready_pool=_test_ready_pool())
+    mock_conn = store._pool_manager._pool.connection
+
+    live_fn = Function(id="fn-vienna", name="Moved to Vienna flat", trust_tier=4)
+    hist_para = {
+        "id": "p-hist",
+        "raw_text": "Historical stale body",
+        "context_historical": True,
+        "trust_tier": 4,
+    }
+    nodes = {"fn-vienna": live_fn, "p-hist": hist_para}
+    store.read_context_nodes = lambda ids: {i: nodes[i] for i in ids if i in nodes}
+
+    class _ParaCursor(_PoolMockCursor):
+        def fetchall(self):
+            sql, _ = self.executed[-1]
+            if "FROM memplex_paragraphs" in sql:
+                return [
+                    (
+                        "p-stale-hist",
+                        {
+                            "raw_text": "I live in Berlin historical pointer",
+                            "premise_superseded": "2026-04-01T00:00:00+00:00",
+                            "superseded_by": "p-hist",
+                            "trust_tier": 4,
+                        },
+                        None,
+                        "workspace",
+                    ),
+                    (
+                        "p-stale-live",
+                        {
+                            "raw_text": "I live in Berlin with my two cats",
+                            "premise_superseded": "2026-04-01T00:00:00+00:00",
+                            "superseded_by": "fn-vienna",
+                            "trust_tier": 4,
+                        },
+                        None,
+                        "workspace",
+                    ),
+                ]
+            return super().fetchall()
+
+    mock_conn.cursor_instance = _ParaCursor()
+    hits = store.search_paragraphs("I live in Berlin", top_k=1)
+    assert [h.func_id for h in hits] == ["fn-vienna"]
+    assert "Vienna" in hits[0].summary
+    assert "Berlin" not in hits[0].summary
+    assert "Historical" not in hits[0].summary
+
+
+def test_postgres_opt_in_preference_fusion_and_cached_typed_dense_leg(monkeypatch):
+    from memplex.models import Fact, Preference
+
+    monkeypatch.setenv("MEMPLEX_PG_PREFERENCE_FUSION", "1")
+    monkeypatch.setenv("MEMPLEX_PG_TYPED_DENSE", "1")
+
+    embed_calls: list[list[str]] = []
+
+    class _CountingEmbedder:
+        def embed_query(self, text: str) -> list[float]:
+            low = text.lower()
+            return [
+                1.0 if ("residence" in low or "vienna" in low or "berlin" in low) else 0.0,
+                1.0 if ("matcha" in low or "oolong" in low) else 0.0,
+            ]
+
+        def embed_query_batch(self, texts: list[str]) -> list[list[float]]:
+            embed_calls.append(list(texts))
+            return [self.embed_query(t) for t in texts]
+
+    store = PostgresMemoryStore(
+        dsn="dbname=fake", ready_pool=_test_ready_pool(dim=0), embedder=_CountingEmbedder()
+    )
+    mock_conn = store._pool_manager._pool.connection
+
+    fact_old = Fact(
+        id="fact-old",
+        name="city",
+        subject="I",
+        predicate="live",
+        object_="Berlin",
+        trust_tier=4,
+        namespace={
+            "premise_superseded": "2026-04-01T00:00:00+00:00",
+            "superseded_by": "fact-live",
+        },
+    ).to_dict()
+    fact_live = Fact(
+        id="fact-live",
+        name="city",
+        subject="I",
+        predicate="moved to",
+        object_="Vienna",
+        trust_tier=4,
+    )
+    pref = Preference(
+        id="pref-tea",
+        name="Tea",
+        aspect="beverage",
+        preference="Japanese matcha oolong",
+        trust_tier=4,
+    ).to_dict()
+
+    store.read_context_nodes = lambda ids: {"fact-live": fact_live} if "fact-live" in ids else {}
+
+    class _HybridCursor(_PoolMockCursor):
+        def fetchall(self):
+            sql, _ = self.executed[-1]
+            if "FROM memplex_preferences" in sql:
+                return [("pref-tea", pref, None)] if "updated_at," in sql else [("pref-tea", pref)]
+            if "FROM memplex_facts" in sql and "lexical_matches" not in sql:
+                return [("fact-old", fact_old)]
+            return []
+
+    mock_conn.cursor_instance = _HybridCursor()
+
+    # Dense fact leg matches superseded fact-old semantically on "residence" and forwards to fact-live.
+    hits = store.vector_search("residence", top_k=5)
+    assert [h.func_id for h in hits] == ["fact-live"]
+    assert "Vienna" in hits[0].summary
+    assert len(embed_calls) == 1
+
+    # Second query hits the in-process typed vector cache (no re-embedding).
+    hits2 = store.vector_search("residence", top_k=5)
+    assert [h.func_id for h in hits2] == ["fact-live"]
+    assert len(embed_calls) == 1
+
+    # Swapping embedder clears the cache.
+    store.set_embedder(_CountingEmbedder())
+    assert store._typed_vec_cache == {}
+
+    # Preference fusion surfaces scoped preferences when enabled.
+    pref_hits = store.vector_search("Japanese matcha oolong", top_k=5)
+    assert "pref-tea" in [h.func_id for h in pref_hits]
+
+
+def test_postgres_superseded_multihop_convergence_score_promotion_and_mixed_rrf():
+    """Verify:
+    1) Multi-hop chain scores propagate into a live head already resolved at hop 0.
+    2) _append_superseded_targets promotes an existing lower-ranked base hit when a
+       higher-ranked superseded hit redirects to it (without double-penalizing base_hits).
+    3) _fuse_paragraph_hits in mixed mode fuses on a shared RRF scale rather than
+       comparing raw BM25 (~0.3) against RRF (~0.016).
+    """
+    from memplex.models import Fact, SearchResult
+
+    store = PostgresMemoryStore(dsn="dbname=fake", ready_pool=_test_ready_pool())
+    node_b = Fact(
+        id="B",
+        subject="I",
+        predicate="live",
+        object_="Munich",
+        namespace={"premise_superseded": "2026-02-01", "superseded_by": "C"},
+        trust_tier=4,
+    )
+    node_c = Fact(id="C", subject="I", predicate="live", object_="Vienna", trust_tier=4)
+    store.read_context_nodes = lambda ids: {
+        k: v for k, v in {"B": node_b, "C": node_c}.items() if k in ids
+    }
+
+    res_max = store._resolve_superseded_heads_pg({"B": 0.9, "C": 0.2}, combine_max=True)
+    res_sum = store._resolve_superseded_heads_pg({"B": 0.9, "C": 0.2}, combine_max=False)
+    assert res_max["C"][1] == pytest.approx(0.9)
+    assert res_sum["C"][1] == pytest.approx(1.1)
+
+    base_hits = [
+        SearchResult(
+            func_id="other",
+            name="other",
+            domain="",
+            relevance_score=1 / 62,
+            summary="other",
+            trust_tier=4,
+        ),
+        SearchResult(
+            func_id="C",
+            name="C",
+            domain="",
+            relevance_score=1 / 70,
+            summary="I live Vienna",
+            trust_tier=4,
+        ),
+    ]
+    sup_a = (
+        "A",
+        {
+            "name": "A",
+            "namespace": {"premise_superseded": "2026-01-01", "superseded_by": "C"},
+            "trust_tier": 4,
+        },
+        0.99,
+        "fact",
+    )
+    promoted = store._append_superseded_targets([sup_a], [], base_hits, top_k=5)
+    assert promoted[0].func_id == "C"
+    assert promoted[0].relevance_score == pytest.approx(1 / 61)
+
+    base_fn = [
+        SearchResult(
+            func_id="fn-rank1",
+            name="fn",
+            domain="",
+            relevance_score=1 / 61,
+            summary="exact match",
+            trust_tier=4,
+        )
+    ]
+    store.search_paragraphs = lambda _text, top_k=10: [
+        SearchResult(
+            func_id="p-weak",
+            name="p",
+            domain="",
+            relevance_score=0.30,
+            summary="weak para match",
+            trust_tier=4,
+        )
+    ]
+    mixed = store._fuse_paragraph_hits("exact match", base_fn, top_k=2, mode="mixed")
+    assert mixed[0].func_id == "fn-rank1"
+    assert mixed[0].relevance_score == pytest.approx(mixed[1].relevance_score)
+
+
+def test_postgres_typed_dense_no_starvation_shadow_guard_and_dim_change():
+    """_typed_dense_hits must not be starved by dead superseded rows at top_k=1,
+    must exclude shadowed facts in SQL, and must re-embed if query dim changes."""
+    from memplex.models import Fact
+
+    class _GrowableEmbedder:
+        def __init__(self) -> None:
+            self.dim = 2
+
+        def embed_query(self, text: str) -> list[float]:
+            low = text.lower()
+            base = [1.0, 0.0] if "berlin" in low else [0.7, 0.7]
+            return base + ([0.0] * (self.dim - 2))
+
+    embedder = _GrowableEmbedder()
+    store = PostgresMemoryStore(
+        dsn="dbname=fake", ready_pool=_test_ready_pool(), embedder=embedder
+    )
+    store.read_context_nodes = lambda _ids: {}
+    f_dead1 = Fact(
+        id="d1",
+        subject="I",
+        predicate="live",
+        object_="Berlin 1",
+        trust_tier=4,
+        namespace={"premise_superseded": "2026-01-01", "superseded_by": "gone1"},
+    ).to_dict()
+    f_dead2 = Fact(
+        id="d2",
+        subject="I",
+        predicate="live",
+        object_="Berlin 2",
+        trust_tier=4,
+        namespace={"premise_superseded": "2026-01-01", "superseded_by": "gone2"},
+    ).to_dict()
+    f_live = Fact(
+        id="live",
+        subject="I",
+        predicate="live",
+        object_="Vienna",
+        trust_tier=4,
+    ).to_dict()
+
+    class _DenseCur(_PoolMockCursor):
+        def fetchall(self):
+            return [("d1", f_dead1), ("d2", f_dead2), ("live", f_live)]
+
+    store._pool_manager._pool.connection.cursor_instance = _DenseCur()
+    dense = store._typed_dense_hits("berlin", None, top_k=1, include_preferences=False)
+    assert [h.func_id for h in dense] == ["live"]
+    fact_sql = next(
+        sql
+        for sql, _ in store._pool_manager._pool.connection.cursor_instance.executed
+        if "FROM memplex_facts" in sql
+    )
+    assert "NOT EXISTS (SELECT 1 FROM memplex_functions shadow" in fact_sql
+
+    # Simulating embedder dimension growth must invalidate mismatched cached dims cleanly.
+    embedder.dim = 4
+    dense2 = store._typed_dense_hits("berlin", None, top_k=1, include_preferences=False)
+    assert [h.func_id for h in dense2] == ["live"]

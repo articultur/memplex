@@ -359,3 +359,34 @@ def test_source_dates_are_unambiguous_and_do_not_mark_distinct_events_as_snapsho
     assert transcript_header_date("对话日期：2024-05-03") == "2024-05-03"
     assert not reading_guidance("How much have I spent across the four separate orders?")
     assert reading_guidance("我目前在这幅画上一共花了多少小时？")
+
+
+def test_counting_query_widens_session_limit_and_skips_conversations_only(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    recorded = []
+    try:
+        def spy_search(query, limit, eligible=None, **kwargs):
+            recorded.append((query, limit, kwargs))
+            return []
+
+        monkeypatch.setattr(service.store, "search_session_evidence", spy_search)
+        budget_cap = service._config.retrieval.max_retrieval_budget
+        service.query("What did we decide about staging?", top_k=budget_cap)
+        service.query("有多少项部署变更？", top_k=budget_cap)
+    finally:
+        service.stop()
+
+    assert len(recorded) == 2
+    assert recorded[0][2].get("conversations_only") is True
+    assert "conversations_only" not in recorded[1][2]
+    assert recorded[1][1] > recorded[0][1]
+
+
+def test_state_transition_queries_trigger_source_dates():
+    from memplex.retrieval.session_evidence import needs_source_dates
+
+    assert needs_source_dates("What did the staging host change to?")
+    assert needs_source_dates("Which queue backend was migrated last?")
+    assert needs_source_dates("数据库后来换成什么了？")
+    assert needs_source_dates("服务状态变更成什么样了？")
+    assert not needs_source_dates("How does the retry backoff work?")

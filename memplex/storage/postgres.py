@@ -38,15 +38,16 @@ import json
 import logging
 import os
 import re
+import threading
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import UTC, datetime, timezone
 from functools import wraps
 from hashlib import sha256
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 from memplex.auth import (
     LOCAL_DEVELOPMENT_SUBJECT_ID,
@@ -73,6 +74,18 @@ from memplex.models import (
     validate_belongs_to_edges,
     validate_domain,
     validate_func_id,
+)
+from memplex.retrieval.bm25 import _SEARCH_STOPWORDS, local_bm25_search
+from memplex.retrieval.trust_policy import (
+    apply_trust_penalty,
+    enforce_trust_quota,
+    is_premise_superseded_data,
+    paragraph_fusion_mode,
+    pg_preference_fusion_enabled,
+    pg_typed_dense_enabled,
+    safe_trust_tier,
+    trust_quota,
+    trust_tier2_cap,
 )
 from memplex.storage._messages import (
     _GRAPH_NODES_MUST_BE_FUNCTIONS,
@@ -182,20 +195,25 @@ _POSTGRES_SCOPE: ContextVar[AuthorizationContext | None] = ContextVar(
 )
 
 
-def _context_paragraph_select() -> str:
-    """Project SQL identity and visible lineage in the same snapshot as the raw body."""
+def _paragraph_historical_sql() -> str:
+    """SQL predicate true when a visible paragraph is demoted to historical evidence."""
     conditions = (
         ("memplex_functions", "current_function", "current_function.data->'attributes'->>'memplex_role_updates'"),
         ("memplex_facts", "old_fact", "old_fact.data->>'invalid_at'"),
         ("memplex_preferences", "old_preference", "old_preference.data->>'invalid_at'"),
     )
-    historical = " OR ".join(
+    return " OR ".join(
         f"EXISTS (SELECT 1 FROM {table} {alias} WHERE {_acl_scope_sql(alias)} "
         f"AND {alias}.tenant_id = memplex_paragraphs.tenant_id "
         f"AND jsonb_typeof({alias}.data->'source_paragraphs') = 'array' "
         f"AND {alias}.data->'source_paragraphs' ? memplex_paragraphs.id AND coalesce({reason}, '') <> '')"
         for table, alias, reason in conditions
     )
+
+
+def _context_paragraph_select() -> str:
+    """Project SQL identity and visible lineage in the same snapshot as the raw body."""
+    historical = _paragraph_historical_sql()
     return ("SELECT id, data, tenant_id, owner_subject, workspace, visibility, source_agent, source_session, "
             f"({historical}) AS context_historical FROM memplex_paragraphs WHERE "
             + _acl_scope_sql("memplex_paragraphs"))
@@ -322,6 +340,40 @@ def _func_from_json(d: dict) -> Function:
     return Function.from_dict(d)
 
 
+_CONTEXT_GETTER_NAMES = (
+    "get",
+    "get_fact",
+    "get_preference",
+    "get_observation",
+    "_read_context_paragraph",
+)
+_CONTEXT_NODE_TABLES: tuple[tuple[str, Callable[[dict[str, Any]], MemoryNode]], ...] = (
+    ("memplex_functions", _func_from_json),
+    ("memplex_facts", Fact.from_dict),
+    ("memplex_preferences", Preference.from_dict),
+    ("memplex_observations", Observation.from_dict),
+)
+
+
+def _fetch_typed_context_rows(
+    cur: Any,
+    table: str,
+    decoder: Callable[[dict[str, Any]], MemoryNode],
+    remaining: Sequence[str],
+    nodes: dict[str, MemoryNode | dict[str, Any]],
+) -> None:
+    requested = set(remaining)
+    cur.execute(
+        f"SELECT id, data FROM {table} WHERE {_acl_scope_sql()} AND id = ANY(%s)",
+        (list(remaining),),
+    )
+    for row_id, raw_data in cur.fetchall():
+        if not isinstance(row_id, str) or row_id not in requested or row_id in nodes:
+            continue
+        data = raw_data if isinstance(raw_data, dict) else json.loads(raw_data)
+        nodes[row_id] = deepcopy(decoder(data))
+
+
 def _fact_search_result(fid: str, data: dict[str, Any], score: float) -> SearchResult | None:
     """Project one typed Fact candidate without letting corrupt rows poison a leg."""
     if data.get("memory_type", "fact") != "fact":
@@ -347,10 +399,115 @@ def _fact_search_result(fid: str, data: dict[str, Any], score: float) -> SearchR
         relevance_score=score,
         summary=body or fact.name,
         source_type=fact.source_type,
+        trust_tier=fact.trust_tier,
         created_at=fact.created_at,
         updated_at=fact.updated_at,
         origin=fact.origin_session or "",
     )
+
+
+def _relaxed_tsquery_expr(text: str) -> str | None:
+    """Build a stopword-stripped OR ``to_tsquery('simple', ...)`` expression.
+
+    Returns ``None`` when no stopwords were removed or no alphanumeric content
+    tokens remain, so pure keyword queries keep strict ``plainto_tsquery``
+    semantics.
+    """
+    cleaned = re.sub(r"(?<=\w)['’]s\b", "", text, flags=re.IGNORECASE)
+    raw_words = [w.lower() for w in re.findall(r"[^\W_]+", cleaned)]
+    if len(raw_words) < 2:
+        return None
+    unique_raw = list(dict.fromkeys(raw_words))
+    content = [w for w in unique_raw if w not in _SEARCH_STOPWORDS][:64]
+    if not content or len(content) == len(unique_raw):
+        return None
+    return " | ".join(content)
+
+
+def _lexical_union_sql(tsquery_fn: str) -> str:
+    """Build the bounded, ACL-scoped Function + Fact lexical UNION SQL."""
+    return f"""
+            WITH query AS (SELECT {tsquery_fn}('simple', %s) AS terms)
+            SELECT id, data, score, row_kind FROM (
+                (
+                    SELECT f.id, f.data, ts_rank(f.search_tsv, query.terms) AS score,
+                           'function' AS row_kind
+                    FROM memplex_functions f CROSS JOIN query
+                    WHERE {_acl_scope_sql('f')}
+                      AND f.search_tsv @@ query.terms
+                    ORDER BY score DESC, f.id
+                    LIMIT %s
+                )
+                UNION ALL
+                (
+                    SELECT fact.id, fact.data,
+                           ts_rank(lexical.search_tsv, query.terms) AS score,
+                           'fact' AS row_kind
+                    FROM memplex_facts fact CROSS JOIN query
+                    CROSS JOIN LATERAL (
+                        SELECT to_tsvector('simple', COALESCE(
+                            NULLIF(btrim(concat_ws(' ',
+                                fact.data->>'subject', fact.data->>'predicate',
+                                COALESCE(fact.data->>'object', fact.data->>'object_')
+                            )), ''), fact.data->>'name', ''
+                        )) AS search_tsv
+                    ) lexical
+                    WHERE {_acl_scope_sql('fact')}
+                      AND lexical.search_tsv @@ query.terms
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memplex_functions shadow
+                          WHERE shadow.id = fact.id AND {_acl_scope_sql('shadow')}
+                      )
+                    ORDER BY score DESC, fact.id
+                    LIMIT %s
+                )
+            ) lexical_matches
+            ORDER BY score DESC, id
+            LIMIT %s
+            """
+
+
+def _preference_search_text(pref: Preference) -> str:
+    """Flatten a Preference into concise searchable text (mirrors Lite parity)."""
+    body = pref.preference or ""
+    parts: list[str] = []
+    if pref.name and not body.startswith(pref.name):
+        parts.append(pref.name)
+    if pref.domain:
+        parts.append(pref.domain)
+    if pref.aspect and pref.aspect != pref.name and not body.startswith(pref.aspect):
+        parts.append(pref.aspect)
+    if body:
+        parts.append(body)
+    return " ".join(parts)
+
+
+def _fact_search_text(fact: Fact) -> str:
+    """Flatten a Fact into concise searchable text (mirrors Lite parity)."""
+    triple = " ".join(p for p in (fact.subject, fact.predicate, fact.object_) if p)
+    parts: list[str] = []
+    if fact.name and not triple.startswith(fact.name):
+        parts.append(fact.name)
+    if fact.domain:
+        parts.append(fact.domain)
+    if triple:
+        parts.append(triple)
+    return " ".join(parts)
+
+
+def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    """Compute cosine similarity between two equal-length vectors."""
+    if not a or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0
+    return dot / (na * nb)
+
+
+_TYPED_VEC_CACHE_MAX = 2048
 
 
 def _obs_to_json(obs: Observation) -> dict:
@@ -430,6 +587,8 @@ class PostgresMemoryStore:
         self._pool_manager = ready_pool.manager
         self._vector_dim = ready_pool.effective_dim
         self._embedder = embedder  # optional: object with .embed(text) -> list[float]
+        self._typed_vec_lock = threading.Lock()
+        self._typed_vec_cache: dict[tuple[str, str], list[float]] = {}
         self._require_authorization = require_authorization
         self._sync_capture_policy = sync_capture_policy
         self._sync_repository = None
@@ -748,6 +907,8 @@ class PostgresMemoryStore:
         when ``vector_dim`` is 0 -- the embedder simply goes unused.
         """
         self._embedder = embedder
+        with self._typed_vec_lock:
+            self._typed_vec_cache.clear()
 
     @staticmethod
     def _is_lock_unavailable(exc: BaseException) -> bool:
@@ -1438,6 +1599,7 @@ class PostgresMemoryStore:
         now = datetime.now(UTC)
         document_id = source_document_id(source_hint, paragraphs)
         with self._pool_manager.transaction(self._bind_transaction_scope, context) as (_, cur):
+            now_iso = now.isoformat()
             for para in paragraphs:
                 raw_text = (getattr(para, "raw_text", "") or "").strip()
                 if not raw_text:
@@ -1455,8 +1617,25 @@ class PostgresMemoryStore:
                          workspace, visibility, source_agent, source_session)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (tenant_id, id) DO UPDATE SET
-                        data = EXCLUDED.data || jsonb_build_object(
-                            'capture_document_id', memplex_paragraphs.data->'capture_document_id'),
+                        data = EXCLUDED.data
+                            || jsonb_build_object(
+                                'capture_document_id',
+                                memplex_paragraphs.data->'capture_document_id'
+                            )
+                            || CASE
+                                WHEN COALESCE(memplex_paragraphs.data->>'created_at', '') <> ''
+                                THEN jsonb_build_object('created_at', memplex_paragraphs.data->'created_at')
+                                ELSE '{}'::jsonb
+                            END
+                            || CASE
+                                WHEN COALESCE(memplex_paragraphs.data->>'consolidated_into', '') <> ''
+                                THEN jsonb_build_object('consolidated_into', memplex_paragraphs.data->'consolidated_into')
+                                ELSE '{}'::jsonb
+                            END
+                            || jsonb_build_object(
+                                'observation_count',
+                                COALESCE((memplex_paragraphs.data->>'observation_count')::int, 1) + 1
+                            ),
                         updated_at = EXCLUDED.updated_at
                     """,
                     (
@@ -1467,12 +1646,40 @@ class PostgresMemoryStore:
                                 "capture_document_id": document_id,
                                 "trust_tier": int(trust_tier),
                                 "source": (getattr(para, "source", "") or "")[:200],
+                                "created_at": now_iso,
+                                "last_observed_at": now_iso,
+                                "observation_count": 1,
                             }
                         ),
                         now,
                         *identity,
                     ),
                 )
+            self._enforce_tier2_paragraph_cap(cur)
+
+    @staticmethod
+    def _enforce_tier2_paragraph_cap(cur: Any) -> None:
+        """ADR-013 F2b write-side: bound unconsolidated tier<=2 paragraphs when capped."""
+        cap = trust_tier2_cap()
+        if cap <= 0:
+            return
+        cur.execute(
+            f"""
+            WITH doomed AS (
+                SELECT id
+                FROM memplex_paragraphs
+                WHERE {_acl_scope_sql('memplex_paragraphs')}
+                  AND COALESCE((data->>'trust_tier')::int, 3) <= 2
+                  AND COALESCE(data->>'consolidated_into', '') = ''
+                ORDER BY COALESCE(data->>'created_at', updated_at::text, '') DESC, id DESC
+                OFFSET %s
+            )
+            DELETE FROM memplex_paragraphs p
+            USING doomed
+            WHERE {_acl_scope_sql('p')} AND p.id = doomed.id
+            """,
+            (cap,),
+        )
 
     def get_paragraph(self, para_id: str) -> dict | None:
         """Read one raw-paragraph row by its content-addressed id."""
@@ -1513,6 +1720,119 @@ class PostgresMemoryStore:
                     cur, para_id, "deleted", f"Deleted paragraph: {para_id}", None
                 )
         return deleted
+
+    def mark_paragraphs_superseded(
+        self,
+        paragraph_ids: Sequence[str],
+        stamp: str,
+        *,
+        superseded_by: str | None = None,
+    ) -> int:
+        """Stamp visible raw paragraphs as premise-superseded in JSONB."""
+        unique_ids = list(dict.fromkeys(pid for pid in paragraph_ids if pid))
+        if not unique_ids or not stamp:
+            return 0
+        context = self._authorization_context()
+        with self._pool_manager.transaction(self._bind_transaction_scope, context) as (_, cur):
+            if superseded_by:
+                cur.execute(
+                    "UPDATE memplex_paragraphs "
+                    "SET data = COALESCE(data, '{}'::jsonb) || jsonb_build_object("
+                    "'premise_superseded', %s::text, 'superseded_by', %s::text) "
+                    f"WHERE {_acl_scope_sql()} AND id = ANY(%s) RETURNING id",
+                    (stamp, superseded_by, unique_ids),
+                )
+            else:
+                cur.execute(
+                    "UPDATE memplex_paragraphs "
+                    "SET data = jsonb_set(COALESCE(data, '{}'::jsonb), '{premise_superseded}', "
+                    f"to_jsonb(%s::text), true) WHERE {_acl_scope_sql()} "
+                    "AND id = ANY(%s) RETURNING id",
+                    (stamp, unique_ids),
+                )
+            return len(cur.fetchall())
+
+    def list_paragraphs(self, limit: int = 5000) -> dict[str, dict[str, Any]]:
+        """Return bounded visible raw-paragraph rows keyed by ID."""
+        cap = max(0, int(limit))
+        if cap == 0:
+            return {}
+        cur = self._execute(
+            "SELECT id, data, updated_at, visibility FROM memplex_paragraphs "
+            f"WHERE {_acl_scope_sql('memplex_paragraphs')} "
+            "ORDER BY updated_at DESC NULLS LAST, id LIMIT %s",
+            (cap,),
+            commit=False,
+        )
+        rows = cur.fetchall()
+        cur.close()
+        result: dict[str, dict[str, Any]] = {}
+        for record in rows:
+            parsed = self._decode_paragraph_listing_row(record)
+            if parsed is not None:
+                result[parsed["id"]] = parsed
+        return result
+
+    @staticmethod
+    def _decode_paragraph_listing_row(record: Any) -> dict[str, Any] | None:
+        if not record or len(record) < 2:
+            return None
+        row_id, raw_data = record[0], record[1]
+        if not isinstance(row_id, str) or not row_id:
+            return None
+        data = raw_data if isinstance(raw_data, dict) else json.loads(raw_data)
+        if not isinstance(data, dict):
+            return None
+        updated_at = record[2] if len(record) > 2 else None
+        visibility = record[3] if len(record) > 3 else data.get("visibility")
+        created_at = data.get("created_at")
+        if not created_at and updated_at is not None:
+            created_at = updated_at.isoformat() if isinstance(updated_at, datetime) else str(updated_at)
+        row = dict(data)
+        row["id"] = row_id
+        row.setdefault("raw_text", "")
+        row["trust_tier"] = safe_trust_tier(data)
+        row.setdefault("source", "")
+        row["created_at"] = created_at
+        row.setdefault("last_observed_at", created_at)
+        row["observation_count"] = int(data.get("observation_count", 1) or 1)
+        if visibility:
+            row["visibility"] = visibility
+        return row
+
+    def mark_paragraphs_consolidated(self, mapping: Mapping[str, str]) -> int:
+        """Stamp visible raw paragraphs with consolidated_into=<target_id>."""
+        pairs = [(pid, str(target)) for pid, target in mapping.items() if pid and target]
+        if not pairs:
+            return 0
+        context = self._authorization_context()
+        updated = 0
+        with self._pool_manager.transaction(self._bind_transaction_scope, context) as (_, cur):
+            for pid, target in pairs:
+                cur.execute(
+                    "UPDATE memplex_paragraphs "
+                    "SET data = jsonb_set(COALESCE(data, '{}'::jsonb), '{consolidated_into}', "
+                    f"to_jsonb(%s::text), true) WHERE {_acl_scope_sql()} "
+                    "AND id = %s RETURNING id",
+                    (target, pid),
+                )
+                if cur.fetchone() is not None:
+                    updated += 1
+        return updated
+
+    def evict_paragraphs(self, paragraph_ids: Sequence[str]) -> int:
+        """Delete specified raw paragraphs inside caller scope."""
+        unique_ids = list(dict.fromkeys(pid for pid in paragraph_ids if pid))
+        if not unique_ids:
+            return 0
+        context = self._authorization_context()
+        with self._pool_manager.transaction(self._bind_transaction_scope, context) as (_, cur):
+            cur.execute(
+                f"DELETE FROM memplex_paragraphs WHERE {_acl_scope_sql()} "
+                "AND id = ANY(%s) RETURNING id",
+                (unique_ids,),
+            )
+            return len(cur.fetchall())
 
     def add_preference(self, preference: Preference) -> None:
         """Persist a Preference (upsert by id) into ``memplex_preferences``."""
@@ -1760,65 +2080,45 @@ class PostgresMemoryStore:
     def vector_search(self, text: str, top_k: int = 5) -> list[SearchResult]:
         """Hybrid search: tsvector full-text + optional pgvector cosine.
 
-        Functions and Facts share a bounded lexical leg. The optional
-        pgvector leg searches only Functions; Reciprocal Rank Fusion (RRF)
-        merges the two legs. Current-state authorization still belongs to
-        the service/runtime before any candidate reaches model context.
+        Functions and Facts share a bounded lexical leg (strict
+        ``plainto_tsquery`` first, with a stopword-stripped OR ``to_tsquery``
+        fallback when natural-language framing yields zero strict hits). The
+        optional pgvector leg searches only Functions; Reciprocal Rank Fusion
+        (RRF) merges the two legs. Current-state authorization still belongs
+        to the service/runtime before any candidate reaches model context.
         """
         if top_k <= 0:
             return []
+        fetch_limit = top_k * 4 if trust_quota() >= 0 else top_k * 2
         # --- tsvector leg (always runs) ---
         cur = self._execute(
-            f"""
-            WITH query AS (SELECT plainto_tsquery('simple', %s) AS terms)
-            SELECT id, data, score, row_kind FROM (
-                (
-                    SELECT f.id, f.data, ts_rank(f.search_tsv, query.terms) AS score,
-                           'function' AS row_kind
-                    FROM memplex_functions f CROSS JOIN query
-                    WHERE {_acl_scope_sql('f')}
-                      AND f.search_tsv @@ query.terms
-                    ORDER BY score DESC, f.id
-                    LIMIT %s
-                )
-                UNION ALL
-                (
-                    SELECT fact.id, fact.data,
-                           ts_rank(lexical.search_tsv, query.terms) AS score,
-                           'fact' AS row_kind
-                    FROM memplex_facts fact CROSS JOIN query
-                    CROSS JOIN LATERAL (
-                        SELECT to_tsvector('simple', COALESCE(
-                            NULLIF(btrim(concat_ws(' ',
-                                fact.data->>'subject', fact.data->>'predicate',
-                                COALESCE(fact.data->>'object', fact.data->>'object_')
-                            )), ''), fact.data->>'name', ''
-                        )) AS search_tsv
-                    ) lexical
-                    WHERE {_acl_scope_sql('fact')}
-                      AND lexical.search_tsv @@ query.terms
-                      AND NOT EXISTS (
-                          SELECT 1 FROM memplex_functions shadow
-                          WHERE shadow.id = fact.id AND {_acl_scope_sql('shadow')}
-                      )
-                    ORDER BY score DESC, fact.id
-                    LIMIT %s
-                )
-            ) lexical_matches
-            ORDER BY score DESC, id
-            LIMIT %s
-            """,
-            (text, top_k * 2, top_k * 2, top_k * 2),
+            _lexical_union_sql("plainto_tsquery"),
+            (text, fetch_limit, fetch_limit, fetch_limit),
             commit=False,
         )
         tsv_rows = cur.fetchall()
         cur.close()
+        if not tsv_rows:
+            relaxed_expr = _relaxed_tsquery_expr(text)
+            if relaxed_expr is not None:
+                try:
+                    cur = self._execute(
+                        _lexical_union_sql("to_tsquery"),
+                        (relaxed_expr, fetch_limit, fetch_limit, fetch_limit),
+                        commit=False,
+                    )
+                    tsv_rows = cur.fetchall()
+                    cur.close()
+                except Exception as exc:  # noqa: BLE001 - logged degradation path
+                    logger.debug("relaxed lexical fallback failed: %s", exc)
 
         # --- pgvector leg (only when enabled + embedder available) ---
         vec_rows = []
+        qvec: Sequence[float] | None = None
         if self._vector_dim > 0 and self._embedder is not None:
             try:
-                qvec = self._embedder.embed(text)
+                embed_query = getattr(self._embedder, "embed_query", None)
+                qvec = embed_query(text) if callable(embed_query) else self._embedder.embed(text)
                 if qvec and len(qvec) == self._vector_dim:
                     cur = self._execute(
                         f"""
@@ -1829,7 +2129,7 @@ class PostgresMemoryStore:
                         ORDER BY embedding <=> %s::vector
                         LIMIT %s
                         """,
-                        (str(list(qvec)), str(list(qvec)), top_k * 2),
+                        (str(list(qvec)), str(list(qvec)), fetch_limit),
                         commit=False,
                     )
                     vec_rows = cur.fetchall()
@@ -1837,8 +2137,620 @@ class PostgresMemoryStore:
             except Exception as exc:  # noqa: BLE001 - logged degradation path
                 logger.debug("pgvector search leg failed, using tsv only: %s", exc)
 
-        # --- RRF merge ---
-        return self._rrf_merge(tsv_rows, vec_rows, top_k)
+        # --- RRF merge + bounded forward supersession resolution ---
+        base_hits = self._rrf_merge(tsv_rows, vec_rows, top_k)
+        base_hits = self._append_superseded_targets(tsv_rows, vec_rows, base_hits, top_k=top_k)
+        base_hits = self._fuse_optional_pg_legs(text, base_hits, qvec, top_k=top_k)
+        fusion = paragraph_fusion_mode()
+        if fusion not in {"primary", "mixed"}:
+            return base_hits
+        return self._fuse_paragraph_hits(text, base_hits, top_k=top_k, mode=fusion)
+
+    @staticmethod
+    def _redirect_node_superseded(node: Any) -> tuple[bool, str | None]:
+        """Return ``(is_non_live, next_target_id)`` for a typed node or paragraph."""
+        if isinstance(node, dict):
+            is_sup = bool(node.get("premise_superseded") or node.get("context_historical"))
+            raw_next = node.get("superseded_by")
+            return is_sup, (raw_next if isinstance(raw_next, str) and raw_next else None)
+        ns = getattr(node, "namespace", None)
+        raw_next = ns.get("superseded_by") if isinstance(ns, dict) else None
+        is_non_live = bool(
+            (isinstance(ns, dict) and ns.get("premise_superseded"))
+            or getattr(node, "invalid_at", None)
+        )
+        return is_non_live, (raw_next if isinstance(raw_next, str) and raw_next else None)
+
+    @staticmethod
+    def _merge_superseded_score(
+        bucket: dict[str, float], tid: str, score: float, *, combine_max: bool
+    ) -> None:
+        if combine_max:
+            bucket[tid] = max(bucket.get(tid, 0.0), score)
+        else:
+            bucket[tid] = bucket.get(tid, 0.0) + score
+
+    def _resolve_superseded_heads_pg(
+        self,
+        initial_scores: dict[str, float],
+        *,
+        combine_max: bool = False,
+    ) -> dict[str, tuple[Any, float]]:
+        """Follow bounded, cycle-safe multi-hop ``superseded_by`` chains (up to 8 hops)."""
+        frontier: dict[str, float] = dict(initial_scores)
+        superseded_visited: set[str] = set()
+        resolved: dict[str, tuple[Any, float]] = {}
+        for _ in range(8):
+            pending: list[str] = []
+            for tid, score in frontier.items():
+                if tid in resolved:
+                    node, prev_score = resolved[tid]
+                    merged_score = (
+                        max(prev_score, score) if combine_max else prev_score + score
+                    )
+                    resolved[tid] = (node, merged_score)
+                elif tid not in superseded_visited:
+                    pending.append(tid)
+            if not pending:
+                break
+            try:
+                loaded = self.read_context_nodes(pending)
+            except Exception as exc:  # noqa: BLE001 - best-effort forward resolution
+                logger.debug("pg superseded target resolution failed: %s", exc)
+                break
+            next_frontier: dict[str, float] = {}
+            for tid in pending:
+                node = loaded.get(tid)
+                if node is None:
+                    superseded_visited.add(tid)
+                    continue
+                score = frontier[tid]
+                is_sup, next_id = self._redirect_node_superseded(node)
+                if not is_sup:
+                    prev = resolved.get(tid)
+                    if prev is None:
+                        resolved[tid] = (node, score)
+                    else:
+                        merged_score = (
+                            max(prev[1], score) if combine_max else prev[1] + score
+                        )
+                        resolved[tid] = (node, merged_score)
+                else:
+                    superseded_visited.add(tid)
+                    if next_id and next_id not in superseded_visited:
+                        self._merge_superseded_score(
+                            next_frontier, next_id, score, combine_max=combine_max
+                        )
+            frontier = next_frontier
+        return resolved
+
+    def _merge_bm25_with_superseded_targets(
+        self,
+        live_hits: list[SearchResult],
+        target_scores: dict[str, float],
+        top_k: int,
+    ) -> list[SearchResult]:
+        """Forward BM25 superseded targets to live heads and merge with live hits."""
+        by_id: dict[str, SearchResult] = {}
+        for hit in live_hits:
+            existing = by_id.get(hit.func_id)
+            if existing is None or hit.relevance_score > existing.relevance_score:
+                by_id[hit.func_id] = hit
+        if target_scores:
+            resolved = self._resolve_superseded_heads_pg(target_scores, combine_max=True)
+            for tid, (node, score) in resolved.items():
+                redirected = self._search_result_from_redirect(tid, node, score)
+                if redirected is None:
+                    continue
+                existing = by_id.get(redirected.func_id)
+                if existing is None or redirected.relevance_score > existing.relevance_score:
+                    by_id[redirected.func_id] = redirected
+        merged = sorted(by_id.values(), key=lambda r: (-r.relevance_score, r.func_id))
+        return enforce_trust_quota(apply_trust_penalty(merged), top_k)[:top_k]
+
+    def _embed_typed_texts(
+        self, items: list[tuple[str, str]], *, expected_dim: int = 0
+    ) -> dict[str, list[float]]:
+        """Embed typed node projections with a thread-safe bounded content cache."""
+        embedder = self._embedder
+        if embedder is None or not items:
+            return {}
+        vectors: dict[str, list[float]] = {}
+        misses: list[tuple[str, str, tuple[str, str]]] = []
+        with self._typed_vec_lock:
+            for node_id, body in items:
+                digest = sha256(body.encode("utf-8")).hexdigest()[:16]
+                key = (node_id, digest)
+                cached = self._typed_vec_cache.get(key)
+                if cached is not None and (expected_dim <= 0 or len(cached) == expected_dim):
+                    vectors[node_id] = cached
+                else:
+                    misses.append((node_id, body, key))
+        if not misses:
+            return vectors
+        embed_batch = getattr(embedder, "encode_query_batch", None) or getattr(
+            embedder, "embed_query_batch", None
+        )
+        embed_query = getattr(embedder, "embed_query", None)
+        raw_vecs: list[list[float]] = []
+        if callable(embed_batch):
+            raw_vecs = [list(v) for v in embed_batch([body for _, body, _ in misses])]
+        else:
+            embed_fn = embed_query if callable(embed_query) else embedder.embed
+            raw_vecs = [list(embed_fn(body)) for _, body, _ in misses]
+        with self._typed_vec_lock:
+            for (node_id, _body, key), vec in zip(misses, raw_vecs, strict=False):
+                if not vec:
+                    continue
+                vectors[node_id] = vec
+                self._typed_vec_cache[key] = vec
+            if len(self._typed_vec_cache) > _TYPED_VEC_CACHE_MAX:
+                overflow = len(self._typed_vec_cache) - _TYPED_VEC_CACHE_MAX
+                for old_key in list(self._typed_vec_cache)[:overflow]:
+                    self._typed_vec_cache.pop(old_key, None)
+        return vectors
+
+    def _collect_typed_dense_rows(
+        self, *, top_k: int, include_preferences: bool
+    ) -> list[tuple[str, Any, dict[str, Any], str]]:
+        """Load bounded scoped Facts (and optionally Preferences) for dense scoring."""
+        row_cap = max(200, top_k * 25)
+        entries: list[tuple[str, Any, dict[str, Any], str]] = []
+        tables: tuple[tuple[str, str], ...] = (
+            (("memplex_facts", "fact"), ("memplex_preferences", "preference"))
+            if include_preferences
+            else (("memplex_facts", "fact"),)
+        )
+        for table, kind in tables:
+            shadow_guard = (
+                f"AND NOT EXISTS (SELECT 1 FROM memplex_functions shadow "
+                f"WHERE shadow.id = {table}.id AND {_acl_scope_sql('shadow')}) "
+                if kind == "fact"
+                else ""
+            )
+            cur = self._execute(
+                f"SELECT id, data FROM {table} "
+                f"WHERE {_acl_scope_sql(table)} "
+                f"{shadow_guard}"
+                "ORDER BY updated_at DESC NULLS LAST, id LIMIT %s",
+                (row_cap,),
+                commit=False,
+            )
+            rows = cur.fetchall()
+            cur.close()
+            for row_id, raw_data in rows:
+                if not isinstance(row_id, str) or not row_id:
+                    continue
+                data = raw_data if isinstance(raw_data, dict) else json.loads(raw_data)
+                if not isinstance(data, dict):
+                    continue
+                is_sup = is_premise_superseded_data(data)
+                ns = data.get("namespace")
+                sup_by = ns.get("superseded_by") if isinstance(ns, dict) else None
+                if is_sup and not (isinstance(sup_by, str) and sup_by):
+                    continue
+                try:
+                    node: Any = Fact.from_dict(data) if kind == "fact" else Preference.from_dict(data)
+                except (TypeError, ValueError):
+                    continue
+                body = _fact_search_text(node) if kind == "fact" else _preference_search_text(node)
+                if body:
+                    entries.append((row_id, node, data, body))
+        return entries
+
+    def _typed_dense_hits(
+        self,
+        text: str,
+        qvec: Sequence[float] | None,
+        *,
+        top_k: int,
+        include_preferences: bool,
+    ) -> list[SearchResult]:
+        """Bounded cached cosine search over scoped Facts (and optional Preferences)."""
+        if self._embedder is None or top_k <= 0 or not text.strip():
+            return []
+        try:
+            query_vec = qvec
+            if not query_vec:
+                embed_query = getattr(self._embedder, "embed_query", None)
+                query_vec = (
+                    embed_query(text) if callable(embed_query) else self._embedder.embed(text)
+                )
+            if not query_vec:
+                return []
+            entries = self._collect_typed_dense_rows(
+                top_k=top_k, include_preferences=include_preferences
+            )
+            if not entries:
+                return []
+            vectors = self._embed_typed_texts(
+                [(rid, body) for rid, _, _, body in entries],
+                expected_dim=len(query_vec),
+            )
+        except Exception as exc:  # noqa: BLE001 - logged degradation path
+            logger.debug("pg typed dense leg failed: %s", exc)
+            return []
+
+        scored: list[tuple[float, str, Any, dict[str, Any], str]] = []
+        superseded_count = 0
+        for row_id, node, data, body in entries:
+            vec = vectors.get(row_id)
+            if vec is None:
+                continue
+            sim = _cosine_similarity(query_vec, vec)
+            if sim > 0.0:
+                if is_premise_superseded_data(data):
+                    superseded_count += 1
+                scored.append((sim, row_id, node, data, body))
+        if not scored:
+            return []
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        search_k = (
+            min(len(scored), top_k + min(superseded_count, max(top_k * 4, 32)))
+            if superseded_count > 0
+            else min(len(scored), top_k * 2)
+        )
+        live_hits: list[SearchResult] = []
+        target_scores: dict[str, float] = {}
+        for sim, row_id, node, data, body in scored[:search_k]:
+            if is_premise_superseded_data(data):
+                ns = data.get("namespace")
+                sup_by = ns.get("superseded_by") if isinstance(ns, dict) else None
+                if isinstance(sup_by, str) and sup_by:
+                    target_scores[sup_by] = max(target_scores.get(sup_by, 0.0), sim)
+                continue
+            live_hits.append(
+                SearchResult(
+                    func_id=row_id,
+                    name=getattr(node, "name", "") or body[:50],
+                    domain=getattr(node, "domain", "") or "",
+                    relevance_score=sim,
+                    summary=body,
+                    source_type=getattr(node, "source_type", SourceType.WIKI),
+                    trust_tier=safe_trust_tier(data),
+                    created_at=getattr(node, "created_at", None),
+                    updated_at=getattr(node, "updated_at", None),
+                    origin=getattr(node, "origin_session", "") or "",
+                )
+            )
+        return self._merge_bm25_with_superseded_targets(live_hits, target_scores, top_k)
+
+    def _fuse_optional_pg_legs(
+        self,
+        text: str,
+        base_hits: list[SearchResult],
+        qvec: Sequence[float] | None,
+        *,
+        top_k: int,
+        k: int = 60,
+    ) -> list[SearchResult]:
+        """Fuse opt-in PG preference / typed-dense legs without altering default SQL."""
+        include_prefs = pg_preference_fusion_enabled()
+        include_dense = pg_typed_dense_enabled() and self._embedder is not None
+        if not include_prefs and not include_dense:
+            return base_hits
+        extra_legs: list[list[SearchResult]] = []
+        if include_prefs:
+            pref_hits = self.search_preferences(text, top_k=top_k)
+            if pref_hits:
+                extra_legs.append(pref_hits)
+        if include_dense:
+            dense_hits = self._typed_dense_hits(
+                text, qvec, top_k=top_k, include_preferences=include_prefs
+            )
+            if dense_hits:
+                extra_legs.append(dense_hits)
+        if not extra_legs:
+            return base_hits
+        scores: dict[str, float] = {}
+        by_id: dict[str, SearchResult] = {}
+        for leg in (base_hits, *extra_legs):
+            for rank, hit in enumerate(leg):
+                scores[hit.func_id] = scores.get(hit.func_id, 0.0) + 1.0 / (k + rank + 1)
+                # Preserve Function/Fact precedence from base_hits on cross-table ID collisions.
+                by_id.setdefault(hit.func_id, hit)
+        merged: list[SearchResult] = []
+        for fid in sorted(scores, key=lambda item: (-scores[item], item)):
+            hit = by_id[fid]
+            merged.append(
+                SearchResult(
+                    func_id=hit.func_id,
+                    name=hit.name,
+                    domain=hit.domain,
+                    relevance_score=scores[fid],
+                    summary=hit.summary,
+                    source_type=hit.source_type,
+                    trust_tier=hit.trust_tier,
+                    created_at=hit.created_at,
+                    updated_at=hit.updated_at,
+                    origin=hit.origin,
+                )
+            )
+        return enforce_trust_quota(apply_trust_penalty(merged), top_k)[:top_k]
+
+    def _search_result_from_redirect(
+        self, tid: str, node: Any, score: float
+    ) -> SearchResult | None:
+        if isinstance(node, dict):
+            raw_text = node.get("raw_text")
+            if not isinstance(raw_text, str) or not raw_text:
+                return None
+            return SearchResult(
+                func_id=str(node.get("id") or tid),
+                name=raw_text[:50],
+                domain="",
+                relevance_score=score,
+                summary=raw_text,
+                source_type=SourceType.WIKI,
+                trust_tier=safe_trust_tier(node),
+                created_at=node.get("created_at"),
+                updated_at=node.get("created_at"),
+                origin=str(node.get("origin_session") or ""),
+            )
+        summary = self._node_summary_for_redirect(node)
+        return SearchResult(
+            func_id=str(getattr(node, "id", tid)),
+            name=str(getattr(node, "name", "") or summary[:50]),
+            domain=str(getattr(node, "domain", "") or ""),
+            relevance_score=score,
+            summary=summary,
+            source_type=getattr(node, "source_type", SourceType.WIKI),
+            trust_tier=int(getattr(node, "trust_tier", 3)),
+            created_at=getattr(node, "created_at", None),
+            updated_at=getattr(node, "updated_at", None),
+            origin=str(getattr(node, "origin_session", "") or ""),
+        )
+
+    def _append_superseded_targets(
+        self,
+        tsv_rows: Any,
+        vec_rows: Any,
+        base_hits: list[SearchResult],
+        *,
+        top_k: int,
+        k: int = 60,
+    ) -> list[SearchResult]:
+        """Forward superseded PG hits carrying ``superseded_by`` to live scoped heads."""
+        target_scores: dict[str, float] = {}
+        for rows in (tsv_rows, vec_rows):
+            for rank, row in enumerate(rows):
+                data = row[1] if isinstance(row[1], dict) else json.loads(row[1])
+                if not is_premise_superseded_data(data):
+                    continue
+                ns = data.get("namespace") if isinstance(data, dict) else None
+                target_id = ns.get("superseded_by") if isinstance(ns, dict) else None
+                if isinstance(target_id, str) and target_id:
+                    target_scores[target_id] = target_scores.get(target_id, 0.0) + 1.0 / (k + rank + 1)
+        if not target_scores:
+            return base_hits
+        resolved = self._resolve_superseded_heads_pg(target_scores)
+        forwarded: list[SearchResult] = []
+        for tid, (node, score) in resolved.items():
+            hit = self._search_result_from_redirect(tid, node, score)
+            if hit is not None:
+                forwarded.append(hit)
+        if not forwarded:
+            return base_hits
+        # base_hits already passed apply_trust_penalty inside _rrf_merge; only
+        # penalize forwarded heads so tier<=2 base hits are not double-penalized,
+        # while allowing a stronger forwarded score to promote an existing head.
+        penalized_forwarded = apply_trust_penalty(forwarded)
+        by_id: dict[str, SearchResult] = {r.func_id: r for r in base_hits}
+        changed = False
+        for hit in penalized_forwarded:
+            existing = by_id.get(hit.func_id)
+            if existing is None or hit.relevance_score > existing.relevance_score:
+                by_id[hit.func_id] = hit
+                changed = True
+        if not changed:
+            return base_hits
+        merged = sorted(by_id.values(), key=lambda r: (-r.relevance_score, r.func_id))
+        return enforce_trust_quota(merged, top_k)[:top_k]
+
+    @staticmethod
+    def _node_summary_for_redirect(node: Any) -> str:
+        if isinstance(node, Fact):
+            return " ".join(p for p in (node.subject, node.predicate, node.object_) if p) or (node.name or "")
+        if isinstance(node, Preference):
+            body = node.preference or ""
+            if node.name and not body.startswith(node.name):
+                return f"{node.name} {body}".strip()
+            return body or (node.name or "")
+        if isinstance(node, Function):
+            parts = [node.name, node.domain or ""]
+            for field in (node.trigger, node.action, node.benefit):
+                for fv in field:
+                    if getattr(fv, "status", "active") == "active" and getattr(fv, "desc", ""):
+                        parts.append(fv.desc)
+            return " ".join(p for p in parts if p)
+        return getattr(node, "name", "") or ""
+
+    def _fuse_paragraph_hits(
+        self,
+        text: str,
+        base_hits: list[SearchResult],
+        *,
+        top_k: int,
+        mode: str,
+        k: int = 60,
+    ) -> list[SearchResult]:
+        para_hits = self.search_paragraphs(text, top_k=top_k)
+        if not para_hits:
+            return base_hits
+        by_id: dict[str, SearchResult] = {}
+        if mode == "primary":
+            for hit in (*para_hits, *base_hits):
+                by_id.setdefault(hit.func_id, hit)
+            return enforce_trust_quota(list(by_id.values()), top_k)[:top_k]
+        # Mixed mode fuses RRF-scaled base_hits and BM25-scaled para_hits on
+        # a shared reciprocal-rank scale so weak BM25 scores (~0.3) cannot
+        # unconditionally outrank rank-1 Function/Fact RRF hits (~0.016).
+        scores: dict[str, float] = {}
+        for leg in (base_hits, para_hits):
+            for rank, hit in enumerate(leg):
+                scores[hit.func_id] = scores.get(hit.func_id, 0.0) + 1.0 / (k + rank + 1)
+                by_id.setdefault(hit.func_id, hit)
+        combined = [
+            SearchResult(
+                func_id=by_id[fid].func_id,
+                name=by_id[fid].name,
+                domain=by_id[fid].domain,
+                relevance_score=scores[fid],
+                summary=by_id[fid].summary,
+                source_type=by_id[fid].source_type,
+                trust_tier=by_id[fid].trust_tier,
+                created_at=by_id[fid].created_at,
+                updated_at=by_id[fid].updated_at,
+                origin=by_id[fid].origin,
+            )
+            for fid in sorted(scores, key=lambda item: (-scores[item], item))
+        ]
+        return enforce_trust_quota(apply_trust_penalty(combined), top_k)[:top_k]
+
+    def search_preferences(self, text: str, top_k: int = 5) -> list[SearchResult]:
+        """Bounded BM25 search over scoped Preference nodes (mirrors Lite parity)."""
+        if top_k <= 0 or not text.strip():
+            return []
+        cur = self._execute(
+            "SELECT id, data, updated_at FROM memplex_preferences "
+            f"WHERE {_acl_scope_sql()} "
+            "ORDER BY updated_at DESC NULLS LAST, id LIMIT %s",
+            (max(200, top_k * 25),),
+            commit=False,
+        )
+        rows = cur.fetchall()
+        cur.close()
+        candidates: dict[str, tuple[Preference, dict[str, Any]]] = {}
+        superseded_count = 0
+        for row_id, raw_data, *_rest in rows:
+            if not isinstance(row_id, str) or not row_id:
+                continue
+            data = raw_data if isinstance(raw_data, dict) else json.loads(raw_data)
+            if is_premise_superseded_data(data):
+                ns = data.get("namespace")
+                sup_by = ns.get("superseded_by") if isinstance(ns, dict) else None
+                if not (isinstance(sup_by, str) and sup_by):
+                    continue
+                superseded_count += 1
+            try:
+                pref = Preference.from_dict(data)
+            except (TypeError, ValueError):
+                continue
+            candidates[row_id] = (pref, data)
+        if not candidates:
+            return []
+        search_k = (
+            min(len(candidates), top_k + min(superseded_count, max(top_k * 4, 32)))
+            if superseded_count > 0
+            else top_k
+        )
+        ranked = local_bm25_search(
+            text=text,
+            functions=cast(dict[str, Function], candidates),
+            text_factory=lambda item: _preference_search_text(
+                cast(tuple[Preference, dict[str, Any]], item)[0]
+            ),
+            top_k=search_k,
+        )
+        live_hits: list[SearchResult] = []
+        target_scores: dict[str, float] = {}
+        for raw_item, body_text, score in ranked:
+            pref, data = cast(tuple[Preference, dict[str, Any]], raw_item)
+            relevance = score / (score + 1.0)
+            if is_premise_superseded_data(data):
+                ns = data.get("namespace")
+                sup_by = ns.get("superseded_by") if isinstance(ns, dict) else None
+                if isinstance(sup_by, str) and sup_by:
+                    target_scores[sup_by] = max(target_scores.get(sup_by, 0.0), relevance)
+                continue
+            live_hits.append(
+                SearchResult(
+                    func_id=pref.id or "",
+                    name=pref.name or body_text[:50],
+                    domain=pref.domain or "",
+                    relevance_score=relevance,
+                    summary=body_text,
+                    source_type=pref.source_type,
+                    trust_tier=safe_trust_tier(data),
+                    created_at=pref.created_at,
+                    updated_at=pref.updated_at,
+                    origin=pref.origin_session or "",
+                )
+            )
+        return self._merge_bm25_with_superseded_targets(live_hits, target_scores, top_k)
+
+    def search_paragraphs(self, text: str, top_k: int = 10) -> list[SearchResult]:
+        """Bounded BM25 search over visible non-historical paragraphs (forwarding ``superseded_by``)."""
+        if top_k <= 0 or not text.strip():
+            return []
+        cur = self._execute(
+            "SELECT id, data, updated_at, visibility FROM memplex_paragraphs "
+            f"WHERE {_acl_scope_sql('memplex_paragraphs')} "
+            f"AND NOT ({_paragraph_historical_sql()}) "
+            "ORDER BY updated_at DESC NULLS LAST, id LIMIT %s",
+            (max(200, top_k * 25),),
+            commit=False,
+        )
+        rows = cur.fetchall()
+        cur.close()
+        pool: dict[str, dict[str, Any]] = {}
+        demoted_count = 0
+        for record in rows:
+            parsed = self._decode_paragraph_listing_row(record)
+            if (
+                parsed is None
+                or not isinstance(parsed.get("raw_text"), str)
+                or not parsed["raw_text"].strip()
+            ):
+                continue
+            if parsed.get("premise_superseded"):
+                sup_by = parsed.get("superseded_by")
+                if not (isinstance(sup_by, str) and sup_by):
+                    continue
+                demoted_count += 1
+            elif parsed.get("consolidated_into"):
+                demoted_count += 1
+            pool[parsed["id"]] = parsed
+        if not pool:
+            return []
+        search_k = (
+            min(len(pool), top_k + min(demoted_count, max(top_k * 4, 32)))
+            if demoted_count > 0
+            else top_k
+        )
+        ranked = local_bm25_search(
+            text=text,
+            functions=cast(dict[str, Function], pool),
+            text_factory=lambda row: cast(dict[str, Any], row)["raw_text"],
+            top_k=search_k,
+        )
+        live_hits: list[SearchResult] = []
+        target_scores: dict[str, float] = {}
+        for raw_row, _para_text, score in ranked:
+            para = cast(dict[str, Any], raw_row)
+            relevance = score / (score + 1.0)
+            if para.get("consolidated_into"):
+                relevance *= 0.5
+            if para.get("premise_superseded"):
+                sup_by = para.get("superseded_by")
+                if isinstance(sup_by, str) and sup_by:
+                    target_scores[sup_by] = max(target_scores.get(sup_by, 0.0), relevance)
+                continue
+            live_hits.append(
+                SearchResult(
+                    func_id=para["id"],
+                    name=para["raw_text"][:50],
+                    domain="",
+                    relevance_score=relevance,
+                    summary=para["raw_text"],
+                    source_type=SourceType.WIKI,
+                    created_at=para.get("created_at"),
+                    updated_at=para.get("created_at"),
+                    origin="",
+                    trust_tier=int(para.get("trust_tier", 3)),
+                )
+            )
+        return self._merge_bm25_with_superseded_targets(live_hits, target_scores, top_k)
 
     @staticmethod
     def _rrf_merge(tsv_rows: Any, vec_rows: Any, top_k: Any, k: int = 60) -> list[SearchResult]:
@@ -1857,10 +2769,12 @@ class PostgresMemoryStore:
             if fid not in meta:
                 meta[fid] = (row[1], "function")
         ordered = sorted(scores.items(), key=lambda x: (-x[1], x[0]))
-        results = []
+        results: list[SearchResult] = []
         for fid, score in ordered:
             data, row_kind = meta[fid]
             data = data if isinstance(data, dict) else json.loads(data)
+            if is_premise_superseded_data(data):
+                continue
             if (row_kind or data.get("memory_type")) == "fact":
                 result = _fact_search_result(fid, data, score)
                 if result is None:
@@ -1872,11 +2786,10 @@ class PostgresMemoryStore:
                     domain=data.get("domain", ""),
                     relevance_score=score,
                     summary=data.get("trigger_text", "") or data.get("name", ""),
+                    trust_tier=safe_trust_tier(data),
                 )
             results.append(result)
-            if len(results) == top_k:
-                break
-        return results
+        return enforce_trust_quota(apply_trust_penalty(results), top_k)[:top_k]
 
     def fts_search(self, text: str, top_k: int = 10) -> list[SearchResult]:
         return self.vector_search(text, top_k=top_k)
@@ -2027,7 +2940,7 @@ class PostgresMemoryStore:
     def search_session_evidence(
         self, text: str, top_k: int, eligible: Callable[[dict[str, Any]], bool], *, conversations_only: bool = False,
     ) -> list[SearchResult]:
-        from memplex.storage.lite.search_index import rank_session_passages
+        from memplex.retrieval.session_evidence import rank_session_passages
 
         if (top_k < 1 or os.getenv("MEMPLEX_RAW_PARAGRAPH_LAYER", "1") == "0"
                 or os.getenv("MEMPLEX_PARAGRAPH_FUSION") == "off"):
@@ -2041,7 +2954,12 @@ class PostgresMemoryStore:
             rows = [_context_paragraph_node(record) for record in cur.fetchall()]
         passages = []
         for row in rows:
-            if row is None or not isinstance(row.get("raw_text"), str) or not eligible(row):
+            if (
+                row is None
+                or row.get("premise_superseded")
+                or not isinstance(row.get("raw_text"), str)
+                or not eligible(row)
+            ):
                 continue
             # The capture digest is a grouping hint within SQL-proven identity.
             # Undated legacy rows without a host session are separate sources.
@@ -2052,6 +2970,55 @@ class PostgresMemoryStore:
             passages.append(row)
         return rank_session_passages(text, passages, top_k, conversations_only=conversations_only)
 
+    def _has_custom_context_getters(self) -> bool:
+        cls = type(self)
+        return any(
+            name in self.__dict__
+            or getattr(cls, name, None) is not getattr(PostgresMemoryStore, name, None)
+            for name in _CONTEXT_GETTER_NAMES
+        )
+
+    def _read_context_nodes_via_getters(
+        self, unique_ids: Sequence[str]
+    ) -> dict[str, MemoryNode | dict[str, Any]]:
+        getters: list[Callable[[str], MemoryNode | dict[str, Any] | None]] = [
+            self.get,
+            self.get_fact,
+            self.get_preference,
+            self.get_observation,
+        ]
+        paragraph_getter = getattr(self, "_read_context_paragraph", None)
+        if callable(paragraph_getter):
+            getters.append(paragraph_getter)
+        nodes: dict[str, MemoryNode | dict[str, Any]] = {}
+        for memory_id in unique_ids:
+            for getter in getters:
+                node = getter(memory_id)
+                if node is not None:
+                    nodes[memory_id] = deepcopy(node)
+                    break
+        return nodes
+
+    def _read_context_nodes_batch(
+        self, context: AuthorizationContext, unique_ids: Sequence[str]
+    ) -> dict[str, MemoryNode | dict[str, Any]]:
+        remaining = list(unique_ids)
+        nodes: dict[str, MemoryNode | dict[str, Any]] = {}
+        with self._pool_manager.transaction(self._bind_transaction_scope, context) as (_, cur):
+            for table, decoder in _CONTEXT_NODE_TABLES:
+                if not remaining:
+                    break
+                _fetch_typed_context_rows(cur, table, decoder, remaining, nodes)
+                remaining = [mid for mid in remaining if mid not in nodes]
+            if remaining and callable(getattr(self, "_read_context_paragraph", None)):
+                requested = set(remaining)
+                cur.execute(_context_paragraph_select() + " AND id = ANY(%s)", (remaining,))
+                for record in cur.fetchall():
+                    node = _context_paragraph_node(record)
+                    if node is not None and node["id"] in requested and node["id"] not in nodes:
+                        nodes[node["id"]] = deepcopy(node)
+        return {mid: nodes[mid] for mid in unique_ids if mid in nodes}
+
     def read_context_nodes(
         self, memory_ids: Sequence[str]
     ) -> dict[str, MemoryNode | dict[str, Any]]:
@@ -2060,19 +3027,13 @@ class PostgresMemoryStore:
         ``authorized(context)`` installs immutable scope around this entire
         call; each getter retains its existing transaction-local ACL checks.
         """
-        self._authorization_context()
-        getters = [self.get, self.get_fact, self.get_preference, self.get_observation]
-        paragraph_getter = getattr(self, "_read_context_paragraph", None)
-        if callable(paragraph_getter):
-            getters.append(paragraph_getter)
-        nodes: dict[str, MemoryNode | dict[str, Any]] = {}
-        for memory_id in dict.fromkeys(memory_ids):
-            for getter in getters:
-                node = getter(memory_id)
-                if node is not None:
-                    nodes[memory_id] = deepcopy(node)
-                    break
-        return nodes
+        context = self._authorization_context()
+        unique_ids = list(dict.fromkeys(memory_ids))
+        if not unique_ids:
+            return {}
+        if len(unique_ids) == 1 or self._has_custom_context_getters():
+            return self._read_context_nodes_via_getters(unique_ids)
+        return self._read_context_nodes_batch(context, unique_ids)
 
     def get_neighbors(
         self,

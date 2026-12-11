@@ -27,9 +27,11 @@ from typing import TYPE_CHECKING, Any
 from memplex.auth import LOCAL_DEVELOPMENT_SUBJECT_ID
 from memplex.authorization import _RawParagraphView
 from memplex.factual_lineage import source_is_current
+from memplex.intent import is_counting_query
 from memplex.llm.injection_guard import drop_injection_suspected
 from memplex.models import Fact, Preference, QueryResult, QueryScope, SearchResult
 from memplex.query_explainer import build_query_explanation
+from memplex.retrieval.bm25 import _filter_query_terms, _tokenize_search_text
 from memplex.retrieval.multi_path import MultiPathRetriever, paragraph_matches_namespace
 from memplex.retrieval.reranker import Reranker
 from memplex.retrieval.session_evidence import (
@@ -137,26 +139,11 @@ class QueryPipeline:
         )
         scope = self._detect_scope(text)
         start = datetime.now(UTC)
-        trace: dict[str, Any] | None = None
-        if explain:
-            trace = {
-                "query": text,
-                "top_k": top_k,
-                "max_tokens": max_tokens,
-                "scope": scope.value,
-                "namespace_filter": namespace_filter or {},
-                "embedding": {
-                    "enabled": self._embedding_service is not None,
-                    "model": self._config.embedding.model,
-                    "hyde_enabled": bool(self._config.embedding.hyde_enabled),
-                },
-                "reranker": {
-                    "enabled": self._reranker is not None,
-                    "cross_encoder_enabled": self._cross_reranker is not None
-                    and bool(getattr(self._cross_reranker, "enabled", False)),
-                },
-                "stages": [],
-            }
+        trace = (
+            self._init_query_trace(text, top_k, max_tokens, scope, namespace_filter)
+            if explain
+            else None
+        )
 
         # Pre-compute query_vector (multi-path reuse). Query-side embeds
         # use embed_query (transform-only) so TF-IDF corpus statistics do
@@ -181,9 +168,15 @@ class QueryPipeline:
             retrieval_config.max_retrieval_budget,
         )
         subject = collection_subject(text)
+        counting = bool(subject) or is_counting_query(text)
         eligible = partial(self._eligible_session_row, context=context, namespace_filter=namespace_filter)
+        session_limit = (
+            min(top_k, max(candidate_budget // 2, (candidate_budget * 3) // 4))
+            if counting
+            else min(top_k, candidate_budget // 2)
+        )
         session_hits, session_budget = self._search_sessions(
-            text, subject, min(top_k, candidate_budget // 2), owner, eligible, trace,
+            text, subject, session_limit, owner, eligible, trace, counting=counting,
         )
         all_results = self._parallel_scope_search(
             retriever, subject or text, scope, candidate_budget - session_budget, query_vector, trace
@@ -203,6 +196,78 @@ class QueryPipeline:
                     "candidates": len(results),
                 }
             )
+        results = self._apply_post_merge_filters(
+            retriever, results, context, namespace_filter, owner, trace
+        )
+        results = self._rerank_results(store, text, results, top_k, query_vector, context, trace)
+        results = self._select_session_evidence(subject, results, session_hits, eligible, context)
+        results = results[:top_k]
+        if trace is not None:
+            trace["stages"].append({"stage": "top_k", "limit": top_k, "after": len(results)})
+
+        if results:
+            try:
+                recorder = getattr(store, "record_query_access", store.increment_access_batch)
+                recorder([r.func_id for r in results])
+            except Exception as exc:  # noqa: BLE001 - logged degradation path
+                logger.debug(
+                    "increment_access_batch failed (frequency signal lost for %d results): %s",
+                    len(results),
+                    exc,
+                )
+
+        latency = int((datetime.now(UTC) - start).total_seconds() * 1000)
+        results, used, truncated = self._apply_token_budget(
+            results, max_tokens, trace, query=text
+        )
+        self._annotate_final_trace(trace, results)
+
+        return QueryResult(
+            results=results,
+            scope=scope,
+            latency_ms=latency,
+            tokens_used=used,
+            max_tokens=max_tokens,
+            truncated=truncated,
+            explanation=build_query_explanation(trace),
+        )
+
+    def _init_query_trace(
+        self,
+        text: str,
+        top_k: int,
+        max_tokens: int,
+        scope: QueryScope,
+        namespace_filter: dict[str, str | None] | list[dict[str, str | None]] | None,
+    ) -> dict[str, Any]:
+        return {
+            "query": text,
+            "top_k": top_k,
+            "max_tokens": max_tokens,
+            "scope": scope.value,
+            "namespace_filter": namespace_filter or {},
+            "embedding": {
+                "enabled": self._embedding_service is not None,
+                "model": self._config.embedding.model,
+                "hyde_enabled": bool(self._config.embedding.hyde_enabled),
+            },
+            "reranker": {
+                "enabled": self._reranker is not None,
+                "cross_encoder_enabled": self._cross_reranker is not None
+                and bool(getattr(self._cross_reranker, "enabled", False)),
+            },
+            "stages": [],
+        }
+
+    def _apply_post_merge_filters(
+        self,
+        retriever: MultiPathRetriever,
+        results: list[SearchResult],
+        context: AuthorizationContext,
+        namespace_filter: dict[str, str | None] | list[dict[str, str | None]] | None,
+        owner: str | None,
+        trace: dict[str, Any] | None,
+    ) -> list[SearchResult]:
         before_authorization = len(results)
         results = self._auth.filter_authorized_results(results, context)
         if trace is not None:
@@ -239,8 +304,18 @@ class QueryPipeline:
                         "boundary": "exact-match owner filter; not an ACL engine",
                     }
                 )
+        return results
 
-        # Stage 1: 6-dim bi-encoder rerank
+    def _rerank_results(
+        self,
+        store: Any,
+        text: str,
+        results: list[SearchResult],
+        top_k: int,
+        query_vector: Vector | None,
+        context: AuthorizationContext,
+        trace: dict[str, Any] | None,
+    ) -> list[SearchResult]:
         if self._reranker is not None:
             before_rerank = len(results)
             reranker = (
@@ -263,8 +338,6 @@ class QueryPipeline:
                         "weights": dict(self._config.reranker.weights),
                     }
                 )
-
-        # Stage 2: Cross-encoder precision rerank (optional)
         if self._cross_reranker is not None:
             before_cross = len(results)
             results = self._cross_reranker.rerank(text, results)
@@ -277,12 +350,6 @@ class QueryPipeline:
                         "model": self._config.reranker.cross_encoder_model,
                     }
                 )
-
-        # Injection-suspected results are dropped before top_k so they
-        # neither occupy the token budget nor reach any LLM-facing caller
-        # (MCP memory_search, HTTP /memories, CLI recall, AgentMemoryRuntime).
-        # The flag is stamped at write time in write(); this is the read-side
-        # enforcement that previously only AgentMemoryRuntime applied.
         if results:
             before_injection = len(results)
             results = drop_injection_suspected(
@@ -299,65 +366,31 @@ class QueryPipeline:
                         "boundary": "Drops memories flagged memplex_injection_suspected=true at write time.",
                     }
                 )
+        return results
 
-        results = self._select_session_evidence(subject, results, session_hits, eligible, context)
-        results = results[:top_k]
-        if trace is not None:
-            trace["stages"].append(
-                {
-                    "stage": "top_k",
-                    "limit": top_k,
-                    "after": len(results),
-                }
-            )
-
-        # Update access_count (must persist for Reranker frequency dimension).
-        # Batched: a single persistence pass for all results instead of one
-        # full-store rewrite per result. Best-effort -- a store hiccup here
-        # must not fail the query, but we log at debug so a lost frequency
-        # signal is diagnosable rather than silently swallowed.
-        if results:
-            try:
-                store.increment_access_batch([r.func_id for r in results])
-            except Exception as exc:  # noqa: BLE001 - logged degradation path
-                logger.debug(
-                    "increment_access_batch failed (frequency signal lost for %d results): %s",
-                    len(results),
-                    exc,
-                )
-
-        latency = int((datetime.now(UTC) - start).total_seconds() * 1000)
-
-        results, used, truncated = self._apply_token_budget(results, max_tokens, trace)
-        if trace is not None:
-            # Mark which per-path candidates survived to the final window.
-            final_ids = {r.func_id for r in results}
-            for stage in trace["stages"]:
-                refs = stage.get("candidate_refs")
-                if refs:
-                    for ref in refs:
-                        ref["in_final"] = ref["id"] in final_ids
-            trace["final_results"] = [
-                {
-                    "id": r.func_id,
-                    "name": r.name,
-                    "score": r.relevance_score,
-                    "domain": r.domain,
-                    "token_estimate": r.token_estimate,
-                    "source_type": getattr(r.source_type, "value", str(r.source_type)),
-                }
-                for r in results
-            ]
-
-        return QueryResult(
-            results=results,
-            scope=scope,
-            latency_ms=latency,
-            tokens_used=used,
-            max_tokens=max_tokens,
-            truncated=truncated,
-            explanation=build_query_explanation(trace),
-        )
+    @staticmethod
+    def _annotate_final_trace(
+        trace: dict[str, Any] | None, results: list[SearchResult]
+    ) -> None:
+        if trace is None:
+            return
+        final_ids = {r.func_id for r in results}
+        for stage in trace["stages"]:
+            refs = stage.get("candidate_refs")
+            if refs:
+                for ref in refs:
+                    ref["in_final"] = ref["id"] in final_ids
+        trace["final_results"] = [
+            {
+                "id": r.func_id,
+                "name": r.name,
+                "score": r.relevance_score,
+                "domain": r.domain,
+                "token_estimate": r.token_estimate,
+                "source_type": getattr(r.source_type, "value", str(r.source_type)),
+            }
+            for r in results
+        ]
 
     def _eligible_session_row(self, row: dict, *, context: AuthorizationContext, namespace_filter: Any) -> bool:
         node = _RawParagraphView(row)
@@ -370,21 +403,26 @@ class QueryPipeline:
 
     def _search_sessions(
         self, query: str, subject: str, limit: int, owner: str | None, eligible: Callable[[dict], bool],
-        trace: dict[str, Any] | None,
+        trace: dict[str, Any] | None, *, counting: bool = False,
     ) -> tuple[list[SearchResult], int]:
         search = getattr(self._store, "search_session_evidence", None)
         # The raw view has no owner field. An explicit owner filter uses the
         # existing owner-checked typed candidates on every backend.
         topic = subject or conversation_subject(query)
-        if not topic or not callable(search) or limit <= 0 or owner is not None:
+        full_session_scan = bool(subject or counting)
+        if (not topic and not full_session_scan) or not callable(search) or limit <= 0 or owner is not None:
             return [], 0
         try:
-            candidates = search(query, limit, eligible) if subject else search(query, limit, eligible, conversations_only=True)
+            candidates = (
+                search(query, limit, eligible)
+                if full_session_scan
+                else search(query, limit, eligible, conversations_only=True)
+            )
             hits = list(candidates)[:limit]
         except Exception:
             logger.warning("Session evidence search unavailable", exc_info=True)
             hits = []
-        if trace is not None and (subject or hits):
+        if trace is not None and (full_session_scan or hits):
             trace["stages"].append({"stage": "session_search", "status": "ok" if hits else "empty",
                                     "candidate_budget": len(hits), "candidates": len(hits)})
         return hits, len(hits)
@@ -593,21 +631,104 @@ class QueryPipeline:
         return results, (time.perf_counter() - started) * 1000.0
 
     @staticmethod
+    def _find_middle_anchor(
+        summary: str, query: str, head_limit: int, tail_start: int
+    ) -> int | None:
+        """Locate the first query content token that appears only in the excised middle."""
+        if not query or tail_start <= head_limit:
+            return None
+        terms = [t for t in _filter_query_terms(_tokenize_search_text(query)) if len(t) >= 3]
+        if not terms:
+            return None
+        low_summary = summary.lower()
+        low_head = low_summary[:head_limit]
+        low_tail = low_summary[tail_start:]
+        best_pos: int | None = None
+        for term in dict.fromkeys(terms):
+            if term in low_head or term in low_tail:
+                continue
+            pos = low_summary.find(term, head_limit, tail_start)
+            if pos != -1 and (best_pos is None or pos < best_pos):
+                best_pos = pos
+        return best_pos
+
+    @staticmethod
+    def _truncate_summary_to_budget(
+        summary: str, max_tokens: int, query: str = ""
+    ) -> str:
+        """Bound an oversized summary to strictly fit ``max_tokens``.
+
+        Preserves head + tail by default; when *query* matches content only
+        inside the excised middle of a long trajectory, preserves head +
+        query-anchored middle window + tail within the same strict ceiling.
+        """
+        max_chars = max(0, max_tokens * 4 - 1)
+        if max_chars <= 0:
+            return ""
+        if len(summary) <= max_chars:
+            return summary
+        marker = "\n...\n" if max_chars >= 20 else ("..." if max_chars >= 8 else "")
+        if not marker:
+            return summary[:max_chars]
+        available = max_chars - len(marker)
+        head = (available + 1) // 2
+        tail = available - head
+        if query and max_chars >= 60:
+            anchor = QueryPipeline._find_middle_anchor(
+                summary, query, head, len(summary) - tail
+            )
+            if anchor is not None:
+                three_avail = max_chars - 2 * len(marker)
+                h_len = (three_avail * 3) // 10
+                t_len = (three_avail * 3) // 10
+                m_len = three_avail - h_len - t_len
+                mid_start = max(h_len, min(anchor - m_len // 2, len(summary) - t_len - m_len))
+                mid_end = mid_start + m_len
+                if h_len < mid_start and mid_end < len(summary) - t_len:
+                    return (
+                        summary[:h_len]
+                        + marker
+                        + summary[mid_start:mid_end]
+                        + marker
+                        + summary[len(summary) - t_len :]
+                    )
+        return summary[:head] + marker + (summary[len(summary) - tail :] if tail > 0 else "")
+
+    @staticmethod
     def _apply_token_budget(
-        results: list[SearchResult], max_tokens: int, trace: dict[str, Any] | None
+        results: list[SearchResult],
+        max_tokens: int,
+        trace: dict[str, Any] | None,
+        *,
+        query: str = "",
     ) -> tuple[list[SearchResult], int, bool]:
-        """Greedy token-budget truncation by relevance order."""
-        # Token budget truncation (greedy, by relevance_score desc)
+        """Greedy token-budget truncation by relevance order.
+
+        Never mutates caller ``SearchResult`` objects in place. If the
+        top-ranked result alone exceeds ``max_tokens`` because its summary is
+        oversized (e.g. long enterprise trajectories/sessions), preserve a
+        bounded excerpt that fits strictly within ``max_tokens`` instead of
+        dropping the result set to ``[]``.
+        """
         truncated = False
         used = 0
         if max_tokens > 0:
             kept: list[SearchResult] = []
             for r in results:
-                est = max(r.token_estimate, len(r.summary) // 4 + 1)
-                r.token_estimate = est
+                summary_est = len(r.summary) // 4 + 1
+                est = max(r.token_estimate, summary_est)
                 if used + est <= max_tokens:
-                    kept.append(r)
+                    kept.append(r if r.token_estimate == est else replace(r, token_estimate=est))
                     used += est
+                elif not kept and r.summary and summary_est > max_tokens and est == summary_est:
+                    bounded = QueryPipeline._truncate_summary_to_budget(
+                        r.summary, max_tokens, query=query
+                    )
+                    bounded_est = len(bounded) // 4 + 1
+                    if bounded and bounded_est <= max_tokens:
+                        kept.append(replace(r, summary=bounded, token_estimate=bounded_est))
+                        used += bounded_est
+                    truncated = True
                 else:
                     truncated = True
             results = kept

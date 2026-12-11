@@ -2,6 +2,7 @@
 
 import json
 import logging
+from typing import Any
 
 from memplex.llm.providers._common import (
     classify_intent_prompt,
@@ -40,7 +41,7 @@ class LocalProvider:
         model: str = "qwen2.5",
         max_tokens: int = 1024,
         *,
-        client=None,
+        client: Any = None,
     ) -> None:
         if client is None:
             if AsyncOpenAI is None:

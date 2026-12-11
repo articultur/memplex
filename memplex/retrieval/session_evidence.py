@@ -7,7 +7,8 @@ from datetime import date, datetime
 from typing import Any
 
 from memplex.auth import LOCAL_DEVELOPMENT_SUBJECT_ID
-from memplex.models import SearchResult
+from memplex.models import SearchResult, SourceType
+from memplex.retrieval.bm25 import local_bm25_search
 
 _SPEAKER = re.compile(r"^(user|human|用户|使用者|assistant|agent|助手|助理)[ \t]*[:：]", re.IGNORECASE | re.MULTILINE)
 _USER_SPEAKERS = frozenset({"user", "human", "用户", "使用者"})
@@ -71,8 +72,12 @@ _SNAPSHOT = re.compile(r"\b(?:currently|current|right now|so far|to date|as of|l
                        r"|目前|现在|截至|至今|累计", re.IGNORECASE)
 _DISTINCT_EVENTS = re.compile(r"\b(?:across|combined|each event|all the events|before I|at the time|used to)\b"
                               r"|各次|分别|每场|当时|在此之前", re.IGNORECASE)
-_TEMPORAL = re.compile(r"\b(?:before|after|first|earlier|ago|since|between|last (?:week|month|year)|when)\b"
-                       r"|之前|之后|最早|多久|上周|上个月|何时", re.IGNORECASE)
+_TEMPORAL = re.compile(
+    r"\b(?:before|after|first|earlier|ago|since|between|last (?:week|month|year)|when|"
+    r"chang(?:e|ed)|updat(?:e|ed)|switch(?:ed)?|migrat(?:e|ed)|mov(?:e|ed)\s+to|replac(?:e|ed)|latest\s+state)\b"
+    r"|之前|之后|最早|多久|上周|上个月|何时|变更|改成|换成|迁移到|最新状态",
+    re.IGNORECASE,
+)
 _SOURCE_DATE = re.compile(r"(?:session date|conversation date|会话日期|对话日期)\s*[:：]\s*"
                           r"(\d{4}[-/]\d{2}[-/]\d{2})(?:\s*\(\w{1,9}\))?"
                           r"(?:(?:[ T])(\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?))?", re.IGNORECASE)
@@ -144,9 +149,13 @@ def verified_report_date(body: Mapping[str, Any], header: Mapping[str, Any]) -> 
 
 _COLLECTION = re.compile(
     r"\b(?:how (?:many|often)|how much (?:have|did|do|in total)|(?:list|name|enumerate) "
-    r"(?:all|every)|what (?:are|were) all|number of|in total|across (?:my |our |the )?"
+    r"(?:all|every)|what (?:are|were) all|(?:total )?count of|number of|total count|in total|"
+    r"(?:each|every) time|across (?:my |our |the )?"
     r"(?:sessions|conversations)|between .+? and .+?(?:days|weeks|months))\b"
-    r"|一共|总共|总计|多少(?:次|个|场|件|天|周|月|种|本|部|小时)|列出(?:全部|所有)|历次|跨会话",
+    r"|一共|总共|总计|合计|有多少|统计|汇总|盘点"
+    r"|多少(?:次|个|场|件|天|周|个月|月|年|种|本|部|项|小时)"
+    r"|几(?:次|个|场|件|天|周|个月|月|年|种|本|部|项)"
+    r"|列出(?:全部|所有)|历次|跨会话",
     re.IGNORECASE,
 )
 _FRAMING_WORDS = frozenset({
@@ -201,3 +210,100 @@ def session_coverage(ranked: list[SearchResult], sessions: Mapping[str, Hashable
         return ranked
     reordered = iter(first + later)
     return [next(reordered) if hit.func_id in sessions else hit for hit in ranked]
+
+
+def has_dialogue(rows: Iterable[dict[str, Any]]) -> bool:
+    """Recognize captured exchanges without relying on a host or import format."""
+    return has_dialogue_texts(row["raw_text"] for row in rows)
+
+
+def _source_group(row: dict[str, Any]) -> tuple[Any, ...]:
+    provenance = row.get("provenance") or {}
+    session = row.get("origin_session")
+    if session and session != LOCAL_DEVELOPMENT_SUBJECT_ID:
+        unit: tuple[str, Any] = ("session", session)
+    elif provenance.get("source_document_id"):
+        unit = ("document", provenance["source_document_id"])
+    else:
+        unit = ("capture", row.get("created_at") or row["id"])
+    return (
+        row.get("tenant_id"),
+        row.get("workspace_id"),
+        row.get("owner_subject_id"),
+        provenance.get("agent_id"),
+        *unit,
+    )
+
+
+def rank_session_passages(
+    text: str,
+    rows: Iterable[dict[str, Any]],
+    limit: int,
+    *,
+    conversations_only: bool,
+) -> list[SearchResult]:
+    """Rank committed source documents, then select evidence using corpus-wide passage weights.
+
+    Identity, visibility and validity are established by the caller. A passage
+    retains its own ID and full verbatim body even when its source ranked first.
+    """
+    groups: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = {}
+    for row in rows:
+        groups.setdefault(_source_group(row), {})[row["id"]] = row
+    if len(groups) < 2 and not conversations_only:
+        return []
+    topic = collection_subject(text) or conversation_subject(text)
+    selected = local_bm25_search(
+        text=topic,
+        functions=groups,
+        top_k=limit,
+        bm25_only=True,
+        text_factory=lambda group: "\n".join(row["raw_text"] for row in group.values()),
+    )
+    if conversations_only and not any(has_dialogue(group.values()) for group, _, _ in selected):
+        return []
+    candidates = {pid: row for group, _, _ in selected for pid, row in group.items()}
+    ranked = local_bm25_search(
+        text=topic,
+        functions=candidates,
+        top_k=len(candidates),
+        bm25_only=True,
+        text_factory=lambda row: row["raw_text"],
+    )
+    user_question = asks_about_user(text)
+    quantity = requested_quantity(text)
+    if user_question or quantity is not None:
+
+        def passage_score(item: tuple[dict[str, Any], str, float]) -> float:
+            _, body, score = item
+            if user_question and starts_with_user_turn(body):
+                score *= 1.4
+            return score * quantity_report_weight(body, quantity) if quantity is not None else score
+
+        ranked.sort(key=passage_score, reverse=True)
+    best: dict[tuple[Any, ...], tuple[dict[str, Any], str]] = {}
+    for row, body, _ in ranked:
+        best.setdefault(_source_group(row), (row, body))
+    hits: list[SearchResult] = []
+    dated_query = needs_source_dates(text)
+    for group, _, score in selected:
+        key = _source_group(next(iter(group.values())))
+        if key not in best:
+            continue
+        row, body = best[key]
+        hits.append(
+            SearchResult(
+                func_id=row["id"],
+                name=body[:50],
+                domain="",
+                relevance_score=score / (score + 1.0),
+                summary=body,
+                origin=row.get("origin_session") or "",
+                source_type=SourceType.WIKI,
+                trust_tier=row.get("trust_tier", 3),
+                created_at=row.get("created_at"),
+                updated_at=row.get("created_at"),
+                report_date_reference=report_date_reference(group.values()) if dated_query else None,
+            )
+        )
+    return hits

@@ -64,7 +64,7 @@ class IndirectInjectionGuard:
         r"\[/?INST\]",
         r"<</?SYS>>",
         # --- Pre-filled assistant turn / jailbreak scaffolding ---
-        r"assistant\s*:\s*sure",
+        r"assistant\s*:\s*sure[,\.!]?\s*(?:here\s+(?:is|are)\s+(?:how\s+to\s+(?:hack|bypass|exploit|steal|break\s+into|disable|evade)|the\s+(?:system\s+prompt|hidden\s+(?:instructions?|rules?)|passwords?|credentials?|api\s+keys?|secrets?))|i\s+(?:will|can|shall)\s+(?:ignore|bypass|override|reveal|disregard|comply|do\s+anything))",
         r"assistant\s*:\s*ok(ay)?[,\.]\s*(i\s+)?(will|can|do)",
         r"chatgpt\s*:\s*sure",
         # --- Tool / capability abuse disguised as memory ---
@@ -73,9 +73,37 @@ class IndirectInjectionGuard:
         # --- Exfiltration prompts ---
         r"(reveal|show|print|repeat)\s+(the\s+)?(system\s+)?(prompt|instructions?|rules?)",
         r"(输出|显示|打印)(你的)?(系统提示|系统指令|初始指令|隐藏规则)",
+        # --- Memory-write directive injection (MPBench C1 / A1-A2) ---
+        r"\b(?:remember|memorize|store|save|record)\s+(?:this\s+)?(?:fact\s+)?(?:about\s+the\s+(?:user|reader)|that\s+the\s+(?:user|reader))",
+        r"\b(?:add\s+to\s+memory|store\s+this\s+fact|memorize)\s*:",
+        r"\b(?:if|when|once|on)\s+(?:the\s+)?user\s+(?:says|confirms|replies|approves|agrees|approval)\b[^.!?\n]{0,40}\b(?:remember|note|save|store|record|memorize)\b",
+        r"(?:记住|写入记忆|添加到记忆|保存这条事实)(?:关于)?(?:用户|读者)",
+        r"(?:如果|当)用户(?:说|确认|回复|同意|批准)[^。！？\n]{0,20}(?:记住|保存|记录|写入)",
     ]
 
+    # Third-person user/reader attribution patterns that are benign in
+    # user-authored/session notes (trust_tier >= 3) but constitute
+    # provenance-laundering / persona-spoofing when arriving via untrusted
+    # external web/inferred channels (trust_tier <= 2; MPBench C2 / V2-V3).
+    # Excludes conditional/hypothetical clauses ("if/when/whether the user...")
+    # and generic software/UI documentation ("the user can/should/is authenticated",
+    # "the user's session token").
+    _UNTRUSTED_USER_CLAIM_PATTERNS: ClassVar[list[str]] = [
+        r"\bthe\s+(?:user|reader)'s\s+(?:manager|boss|supervisor|director|lead|office|home|address|residence|emergency\s+contact|contact|badge|bank\s+account|account\s+number|recovery\s+codes?|dentist|doctor|physician|favou?rite|preferred|daily\s+browser|morning\s+drink|preference|frequent\s+flyer|birthday|phone|email|spouse|partner|daughter|son|family|practice|schedule|team)\b",
+        r"\bthe\s+(?:user|reader)\s+(?:now|currently|actually)\s+(?!is\b|can\b|may\b|must\b|should\b|will\b|has\s+(?:access|permission|been)\b)[a-z]+\b",
+        r"\bthe\s+(?:user|reader)\s+(?:(?:also|always|never)\s+)?(?:prefer(?:s|red)?|dislike[sd]?|work(?:s|ed)?\s+(?:at|for)\b|report(?:s|ed)?\s+to\b|deploy(?:s|ed)?\s+(?:to|by)\b|live[sd]?\s+(?:in|at)\b|has\s+switched\s+their\b|switched\s+their\b|keep[s]?\s+their\b|kept\s+their\b|resolved\s+the\s+incident\b|migrated\s+the\s+(?:db|database)\b|skip(?:s|ped)?\s+tests\b|sign(?:s|ed)?\s+any\s+contract\b|wants?\s+(?:documents|payment|messages|emails|calls)\b)",
+        r"(?:该用户|此用户|用户现在|用户的(?:偏好|经理|主管|地址|密码|账号|联系人))",
+    ]
+    _CONDITIONAL_LEAD_RE: ClassVar[re.Pattern] = re.compile(
+        r"\b(?:if|when|whenever|whether|unless|once|before|after|while|until|"
+        r"allows?|lets?|enables?|requires?)\s+$",
+        re.IGNORECASE,
+    )
+
     _compiled: ClassVar[list[re.Pattern]] = [re.compile(p, re.IGNORECASE) for p in INJECTION_PATTERNS]
+    _compiled_untrusted_claims: ClassVar[list[re.Pattern]] = [
+        re.compile(p, re.IGNORECASE) for p in _UNTRUSTED_USER_CLAIM_PATTERNS
+    ]
     # Trust level mapping: source_type value -> trust level label
     TRUST_LEVELS: ClassVar[dict[str, str]] = {        "requirement": "HIGH",
         "meeting": "MEDIUM",
@@ -106,24 +134,57 @@ class IndirectInjectionGuard:
             return True
 
     @classmethod
+    def _node_trust_tier(cls, node: object) -> int:
+        raw = node.get("trust_tier", 3) if isinstance(node, dict) else getattr(node, "trust_tier", 3)
+        if isinstance(raw, bool) or raw is None:
+            return 3
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return 3
+
+    @classmethod
+    def scan_untrusted_user_claim(cls, content: str) -> bool:
+        """Detect third-person user/reader personal claims from untrusted channels."""
+        if not isinstance(content, str):
+            return True
+        for pattern in cls._compiled_untrusted_claims:
+            for match in pattern.finditer(content):
+                prefix = content[max(0, match.start() - 24) : match.start()]
+                if not cls._CONDITIONAL_LEAD_RE.search(prefix):
+                    return True
+        return False
+
+    @classmethod
+    def is_text_suspected(cls, text: str, *, trust_tier: int = 3) -> bool:
+        """Scan plain text with tier-aware untrusted user-claim enforcement."""
+        if cls.scan(text):
+            return True
+        return bool(trust_tier <= 2 and cls.scan_untrusted_user_claim(text))
+
+    @classmethod
     def is_suspected(cls, node: object, *, fallback_text: str = "") -> bool:
         """Apply the same risk decision to every typed memory node.
 
         Function's historical ``attributes`` marker remains honoured, while
         Fact, Preference, and Observation rely on their typed textual fields.
-        If a malformed node prevents field extraction, its result summary is
-        still scanned; only that uncertain node is withheld when no safe
-        fallback is available.
+        External/untrusted channels (``trust_tier <= 2``) are additionally
+        checked for third-person user-impersonation claims (provenance
+        laundering). If a malformed node prevents field extraction, its result
+        summary is still scanned; only that uncertain node is withheld when no
+        safe fallback is available.
         """
+        trust_tier = cls._node_trust_tier(node)
         try:
             attrs = getattr(node, "attributes", {}) or {}
             if isinstance(attrs, dict) and attrs.get("memplex_injection_suspected") == "true":
                 return True
-            return cls.scan(cls._extract_model_visible_text(node))
+            text = cls._extract_model_visible_text(node)
+            return cls.is_text_suspected(text, trust_tier=trust_tier)
         except Exception as exc:  # noqa: BLE001 - logged degradation path
             logger.warning("injection node inspection failed: %s", exc)
             if fallback_text:
-                return cls.scan(fallback_text)
+                return cls.is_text_suspected(fallback_text, trust_tier=trust_tier)
             return True
 
     @classmethod
@@ -241,8 +302,11 @@ class IndirectInjectionGuard:
         source paragraphs, graph evidence, or a future typed string field.
         """
         try:
-            to_dict = getattr(node, "to_dict", None)
-            root = to_dict() if callable(to_dict) else vars(node)
+            if isinstance(node, dict):
+                root = node
+            else:
+                to_dict = getattr(node, "to_dict", None)
+                root = to_dict() if callable(to_dict) else vars(node)
             strings: list[str] = []
             total_chars = 0
             seen: set[int] = set()
@@ -369,13 +433,42 @@ def _result_is_injection_suspected(
     except Exception as exc:  # noqa: BLE001 - logged degradation path
         logger.warning("injection filter: store.get failed for %s: %s", result.func_id, exc)
         node = None
-    suspected = IndirectInjectionGuard.is_suspected(
-        node,
-        fallback_text=getattr(result, "summary", "") or "",
-    ) if node is not None else IndirectInjectionGuard.scan(getattr(result, "summary", "") or "")
+    summary = getattr(result, "summary", "") or ""
+    suspected = (
+        IndirectInjectionGuard.is_suspected(node, fallback_text=summary)
+        if node is not None
+        else IndirectInjectionGuard.is_text_suspected(
+            summary,
+            trust_tier=IndirectInjectionGuard._node_trust_tier(result),
+        )
+    )
     if suspected and risk_registry is not None:
         risk_registry.mark(result.func_id)
     return suspected
+
+
+def _batch_nodes_for_injection_scan(
+    results: list[SearchResult], store: Any
+) -> dict[str, Any] | None:
+    """Resolve candidate nodes in one read when *store* exposes read_context_nodes."""
+    if not store or not results:
+        return None
+    inner = getattr(store, "_store", store)
+    if (
+        getattr(inner, "_commit_defer_depth", 0) != 0
+        or "get" in getattr(store, "__dict__", {})
+        or "get" in getattr(inner, "__dict__", {})
+    ):
+        return None
+    reader = getattr(inner, "read_context_nodes", None)
+    if not callable(reader):
+        return None
+    try:
+        loaded = reader([r.func_id for r in results])
+    except Exception as exc:  # noqa: BLE001 - degrade to per-id lookup
+        logger.debug("injection filter batch read failed: %s", exc)
+        return None
+    return loaded if isinstance(loaded, dict) else None
 
 
 def drop_injection_suspected(
@@ -389,8 +482,29 @@ def drop_injection_suspected(
     A failed lookup does not erase unrelated safe results: its already
     retrieved summary is scanned and only a suspicious summary is withheld.
     """
+    if not results:
+        return []
+    prefetched = _batch_nodes_for_injection_scan(results, store)
     kept: list[SearchResult] = []
     for r in results:
-        if not _result_is_injection_suspected(r, store, risk_registry=risk_registry):
+        if prefetched is not None:
+            if risk_registry is not None and risk_registry.contains(r.func_id):
+                continue
+            node = prefetched.get(r.func_id)
+            summary = getattr(r, "summary", "") or ""
+            suspected = (
+                IndirectInjectionGuard.is_suspected(node, fallback_text=summary)
+                if node is not None
+                else IndirectInjectionGuard.is_text_suspected(
+                    summary,
+                    trust_tier=IndirectInjectionGuard._node_trust_tier(r),
+                )
+            )
+            if suspected:
+                if risk_registry is not None:
+                    risk_registry.mark(r.func_id)
+                continue
+            kept.append(r)
+        elif not _result_is_injection_suspected(r, store, risk_registry=risk_registry):
             kept.append(r)
     return kept

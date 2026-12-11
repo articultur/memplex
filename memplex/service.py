@@ -24,6 +24,8 @@ import asyncio
 import concurrent.futures
 import logging
 import os
+import threading
+import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
@@ -212,6 +214,101 @@ class _CommittedContextLookup:
             return None
 
 
+# ── Persistent async loop runner for sync-to-async LLM calls ────────────
+
+
+class _AsyncLoopRunner:
+    """Lazily-started daemon thread running one persistent asyncio event loop.
+
+    Persistent async HTTP clients (``httpx.AsyncClient`` inside ``AsyncOpenAI`` /
+    ``AsyncAnthropic``) bind keep-alive sockets to the event loop that opened
+    them. Running ``asyncio.run()`` per query closes the loop after each call
+    and causes ``RuntimeError: Event loop is closed`` on subsequent calls.
+    Reusing one dedicated loop across the service's lifetime keeps pooled
+    connections healthy and works identically from sync threads or active loops.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._thread_ident: int | None = None
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if (
+                self._loop is not None
+                and not self._loop.is_closed()
+                and self._thread is not None
+                and self._thread.is_alive()
+            ):
+                return self._loop
+            ready = threading.Event()
+            holder: list[asyncio.AbstractEventLoop] = []
+
+            def _worker() -> None:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                self._thread_ident = threading.get_ident()
+                holder.append(loop)
+                ready.set()
+                try:
+                    loop.run_forever()
+                finally:
+                    pending = asyncio.all_tasks(loop)
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        loop.run_until_complete(
+                            asyncio.gather(*pending, return_exceptions=True)
+                        )
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                    loop.close()
+
+            thread = threading.Thread(
+                target=_worker, name="memplex-async-llm", daemon=True
+            )
+            thread.start()
+            ready.wait()
+            self._loop = holder[0]
+            self._thread = thread
+            return self._loop
+
+    def run(self, coro_factory: Callable[[], Any], *, timeout: float) -> Any:
+        """Execute *coro_factory()* on the persistent loop with a hard timeout."""
+
+        async def _bounded() -> Any:
+            return await asyncio.wait_for(coro_factory(), timeout=timeout)
+
+        # Avoid self-deadlock if invoked reentrantly from the loop thread itself.
+        if self._thread_ident is not None and threading.get_ident() == self._thread_ident:
+            return MemplexService._run_coro_sync(coro_factory, timeout=timeout)
+
+        loop = self._ensure_loop()
+        future = asyncio.run_coroutine_threadsafe(_bounded(), loop)
+        try:
+            return future.result(timeout=timeout + 1.0)
+        except concurrent.futures.TimeoutError as exc:
+            future.cancel()
+            raise TimeoutError("async LLM call timed out") from exc
+
+    def close(self) -> None:
+        """Stop the loop and join the daemon thread cleanly (idempotent)."""
+        with self._lock:
+            loop = self._loop
+            thread = self._thread
+            self._loop = None
+            self._thread = None
+            self._thread_ident = None
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except RuntimeError:
+                pass
+        if thread is not None and thread.is_alive() and threading.get_ident() != thread.ident:
+            thread.join(timeout=2.0)
+
+
 # ── MemplexService ──────────────────────────────────────────────────────
 
 
@@ -265,6 +362,8 @@ class MemplexService:
         )
         validate_deployment_contract(cfg)
         self._lifecycle_condition = Condition(RLock())
+        self._async_runner = _AsyncLoopRunner()
+        weakref.finalize(self, self._async_runner.close)
         self._postgres_resource_close_state = "open"
         self._postgres_resource_close_error: BaseException | None = None
         self._service_stop_state = "open"
@@ -902,20 +1001,32 @@ class MemplexService:
         """
         context = self._require_authorization(authorization)
         detect_scope: Callable[[str], QueryScope] = self._detect_scope
+        compute_hyde_vector: Callable[[str], Vector | None] = self._compute_hyde_vector
         sub_queries: list[str] | None = None
         if orchestrated is None:
             orchestrated = bool(self._config.retrieval.orchestrated)
         if orchestrated:
-            # One enhancement call feeds both the scope (replacing the
-            # pipeline's own LLM intent round-trip) and the sub-queries --
-            # the LLM's expanded_queries were historically discarded after
-            # intent detection.
-            enhanced = self._enhanced_query_once(text)
+            # Run query enhancement (scope + expanded sub-queries), the PAR
+            # hypothetical-answer leg, and (when enabled) HyDE text generation
+            # concurrently on one persistent event loop; each leg fails closed
+            # independently.
+            enhanced, pseudo, hyde_vector, hyde_attempted = self._orchestrate_query_expansion(text)
             if enhanced is not None:
                 sub_queries = self._orchestration_sub_queries(text, enhanced)
                 detect_scope = self._scope_from_enhanced(enhanced)
-            # PAR leg: retrieve once more with a hypothetical answer.
-            pseudo = self._pseudo_answer_sub_query(text)
+            elif (
+                self._llm is not None
+                and bool(self._llm.config.query_enhancement)
+                and "_detect_scope" not in self.__dict__
+                and type(self)._detect_scope is MemplexService._detect_scope
+            ):
+                # Avoid re-calling the same failing/timed-out LLM inside _detect_scope.
+                detect_scope = detect_scope_by_keywords
+            if hyde_attempted:
+                def _precomputed_hyde(_t: str, _vec: Vector | None = hyde_vector) -> Vector | None:
+                    return _vec
+
+                compute_hyde_vector = _precomputed_hyde
             if pseudo is not None:
                 if sub_queries:
                     sub_queries = sub_queries[:2] + [pseudo]
@@ -936,7 +1047,7 @@ class MemplexService:
             injection_risks=self._injection_risks,
             auth=self._auth,
             detect_scope=detect_scope,
-            compute_hyde_vector=self._compute_hyde_vector,
+            compute_hyde_vector=compute_hyde_vector,
         )
         return pipeline.run(
             text,
@@ -967,7 +1078,7 @@ class MemplexService:
         block the event loop (for FastAPI / MCP Server use).
         """
         context = self._require_authorization(authorization)
-        store = self._store_for(context)
+        self._store_for(context)
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             None,
@@ -987,6 +1098,196 @@ class MemplexService:
     #  Intent detection
     # ════════════════════════════════════════════════════════════════
 
+    @staticmethod
+    def _run_coro_sync(coro_factory: Callable[[], Any], *, timeout: float) -> Any:
+        """Execute a coroutine safely from sync or already-running event loops."""
+
+        async def _bounded() -> Any:
+            return await asyncio.wait_for(coro_factory(), timeout=timeout)
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(_bounded())
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(asyncio.run, _bounded())
+        try:
+            return future.result(timeout=timeout + 1.0)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    def _run_async(self, coro_factory: Callable[[], Any], *, timeout: float) -> Any:
+        """Execute a coroutine on the service's persistent event loop."""
+        runner = getattr(self, "_async_runner", None)
+        if runner is not None:
+            return runner.run(coro_factory, timeout=timeout)
+        return self._run_coro_sync(coro_factory, timeout=timeout)
+
+    def _orchestrate_query_expansion(
+        self, text: str
+    ) -> tuple[EnhancedQuery | None, str | None, Vector | None, bool]:
+        """Run query enhancement, PAR, and optional HyDE text generation concurrently."""
+        cls = type(self)
+        enhanced_overridden = (
+            "_enhanced_query_once" in self.__dict__
+            or cls._enhanced_query_once is not MemplexService._enhanced_query_once
+        )
+        par_overridden = (
+            "_pseudo_answer_sub_query" in self.__dict__
+            or cls._pseudo_answer_sub_query is not MemplexService._pseudo_answer_sub_query
+        )
+        hyde_overridden = (
+            "_compute_hyde_vector" in self.__dict__
+            or cls._compute_hyde_vector is not MemplexService._compute_hyde_vector
+        )
+        want_enhance = enhanced_overridden or (
+            self._llm is not None and bool(self._llm.config.query_enhancement)
+        )
+        llm_provider = getattr(self._llm, "llm", None)
+        want_par = par_overridden or (
+            os.environ.get("MEMPLEX_ORCHESTRATED_PAR", "1") == "1"
+            and callable(getattr(llm_provider, "generate_hypothetical", None))
+        )
+        want_hyde = (
+            not hyde_overridden
+            and self._embedding_service is not None
+            and self._llm is not None
+            and bool(self._config.embedding.hyde_enabled)
+            and bool(self._llm.config.query_enhancement)
+        )
+        if not want_enhance and not want_par and not want_hyde:
+            return None, None, None, False
+        if enhanced_overridden or par_overridden:
+            if want_enhance and not want_par:
+                return self._enhanced_query_once(text), None, None, False
+            if want_par and not want_enhance:
+                return None, self._pseudo_answer_sub_query(text), None, False
+            enh, par = self._orchestrate_expansion_in_threads(text)
+            return enh, par, None, False
+        active_legs = int(want_enhance) + int(want_par) + int(want_hyde)
+        if active_legs == 1:
+            if want_enhance:
+                return self._enhanced_query_once(text), None, None, False
+            if want_par:
+                return None, self._pseudo_answer_sub_query(text), None, False
+            return None, None, self._compute_hyde_vector(text), True
+        enh, par, hyde_text = self._orchestrate_expansion_async(
+            text,
+            llm_provider,
+            want_enhance=want_enhance,
+            want_par=want_par,
+            want_hyde=want_hyde,
+        )
+        hyde_vec: Vector | None = None
+        if want_hyde and hyde_text and self._embedding_service is not None:
+            try:
+                hyde_vec = self._embedding_service.embed_query(hyde_text)
+            except Exception as exc:  # noqa: BLE001 - logged degradation path
+                logger.warning("HyDE embedding failed, falling back to raw query vector: %s", exc)
+        return enh, par, hyde_vec, want_hyde
+
+    def _orchestrate_expansion_in_threads(
+        self, text: str
+    ) -> tuple[EnhancedQuery | None, str | None]:
+        """Run overridden sync expansion hooks concurrently in a bounded pool."""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            enh_future = pool.submit(self._enhanced_query_once, text)
+            par_future = pool.submit(self._pseudo_answer_sub_query, text)
+            try:
+                enhanced = enh_future.result()
+            except Exception as exc:  # noqa: BLE001 - orchestrated retrieval degrades to single-query
+                logger.debug("orchestrated enhance_query failed, degrading: %s", exc)
+                enhanced = None
+            try:
+                pseudo = par_future.result()
+            except Exception as exc:  # noqa: BLE001 - PAR leg is best-effort
+                logger.debug("orchestrated PAR leg failed, dropping: %s", exc)
+                pseudo = None
+        return enhanced, pseudo
+
+    def _orchestrate_expansion_async(
+        self,
+        text: str,
+        llm_provider: Any,
+        *,
+        want_enhance: bool = True,
+        want_par: bool = True,
+        want_hyde: bool = False,
+    ) -> tuple[EnhancedQuery | None, str | None, str | None]:
+        """Overlap async enhance_query, PAR, and optional HyDE on one persistent loop."""
+        enhancer = self._llm
+        if enhancer is None:
+            return None, None, None
+        raw_timeout = float(self._config.llm.enhancement_timeout_seconds)
+        timeout = raw_timeout if raw_timeout > 0.0 else 5.0
+        original = text.strip()
+
+        async def _safe_enhance() -> EnhancedQuery | None:
+            try:
+                return await asyncio.wait_for(enhancer.enhance_query(text), timeout=timeout)
+            except Exception as exc:  # noqa: BLE001 - orchestrated retrieval degrades to single-query
+                logger.debug("orchestrated enhance_query failed, degrading: %s", exc)
+                return None
+
+        async def _safe_par() -> str | None:
+            if llm_provider is None:
+                return None
+            try:
+                raw = await asyncio.wait_for(
+                    llm_provider.generate_hypothetical(text), timeout=timeout
+                )
+            except Exception as exc:  # noqa: BLE001 - PAR leg is best-effort
+                logger.debug("orchestrated PAR leg failed, dropping: %s", exc)
+                return None
+            answer = str(raw or "").strip()
+            return answer if len(answer) > 10 and answer != original else None
+
+        async def _safe_hyde() -> str | None:
+            try:
+                raw = await asyncio.wait_for(
+                    enhancer.enhance_query_hyde_text(text), timeout=timeout
+                )
+            except Exception as exc:  # noqa: BLE001 - HyDE leg is best-effort
+                logger.warning("HyDE failed, falling back to raw query vector: %s", exc)
+                return None
+            return str(raw) if raw else None
+
+        async def _run_all() -> tuple[EnhancedQuery | None, str | None, str | None]:
+            tasks: dict[str, asyncio.Task[Any]] = {}
+            if want_enhance:
+                tasks["enhance"] = asyncio.create_task(_safe_enhance())
+            if want_par and llm_provider is not None:
+                tasks["par"] = asyncio.create_task(_safe_par())
+            if want_hyde:
+                tasks["hyde"] = asyncio.create_task(_safe_hyde())
+            if not tasks:
+                return None, None, None
+            done, pending = await asyncio.wait(tasks.values(), timeout=timeout + 0.25)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending, timeout=0.1)
+
+            def _extract(name: str) -> Any:
+                task = tasks.get(name)
+                if task is None or task not in done or task.cancelled():
+                    return None
+                try:
+                    return task.result()
+                except Exception:  # noqa: BLE001 - isolated leg failure
+                    return None
+
+            return _extract("enhance"), _extract("par"), _extract("hyde")
+
+        try:
+            return cast(
+                tuple[EnhancedQuery | None, str | None, str | None],
+                self._run_async(_run_all, timeout=timeout + 0.75),
+            )
+        except Exception as exc:  # noqa: BLE001 - orchestrated retrieval degrades fail-closed
+            logger.debug("orchestrated concurrent expansion failed, degrading: %s", exc)
+            return None, None, None
+
     def _enhanced_query_once(self, text: str) -> EnhancedQuery | None:
         """One fail-closed ``enhance_query`` round-trip (thread-pool safe).
 
@@ -994,19 +1295,16 @@ class MemplexService:
         disabled enhancement config returns ``None`` so callers degrade to
         the historical single-query behaviour.
         """
-        if self._llm is None or not self._llm.config.query_enhancement:
+        enhancer = self._llm
+        if enhancer is None or not enhancer.config.query_enhancement:
             return None
+        raw_timeout = float(self._config.llm.enhancement_timeout_seconds)
+        timeout = raw_timeout if raw_timeout > 0.0 else 5.0
         try:
-            try:
-                asyncio.get_running_loop()
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as _pool:
-                    return _pool.submit(
-                        asyncio.run, self._llm.enhance_query(text)
-                    ).result(
-                        timeout=self._config.llm.enhancement_timeout_seconds
-                    )
-            except RuntimeError:
-                return asyncio.run(self._llm.enhance_query(text))
+            return cast(
+                EnhancedQuery | None,
+                self._run_async(lambda: enhancer.enhance_query(text), timeout=timeout),
+            )
         except Exception as exc:  # noqa: BLE001 - orchestrated retrieval degrades to single-query
             logger.debug("orchestrated enhance_query failed, degrading: %s", exc)
             return None
@@ -1034,27 +1332,22 @@ class MemplexService:
         disabled by provider semantics; any failure drops the leg.
         ``MEMPLEX_ORCHESTRATED_PAR=0`` turns it off.
         """
-        import os
-
         if os.environ.get("MEMPLEX_ORCHESTRATED_PAR", "1") != "1":
             return None
         llm = getattr(self._llm, "llm", None)
-        if llm is None:
+        if llm is None or not callable(getattr(llm, "generate_hypothetical", None)):
             return None
+        raw_timeout = float(self._config.llm.enhancement_timeout_seconds)
+        timeout = raw_timeout if raw_timeout > 0.0 else 5.0
         try:
-            try:
-                asyncio.get_running_loop()
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as _pool:
-                    answer = _pool.submit(
-                        llm.generate_hypothetical, text
-                    ).result(timeout=5.0)
-            except RuntimeError:
-                answer = asyncio.run(llm.generate_hypothetical(text))
+            answer = self._run_async(
+                lambda: llm.generate_hypothetical(text), timeout=timeout
+            )
         except Exception as exc:  # noqa: BLE001 - PAR leg is best-effort
             logger.debug("orchestrated PAR leg failed, dropping: %s", exc)
             return None
         answer = str(answer or "").strip()
-        return answer if len(answer) > 10 else None
+        return answer if len(answer) > 10 and answer != text.strip() else None
 
     @staticmethod
     def _scope_from_enhanced(enhanced: EnhancedQuery) -> Callable[[str], QueryScope]:
@@ -1078,19 +1371,15 @@ class MemplexService:
         resolve to ``ALL`` (multi-path merge).
         """
         # LLM path (priority)
-        if self._llm is not None and self._llm.config.query_enhancement:
+        enhancer = self._llm
+        if enhancer is not None and enhancer.config.query_enhancement:
+            raw_timeout = float(self._config.llm.enhancement_timeout_seconds)
+            timeout = raw_timeout if raw_timeout > 0.0 else 5.0
             try:
-                try:
-                    asyncio.get_running_loop()
-                    # Inside an existing event loop (FastAPI/MCP) --
-                    # use a thread to avoid nested loop issues.
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as _pool:
-                        enhanced = _pool.submit(asyncio.run, self._llm.enhance_query(text)).result(
-                            timeout=5.0
-                        )
-                except RuntimeError:
-                    # No running loop (CLI / sync call)
-                    enhanced = asyncio.run(self._llm.enhance_query(text))
+                enhanced = cast(
+                    EnhancedQuery,
+                    self._run_async(lambda: enhancer.enhance_query(text), timeout=timeout),
+                )
 
                 intent_map = {
                     "search": QueryScope.IMMEDIATE,
@@ -1237,14 +1526,15 @@ class MemplexService:
         Returns ``None`` on failure; the caller falls back to a raw
         query vector.
         """
-        if self._llm is None:
+        enhancer = self._llm
+        if enhancer is None:
             return None
+        raw_timeout = float(self._config.llm.enhancement_timeout_seconds)
+        timeout = raw_timeout if raw_timeout > 0.0 else 5.0
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                hyde_text = pool.submit(
-                    asyncio.run,
-                    self._llm.enhance_query_hyde_text(text),
-                ).result(timeout=5.0)
+            hyde_text = self._run_async(
+                lambda: enhancer.enhance_query_hyde_text(text), timeout=timeout
+            )
             return self._embedding_service.embed_query(hyde_text)
         except Exception as exc:  # noqa: BLE001 - logged degradation path
             logger.warning("HyDE failed, falling back to raw query vector: %s", exc)
@@ -1554,11 +1844,21 @@ class MemplexService:
         for new_fact in facts:
             if not getattr(new_fact, "valid_from", None):
                 new_fact.valid_from = temporal.now_iso()
+            if IndirectInjectionGuard.is_suspected(new_fact):
+                continue
+            new_tier = int(getattr(new_fact, "trust_tier", 3) or 3)
             superseded = temporal.supersede_contradicted(
                 new_fact,
-                (old_fact for old_fact in existing if capture_scopes_match(new_fact, old_fact)
-                 and not (new_fact.provenance.get("capture_input") == "factual_capture_v1"
-                          and new_fact.object_ == old_fact.object_)),
+                (
+                    old_fact
+                    for old_fact in existing
+                    if capture_scopes_match(new_fact, old_fact)
+                    and new_tier >= int(getattr(old_fact, "trust_tier", 3) or 3)
+                    and not (
+                        new_fact.provenance.get("capture_input") == "factual_capture_v1"
+                        and new_fact.object_ == old_fact.object_
+                    )
+                ),
             )
             updates.extend(superseded)
             if superseded:
@@ -2675,6 +2975,15 @@ class MemplexService:
             worker_result = self._worker.stop(
                 timeout=self._config.worker.drain_timeout_seconds
             )
+            # Flush any coalesced read-path access_count increments before
+            # draining the single-writer queue so graceful shutdown persists
+            # frequency signals cleanly.
+            try:
+                flush_access = getattr(self.store, "flush_pending_access", None)
+                if callable(flush_access):
+                    flush_access()
+            except Exception as exc:  # noqa: BLE001 - best-effort shutdown flush
+                logger.debug("pending access flush on stop skipped: %s", exc)
             # B4 single-writer queue: drain queued mutations after the
             # worker stopped. The queue itself stays restartable: the CLI
             # command pattern reuses one service across stop() cycles
@@ -2692,6 +3001,10 @@ class MemplexService:
                 logger.debug("single-writer drain probe skipped: %s", exc)
         except BaseException as exc:  # noqa: BLE001 - shutdown/cleanup semantics; primary error stays authoritative
             primary_error = exc
+        try:
+            self._async_runner.close()
+        except Exception as exc:  # noqa: BLE001 - best-effort async runner cleanup
+            logger.debug("async LLM runner close skipped: %s", exc)
         try:
             self._close_postgres_resources_once()
         except BaseException:

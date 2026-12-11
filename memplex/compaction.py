@@ -39,7 +39,7 @@ def _ensure_aware(dt: datetime) -> datetime:
 
 
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from memplex.config import MemplexConfig
 from memplex.models import (
@@ -425,6 +425,48 @@ class CompactionPipeline:
 
     # ── Stage: Prune ────────────────────────────────────────────────
 
+    @staticmethod
+    def _coerce_datetime(value: str | datetime | None) -> datetime | None:
+        if isinstance(value, str):
+            try:
+                return datetime.fromisoformat(value)
+            except (ValueError, TypeError):
+                return None
+        return value
+
+    def _should_prune_function(
+        self,
+        func: Any,
+        now: datetime,
+        conf_thresh: float,
+        max_age_days: int,
+        min_access: int,
+        review_ttl: int,
+    ) -> bool:
+        if func.confidence < conf_thresh:
+            return True
+        updated = self._coerce_datetime(func.updated_at)
+        if updated is not None and (now - _ensure_aware(updated)).days > max_age_days and func.access_count < min_access:
+            return True
+        if not func.needs_review:
+            return False
+        review_until = self._coerce_datetime(func.needs_review_until)
+        if review_until is not None:
+            return now > _ensure_aware(review_until)
+        created = self._coerce_datetime(func.created_at)
+        return created is not None and (now - _ensure_aware(created)).days > review_ttl
+
+    @staticmethod
+    def _trim_deprecated_fields(func: Any) -> int:
+        trimmed = 0
+        for role in ("trigger", "condition", "action", "benefit"):
+            values: list[FieldValue] = getattr(func, role, [])
+            kept = [fv for fv in values if fv.status != "deprecated"]
+            if len(kept) < len(values):
+                setattr(func, role, kept)
+                trimmed += len(values) - len(kept)
+        return trimmed
+
     async def _execute_prune(self, scope: CompactionScope) -> CompactionStageResult:
         """Prune stage: clean low-confidence, stale, and deprecated entries.
 
@@ -448,75 +490,27 @@ class CompactionPipeline:
         now = datetime.now(UTC)
 
         for func in functions:
-            should_delete = False
-
-            # Low confidence
-            if func.confidence < conf_thresh:
-                should_delete = True
-
-            # Stale and rarely accessed
-            if not should_delete:
-                updated: str | datetime | None = func.updated_at
-                if isinstance(updated, str):
-                    try:
-                        updated = datetime.fromisoformat(updated)
-                    except (ValueError, TypeError):
-                        updated = None
-                if updated is not None:
-                    age_days = (now - _ensure_aware(updated)).days
-                    if age_days > max_age_days and func.access_count < min_access:
-                        should_delete = True
-
-            # Expired needs_review
-            if not should_delete and func.needs_review:
-                review_until: str | datetime | None = func.needs_review_until
-                if isinstance(review_until, str):
-                    try:
-                        review_until = datetime.fromisoformat(review_until)
-                    except (ValueError, TypeError):
-                        review_until = None
-                if review_until is not None and now > _ensure_aware(review_until):
-                    should_delete = True
-                elif review_until is None:
-                    # No expiry set -- use TTL from creation
-                    created: str | datetime | None = func.created_at
-                    if isinstance(created, str):
-                        try:
-                            created = datetime.fromisoformat(created)
-                        except (ValueError, TypeError):
-                            created = None
-                    if created is not None and (now - _ensure_aware(created)).days > review_ttl:
-                        should_delete = True
-
-            # Prune deprecated FieldValue entries (not the whole Function)
-            if not should_delete:
-                for role in ("trigger", "condition", "action", "benefit"):
-                    values: list[FieldValue] = getattr(func, role, [])
-                    before = len(values)
-                    kept = [fv for fv in values if fv.status != "deprecated"]
-                    if len(kept) < before:
-                        setattr(func, role, kept)
-                        removed += before - len(kept)
-                        fields_trimmed += before - len(kept)
-
-            if should_delete:
+            if self._should_prune_function(
+                func, now, conf_thresh, max_age_days, min_access, review_ttl
+            ):
                 delete_ids.append(func.id)
                 removed += 1
+                continue
+            trimmed = self._trim_deprecated_fields(func)
+            removed += trimmed
+            fields_trimmed += trimmed
 
         # Whole-Function deletes persist via store.delete(); in-place
         # FieldValue trimming needs an explicit flush on JSON backends.
-        if delete_ids or fields_trimmed:
-            if self._apply_compaction(
-                [function for function in functions if function.id not in delete_ids],
-                delete_ids,
-                expected_generation,
-            ):
-                pass
-            else:
-                for identifier in delete_ids:
-                    self._store.delete(identifier)
-                if fields_trimmed:
-                    self._replace_functions(functions)
+        if (delete_ids or fields_trimmed) and not self._apply_compaction(
+            [function for function in functions if function.id not in delete_ids],
+            delete_ids,
+            expected_generation,
+        ):
+            for identifier in delete_ids:
+                self._store.delete(identifier)
+            if fields_trimmed:
+                self._replace_functions(functions)
 
         elapsed = int((time.monotonic() - t0) * 1000)
         return CompactionStageResult(

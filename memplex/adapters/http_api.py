@@ -28,14 +28,17 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
+    from memplex.config import MemplexConfig
     from memplex.service import MemplexService
+    from memplex.sync_protocol import SyncSnapshotAnchor
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +46,13 @@ logger = logging.getLogger(__name__)
 # the adapter package remains importable without it.
 try:
     from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
-    from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+    from fastapi.responses import (
+        HTMLResponse,
+        JSONResponse,
+        PlainTextResponse,
+        Response,
+        StreamingResponse,
+    )
 
     _FASTAPI_AVAILABLE = True
 except ImportError:  # pragma: no cover
@@ -88,7 +97,7 @@ _UNAUTHENTICATED_UDS_ENV = "MEMPLEX_ALLOW_UNAUTHENTICATED_UDS"
 _FORWARDED_CLIENT_HEADERS = frozenset({"forwarded", "x-forwarded-for"})
 
 
-def _current_operations_readiness_binding(config: object) -> OperationsReadinessBinding:
+def _current_operations_readiness_binding(config: Any) -> OperationsReadinessBinding:
     """Adapt the shared explicit deployment binding to G006's report schema."""
     operations = config.operations
     deployment = load_deployment_evidence_binding_from_environment(
@@ -103,7 +112,7 @@ def _current_operations_readiness_binding(config: object) -> OperationsReadiness
     )
 
 
-def _get_service(request) -> MemplexService:
+def _get_service(request: Request) -> MemplexService:
     """Retrieve the shared MemplexService from app state."""
     return request.app.state.memplex_service
 
@@ -120,7 +129,7 @@ def _exception_sqlstate(exc: BaseException) -> str | None:
     return None
 
 
-def _authorization(request) -> AuthorizationContext:
+def _authorization(request: Request) -> AuthorizationContext:
     """Return the adapter-established request identity.
 
     The global auth dependency sets this before every route handler.  Route
@@ -134,12 +143,12 @@ def _authorization(request) -> AuthorizationContext:
 
 
 def _typed_changes_since(
-    store,
+    store: Any,
     list_method: str,
     since: str | None,
     *,
-    is_visible=None,
-) -> list:
+    is_visible: Callable[[Any], bool] | None = None,
+) -> list[dict[str, Any]]:
     """Serialize Fact/Preference/Observation nodes with updated_at > *since*.
 
     Duck-typed: backends without the list API (or where it raises) simply
@@ -163,7 +172,7 @@ def _typed_changes_since(
     return [n.to_dict() for n in nodes]
 
 
-def _typed_node_from_scoped_store(store, node_id: str):
+def _typed_node_from_scoped_store(store: Any, node_id: str) -> Any:
     """Resolve a Function, Fact, or Preference through one scoped facade.
 
     HTTP sync must not use ``service._typed_lookup`` because it wraps the
@@ -185,14 +194,14 @@ def _typed_node_from_scoped_store(store, node_id: str):
 
 
 def _merge_typed_push(
-    store,
-    raw_nodes: list,
+    store: Any,
+    raw_nodes: list[Any],
     *,
-    cls,
+    cls: Any,
     adder_name: str,
     getter_name: str | None = None,
     lister_name: str | None = None,
-) -> tuple:
+) -> tuple[int, int]:
     """Merge pushed typed nodes into *store* with LWW by updated_at.
 
     Mirrors the Function LWW in ``/sync/push`` for Fact/Preference/
@@ -256,7 +265,7 @@ def _merge_typed_push(
 # sync layer does not need to change the MemoryStore contract.
 
 
-def _tombstone_path(config) -> Path:
+def _tombstone_path(config: Any) -> Path:
     """Return the legacy Lite-only tombstone sidecar path.
 
     PostgreSQL ``storage.path`` is a credential-bearing DSN, not a filesystem
@@ -280,7 +289,7 @@ def _tombstone_storage_key(tenant_id: str, func_id: str) -> str:
 
 
 def _record_tombstone(
-    config,
+    config: Any,
     func_id: str,
     deleted_version: str = "",
     *,
@@ -317,7 +326,7 @@ def _record_tombstone(
 
 
 def _read_tombstones(
-    config,
+    config: Any,
     since: str | None = None,
     *,
     tenant_id: str | None = None,
@@ -385,7 +394,7 @@ _redis_client: Any = None
 _redis_pubsub_thread: Any = None
 
 
-def _get_redis():
+def _get_redis() -> Any:
     """Lazily connect to Redis for cross-worker SSE broadcast.
 
     Resolution order (first wins):
@@ -456,7 +465,7 @@ def _start_redis_subscriber() -> None:
 
     import threading
 
-    def _sub_loop():
+    def _sub_loop() -> None:
         try:
             pubsub = r.pubsub()
             pubsub.subscribe(_SSE_REDIS_CHANNEL)
@@ -840,7 +849,7 @@ if _FASTAPI_AVAILABLE:
 
 
 
-def _register_memory_routes(app: FastAPI, config, profile: str) -> None:
+def _register_memory_routes(app: FastAPI, config: Any, profile: str) -> None:
     """Register the /memories* CRUD, feedback, and review routes."""
     # Concrete paths MUST be registered before the parameterized
     # ``/memories/{memory_id}`` route: FastAPI matches in registration
@@ -1021,7 +1030,7 @@ def _register_memory_timeline_route(app: FastAPI) -> None:
         return JSONResponse(_dataclass_to_dict(events))
 
 
-def _register_memory_delete_route(app: FastAPI, config, profile: str) -> None:
+def _register_memory_delete_route(app: FastAPI, config: Any, profile: str) -> None:
     """Register the DELETE /memories/{memory_id} endpoint."""
     @app.delete("/memories/{memory_id}", summary="Delete memory")
     async def delete_memory(request: Request, memory_id: str) -> JSONResponse:
@@ -1180,7 +1189,7 @@ def _sync_bindings(context: AuthorizationContext) -> tuple[str, str, str]:
     )
     return tenant_id, remote_id, consumer_id
 
-def _sync_cursor_codec(config):
+def _sync_cursor_codec(config: Any) -> Any:
     from memplex.sync_protocol import SyncCursorCodec
 
     return SyncCursorCodec(
@@ -1190,8 +1199,8 @@ def _sync_cursor_codec(config):
     )
 
 def _encode_stream_cursor(
-config,
-*,
+    config: Any,
+    *,
     tenant_id: str,
     remote_id: str,
     consumer_id: str,
@@ -1217,14 +1226,14 @@ config,
     return _sync_cursor_codec(config).encode(claims)
 
 def _encode_snapshot_cursor(
-config,
-*,
+    config: Any,
+    *,
     tenant_id: str,
     remote_id: str,
     consumer_id: str,
     snapshot_id: str,
     snapshot_seq: int,
-    snapshot_after,
+    snapshot_after: SyncSnapshotAnchor | None,
 ) -> str:
     from memplex.sync_protocol import SyncCursorClaims
 
@@ -1246,90 +1255,90 @@ config,
 
 
 
-def _register_sync_v1_routes(app: FastAPI, config) -> None:
+def _register_sync_v1_routes(app: FastAPI, config: Any) -> None:
     """Register the snapshot-stable /sync/v1 endpoints."""
     _register_sync_v1_batches_route(app, config)
     _register_sync_v1_changes_route(app, config)
     _register_sync_v1_snapshot_route(app, config)
 
 
-def _register_sync_v1_batches_route(app: FastAPI, config) -> None:
+def _sync_v1_batch_error(exc: Exception) -> HTTPException:
+    from memplex.sync_repository import SyncBackpressureError, SyncBatchRejected
+
+    if isinstance(exc, SyncBackpressureError):
+        return HTTPException(status_code=429, detail="sync_backpressure")
+    if isinstance(exc, SyncBatchRejected):
+        return HTTPException(status_code=422, detail="invalid_sync_batch")
+    if isinstance(exc, (KeyError, TypeError, ValueError)):
+        if str(exc) == "batch digest conflict":
+            return HTTPException(status_code=409, detail="batch_conflict")
+        return HTTPException(status_code=422, detail="invalid_sync_batch")
+    if isinstance(exc, RuntimeError):
+        return HTTPException(status_code=503, detail="sync_apply_unavailable")
+    sqlstate = _exception_sqlstate(exc)
+    if sqlstate == "23505":
+        return HTTPException(status_code=409, detail="batch_conflict")
+    if sqlstate == "54000":
+        return HTTPException(status_code=429, detail="sync_backpressure")
+    if sqlstate in {"22023", "23503", "23514", "42501"}:
+        return HTTPException(status_code=422, detail="invalid_sync_batch")
+    return HTTPException(status_code=503, detail="sync_apply_unavailable")
+
+
+async def _handle_sync_v1_batches(request: Request, config: Any) -> JSONResponse:
+    from memplex import sync_crypto
+    from memplex.sync_ingress import validate_ingress_batch
+    from memplex.sync_repository import SyncBatchRejected
+
+    if not config.sync.enabled:
+        raise HTTPException(status_code=404, detail="sync_not_enabled")
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            declared_size = int(declared)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="invalid_content_length") from None
+        if declared_size > config.sync.max_batch_bytes:
+            raise HTTPException(status_code=413, detail="sync_batch_too_large")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > config.sync.max_batch_bytes:
+            raise HTTPException(status_code=413, detail="sync_batch_too_large")
+        body.extend(chunk)
+    raw = bytes(body)
+    if sync_crypto.looks_encrypted(raw):
+        try:
+            raw = sync_crypto.decrypt_bytes(raw)
+        except sync_crypto.SyncCryptoError as exc:
+            raise HTTPException(status_code=400, detail="sync_encryption_invalid") from exc
+        if len(raw) > config.sync.max_batch_bytes:
+            raise HTTPException(status_code=413, detail="sync_batch_too_large")
+    try:
+        envelope = validate_ingress_batch(raw, hashlib.sha256(raw).hexdigest())
+        if len(envelope.batch.events) > config.sync.max_batch_events:
+            raise SyncBatchRejected("batch exceeds configured event limit")
+        context = _authorization(request)
+        tenant_id, remote_id, _ = _sync_bindings(context)
+        if envelope.batch.origin_node_id != remote_id or any(
+            event.scope.tenant_id != tenant_id for event in envelope.batch.events
+        ):
+            raise SyncBatchRejected("invalid ingress identity")
+        svc = _get_service(request)
+        svc.scan_sync_events_before_persistence(envelope.batch.events)
+        result = svc._store_for(context).sync_apply_batch(envelope.batch)
+    except Exception as exc:  # noqa: BLE001 - mapped to explicit HTTP errors below
+        raise _sync_v1_batch_error(exc) from None
+    return JSONResponse(result.to_dict())
+
+
+def _register_sync_v1_batches_route(app: FastAPI, config: Any) -> None:
     """Register the POST /sync/v1/batches endpoint."""
     @app.post("/sync/v1/batches", summary="Apply one canonical atomic sync batch")
     async def sync_v1_batches(request: Request) -> JSONResponse:
-        from memplex.sync_ingress import validate_ingress_batch
-        from memplex.sync_repository import SyncBackpressureError, SyncBatchRejected
-
-        if not config.sync.enabled:
-            raise HTTPException(status_code=404, detail="sync_not_enabled")
-        declared = request.headers.get("content-length")
-        if declared is not None:
-            try:
-                declared_size = int(declared)
-            except ValueError:
-                raise HTTPException(
-                    status_code=400, detail="invalid_content_length"
-                ) from None
-            if declared_size > config.sync.max_batch_bytes:
-                raise HTTPException(
-                    status_code=413, detail="sync_batch_too_large"
-                )
-        body = bytearray()
-        async for chunk in request.stream():
-            if len(body) + len(chunk) > config.sync.max_batch_bytes:
-                raise HTTPException(status_code=413, detail="sync_batch_too_large")
-            body.extend(chunk)
-        raw = bytes(body)
-        # Shared-key payload encryption (opt-in): unwrap envelope bytes BEFORE
-        # canonical validation, so the digest is computed over the plaintext.
-        from memplex import sync_crypto
-
-        if sync_crypto.looks_encrypted(raw):
-            try:
-                raw = sync_crypto.decrypt_bytes(raw)
-            except sync_crypto.SyncCryptoError as exc:
-                raise HTTPException(
-                    status_code=400, detail="sync_encryption_invalid"
-                ) from exc
-            if len(raw) > config.sync.max_batch_bytes:
-                raise HTTPException(status_code=413, detail="sync_batch_too_large")
-        try:
-            envelope = validate_ingress_batch(raw, hashlib.sha256(raw).hexdigest())
-            if len(envelope.batch.events) > config.sync.max_batch_events:
-                raise SyncBatchRejected("batch exceeds configured event limit")
-            context = _authorization(request)
-            tenant_id, remote_id, _ = _sync_bindings(context)
-            if envelope.batch.origin_node_id != remote_id or any(
-                event.scope.tenant_id != tenant_id for event in envelope.batch.events
-            ):
-                raise SyncBatchRejected("invalid ingress identity")
-            svc = _get_service(request)
-            svc.scan_sync_events_before_persistence(envelope.batch.events)
-            store = svc._store_for(context)
-            result = store.sync_apply_batch(envelope.batch)
-        except SyncBackpressureError:
-            raise HTTPException(status_code=429, detail="sync_backpressure") from None
-        except SyncBatchRejected:
-            raise HTTPException(status_code=422, detail="invalid_sync_batch") from None
-        except (KeyError, TypeError, ValueError) as exc:
-            if str(exc) == "batch digest conflict":
-                raise HTTPException(status_code=409, detail="batch_conflict") from None
-            raise HTTPException(status_code=422, detail="invalid_sync_batch") from None
-        except RuntimeError:
-            raise HTTPException(status_code=503, detail="sync_apply_unavailable") from None
-        except Exception as exc:  # noqa: BLE001 - broad catch, re-raised/wrapped below
-            sqlstate = _exception_sqlstate(exc)
-            if sqlstate == "23505":
-                raise HTTPException(status_code=409, detail="batch_conflict") from None
-            if sqlstate == "54000":
-                raise HTTPException(status_code=429, detail="sync_backpressure") from None
-            if sqlstate in {"22023", "23503", "23514", "42501"}:
-                raise HTTPException(status_code=422, detail="invalid_sync_batch") from None
-            raise HTTPException(status_code=503, detail="sync_apply_unavailable") from None
-        return JSONResponse(result.to_dict())
+        return await _handle_sync_v1_batches(request, config)
 
 
-def _register_sync_v1_changes_route(app: FastAPI, config) -> None:
+def _register_sync_v1_changes_route(app: FastAPI, config: Any) -> None:
     """Register the GET /sync/v1/changes endpoint."""
     @app.get("/sync/v1/changes", summary="Read a snapshot-stable sync event page")
     async def sync_v1_changes(
@@ -1391,7 +1400,7 @@ def _register_sync_v1_changes_route(app: FastAPI, config) -> None:
         )
 
 
-def _register_sync_v1_snapshot_route(app: FastAPI, config) -> None:
+def _register_sync_v1_snapshot_route(app: FastAPI, config: Any) -> None:
     """Register the GET /sync/v1/snapshot endpoint."""
     @app.get("/sync/v1/snapshot", summary="Read an immutable sync snapshot")
     async def sync_v1_snapshot(
@@ -1480,7 +1489,7 @@ def _register_sync_v1_snapshot_route(app: FastAPI, config) -> None:
 
 
 def _legacy_sync_v1_changes(
-    config,
+    config: Any,
     request: Request,
     context: AuthorizationContext,
 ) -> JSONResponse:
@@ -1574,7 +1583,7 @@ def _legacy_sync_v1_changes(
 
 
 def _legacy_sync_v1_push(
-    config,
+    config: Any,
     request: Request,
     context: AuthorizationContext,
     body: dict,
@@ -1617,7 +1626,7 @@ def _legacy_sync_v1_push(
     svc = _get_service(request)
     store = svc._store_for(context)
     _, remote_id, _ = _sync_bindings(context)
-    parsed: list[tuple[str, SyncNodeType, object]] = []
+    parsed: list[tuple[str, SyncNodeType, Any]] = []
     by_type = {
         key: {"accepted": 0, "rejected_older": 0}
         for key, _, _ in node_specs
@@ -1721,7 +1730,7 @@ def _legacy_sync_v1_push(
     )
 
 
-def _register_legacy_sync_changes_route(app: FastAPI, config, profile: str) -> None:
+def _register_legacy_sync_changes_route(app: FastAPI, config: Any, profile: str) -> None:
     """Register the legacy GET /sync/changes endpoint."""
     @app.get(
         "/sync/changes",
@@ -1756,7 +1765,7 @@ def _register_legacy_sync_changes_route(app: FastAPI, config, profile: str) -> N
         context = _authorization(request)
         store = svc._store_for(context)
 
-        def visible(node) -> bool:
+        def visible(node: Any) -> bool:
             return svc._is_node_visible(node, context)
 
         # Incremental query: use list_changes_since so the backend pushes
@@ -1792,7 +1801,123 @@ def _register_legacy_sync_changes_route(app: FastAPI, config, profile: str) -> N
         )
 
 
-def _register_legacy_sync_push_route(app: FastAPI, config, profile: str) -> None:
+def _parse_legacy_sync_push_body(
+    body: dict[str, Any], context: AuthorizationContext
+) -> dict[str, list[Any]]:
+    from memplex.models import Fact, Function, Observation, Preference
+
+    node_specs = (
+        ("functions", Function),
+        ("facts", Fact),
+        ("preferences", Preference),
+        ("observations", Observation),
+    )
+    parsed: dict[str, list[Any]] = {}
+    try:
+        for key, cls in node_specs:
+            raw_nodes = body.get(key, [])
+            if not isinstance(raw_nodes, list):
+                raise ValueError("sync node collection must be a list")  # noqa: TRY004 - exact-type check is deliberate (blocks bool/int equivalence and subclass bypass)
+            bound_nodes = []
+            for raw in raw_nodes:
+                if not isinstance(raw, dict):
+                    raise ValueError("sync node must be an object")  # noqa: TRY004 - exact-type check is deliberate (blocks bool/int equivalence and subclass bypass)
+                node = cls.from_dict(raw)
+                bind_node_identity(node, context, reject_conflicts=True)
+                bound_nodes.append(node)
+            parsed[key] = bound_nodes
+    except (IdentityClaimError, TypeError, ValueError, KeyError):
+        # Do not disclose which item, identity field, or tenant failed.
+        raise HTTPException(status_code=422, detail="Invalid memory payload") from None
+    return parsed
+
+
+def _apply_legacy_sync_push(
+    svc: MemplexService,
+    store: Any,
+    context: AuthorizationContext,
+    parsed: dict[str, list[Any]],
+) -> tuple[int, int, dict[str, Any]]:
+    from memplex.models import SourceDocument, SourceType
+
+    def existing_node(node: Any) -> Any:
+        if getattr(node, "memory_type", "") != "observation":
+            return _typed_node_from_scoped_store(store, node.id)
+        lister = getattr(store, "list_observations", None)
+        if not callable(lister):
+            return None
+        try:
+            return next((item for item in lister(limit=100000) if item.id == node.id), None)
+        except Exception:  # noqa: BLE001 - best-effort fallback value
+            return None
+
+    def is_current_tenant_lww_candidate(node: Any) -> tuple[bool, object | None]:
+        existing = existing_node(node)
+        if existing is None:
+            return True, None
+        if not svc._is_node_visible(existing, context):
+            return False, None
+        return True, existing
+
+    accepted = 0
+    rejected_older = 0
+    by_type: dict[str, Any] = {}
+    type_writers: tuple[tuple[str, Callable[[Any], None] | None], ...] = (
+        ("functions", lambda inc: store.add(inc, SourceDocument(type="sync_push", source_type=SourceType.WIKI))),
+        ("facts", getattr(store, "add_fact", None)),
+        ("preferences", getattr(store, "add_preference", None)),
+        ("observations", getattr(store, "add_observation", None)),
+    )
+    for key, writer in type_writers:
+        type_accepted = 0
+        type_rejected = 0
+        for incoming in parsed[key]:
+            writable, existing = is_current_tenant_lww_candidate(incoming)
+            if not writable or (
+                existing is not None
+                and (incoming.updated_at or "") <= (getattr(existing, "updated_at", None) or "")
+            ):
+                type_rejected += 1
+                continue
+            if callable(writer):
+                writer(incoming)
+                type_accepted += 1
+        by_type[key] = {"accepted": type_accepted, "rejected_older": type_rejected}
+        accepted += type_accepted
+        rejected_older += type_rejected
+    return accepted, rejected_older, by_type
+
+
+def _handle_legacy_sync_push(
+    request: Request, body: dict[str, Any], config: Any, profile: str
+) -> JSONResponse:
+    if profile == "production":
+        raise HTTPException(
+            status_code=426,
+            detail="sync_v1_upgrade_required",
+            headers={"Upgrade": "memplex-sync-v1"},
+        )
+    from memplex import sync_crypto
+
+    if sync_crypto.is_encrypted_envelope(body):
+        try:
+            body = sync_crypto.decrypt_json_payload(body)
+        except sync_crypto.SyncCryptoError as exc:
+            raise HTTPException(status_code=400, detail="sync_encryption_invalid") from exc
+    if config.sync.enabled:
+        return _legacy_sync_v1_push(config, request, _authorization(request), body)
+    svc = _get_service(request)
+    context = _authorization(request)
+    store = svc._store_for(context)
+    parsed = _parse_legacy_sync_push_body(body, context)
+    svc.scan_nodes_before_persistence(node for nodes in parsed.values() for node in nodes)
+    accepted, rejected_older, by_type = _apply_legacy_sync_push(svc, store, context, parsed)
+    return JSONResponse(
+        {"accepted": accepted, "rejected_older": rejected_older, "by_type": by_type}
+    )
+
+
+def _register_legacy_sync_push_route(app: FastAPI, config: Any, profile: str) -> None:
     """Register the legacy POST /sync/push endpoint."""
     @app.post(
         "/sync/push",
@@ -1800,159 +1925,11 @@ def _register_legacy_sync_push_route(app: FastAPI, config, profile: str) -> None
         deprecated=True,
     )
     async def sync_push(request: Request, body: dict) -> JSONResponse:
-        """Receive a batch of nodes and merge them with LWW by updated_at.
-
-        Request body (every key optional)::
-
-            {
-                "functions": [<serialized Function>, ...],
-                "facts": [<serialized Fact>, ...],
-                "preferences": [<serialized Preference>, ...],
-                "observations": [<serialized Observation>, ...]
-            }
-
-        Each node is accepted only if it is newer than the server's
-        current copy (or the server has no copy). Older pushes are counted
-        as rejected (not errors) so the client can see LWW in action.
-        ``accepted`` / ``rejected_older`` are totals across all four
-        types; ``by_type`` carries the per-type breakdown.
-        """
-        if profile == "production":
-            raise HTTPException(
-                status_code=426,
-                detail="sync_v1_upgrade_required",
-                headers={"Upgrade": "memplex-sync-v1"},
-            )
-        # Shared-key payload encryption (opt-in): unwrap the envelope before
-        # any validation. Fail-closed — an undecryptable body is a 400.
-        from memplex import sync_crypto
-
-        if sync_crypto.is_encrypted_envelope(body):
-            try:
-                body = sync_crypto.decrypt_json_payload(body)
-            except sync_crypto.SyncCryptoError as exc:
-                raise HTTPException(
-                    status_code=400, detail="sync_encryption_invalid"
-                ) from exc
-        if config.sync.enabled:
-            return _legacy_sync_v1_push(config, request, _authorization(request), body)
-        svc = _get_service(request)
-        context = _authorization(request)
-        store = svc._store_for(context)
-        from memplex.models import (
-            Fact,
-            Function,
-            Observation,
-            Preference,
-            SourceDocument,
-            SourceType,
-        )
-
-        node_specs = (
-            ("functions", Function),
-            ("facts", Fact),
-            ("preferences", Preference),
-            ("observations", Observation),
-        )
-        parsed: dict[str, list] = {}
-        try:
-            for key, cls in node_specs:
-                raw_nodes = body.get(key, [])
-                if not isinstance(raw_nodes, list):
-                    raise ValueError("sync node collection must be a list")  # noqa: TRY004 - exact-type check is deliberate (blocks bool/int equivalence and subclass bypass)
-                bound_nodes = []
-                for raw in raw_nodes:
-                    if not isinstance(raw, dict):
-                        raise ValueError("sync node must be an object")  # noqa: TRY004 - exact-type check is deliberate (blocks bool/int equivalence and subclass bypass)
-                    node = cls.from_dict(raw)
-                    # Validate every supplied claim before any backend write.
-                    # bind_node_identity itself performs all conflict checks
-                    # prior to mutating the parsed object.
-                    bind_node_identity(node, context, reject_conflicts=True)
-                    bound_nodes.append(node)
-                parsed[key] = bound_nodes
-        except (IdentityClaimError, TypeError, ValueError, KeyError):
-            # Do not disclose which item, identity field, or tenant failed.
-            raise HTTPException(status_code=422, detail="Invalid memory payload") from None
-
-        svc.scan_nodes_before_persistence(
-            node for nodes in parsed.values() for node in nodes
-        )
-
-        def existing_node(node):
-            if getattr(node, "memory_type", "") != "observation":
-                return _typed_node_from_scoped_store(store, node.id)
-            lister = getattr(store, "list_observations", None)
-            if not callable(lister):
-                return None
-            try:
-                return next((item for item in lister(limit=100000) if item.id == node.id), None)
-            except Exception:  # noqa: BLE001 - best-effort fallback value
-                return None
-
-        def is_current_tenant_lww_candidate(node) -> tuple[bool, object | None]:
-            """Return whether this ID may be written and its visible prior copy.
-
-            Storage migration to a composite tenant key happens in the next
-            story. Until then a foreign row with the same ID is treated as an
-            opaque collision: it cannot be replaced or inspected through this
-            tenant's sync push.
-            """
-            existing = existing_node(node)
-            if existing is None:
-                return True, None
-            if not svc._is_node_visible(existing, context):
-                return False, None
-            return True, existing
-
-        accepted = 0
-        rejected_older = 0
-        by_type: dict = {}
-
-        f_accepted = 0
-        f_rejected = 0
-        for incoming in parsed["functions"]:
-            writable, existing = is_current_tenant_lww_candidate(incoming)
-            if not writable or (
-                existing is not None
-                and (incoming.updated_at or "") <= (getattr(existing, "updated_at", None) or "")
-            ):
-                f_rejected += 1
-                continue
-            store.add(incoming, SourceDocument(type="sync_push", source_type=SourceType.WIKI))
-            f_accepted += 1
-        by_type["functions"] = {"accepted": f_accepted, "rejected_older": f_rejected}
-        accepted += f_accepted
-        rejected_older += f_rejected
-
-        for key, adder_name in (
-            ("facts", "add_fact"),
-            ("preferences", "add_preference"),
-            ("observations", "add_observation"),
-        ):
-            type_accepted = 0
-            type_rejected = 0
-            adder = getattr(store, adder_name, None)
-            for incoming in parsed[key]:
-                writable, existing = is_current_tenant_lww_candidate(incoming)
-                if not writable or (
-                    existing is not None
-                    and (incoming.updated_at or "") <= (getattr(existing, "updated_at", None) or "")
-                ):
-                    type_rejected += 1
-                    continue
-                if callable(adder):
-                    adder(incoming)
-                    type_accepted += 1
-            by_type[key] = {"accepted": type_accepted, "rejected_older": type_rejected}
-            accepted += type_accepted
-            rejected_older += type_rejected
-        return JSONResponse(
-            {"accepted": accepted, "rejected_older": rejected_older, "by_type": by_type}
-        )
+        """Receive a batch of nodes and merge them with LWW by updated_at."""
+        return _handle_legacy_sync_push(request, body, config, profile)
 
 
-def _register_legacy_sync_endpoint_routes(app: FastAPI, config, profile: str) -> None:
+def _register_legacy_sync_endpoint_routes(app: FastAPI, config: Any, profile: str) -> None:
     """Register the two legacy /sync endpoints (changes + push)."""
     _register_legacy_sync_changes_route(app, config, profile)
     _register_legacy_sync_push_route(app, config, profile)
@@ -1966,7 +1943,7 @@ def _register_sync_events_route(app: FastAPI) -> None:
         summary="SSE stream of sync events",
         deprecated=True,
     )
-    async def sync_events(request: Request):
+    async def sync_events(request: Request) -> StreamingResponse:
         """Server-Sent Events stream: notifies clients of writes/deletes.
 
         Clients connect here and receive ``data: {"type":"write",...}\\n\\n``
@@ -1999,7 +1976,7 @@ def _register_sync_events_route(app: FastAPI) -> None:
         subscriber = (queue, context.principal.tenant_id)
         _SSE_SUBSCRIBERS.add(subscriber)
 
-        async def _event_stream():
+        async def _event_stream() -> AsyncIterator[str]:
             try:
                 # Send an initial hello so the client knows it's connected.
                 yield 'data: {"type":"hello"}\n\n'
@@ -2021,7 +1998,7 @@ def _register_sync_events_route(app: FastAPI) -> None:
         )
 
 
-def _register_sync_routes(app: FastAPI, config, profile: str) -> None:
+def _register_sync_routes(app: FastAPI, config: Any, profile: str) -> None:
     """Register sync v1 (snapshot-stable) and legacy sync routes."""
     _register_sync_v1_routes(app, config)
     _register_legacy_sync_endpoint_routes(app, config, profile)
@@ -2029,7 +2006,7 @@ def _register_sync_routes(app: FastAPI, config, profile: str) -> None:
 
 
 
-def _register_metrics_routes(app: FastAPI, operations_metrics) -> None:
+def _register_metrics_routes(app: FastAPI, operations_metrics: OperationsMetrics) -> FastAPI:
     """Register the Prometheus-format /metrics endpoint."""
     @app.get("/metrics", summary="Prometheus-format metrics")
     async def metrics(request: Request) -> PlainTextResponse:
@@ -2045,7 +2022,7 @@ def _register_metrics_routes(app: FastAPI, operations_metrics) -> None:
 
 
 
-def create_app(config=None) -> FastAPI:
+def create_app(config: MemplexConfig | None = None) -> FastAPI:
     """Build and return a FastAPI application.
 
     Parameters
@@ -2115,7 +2092,7 @@ def create_app(config=None) -> FastAPI:
     # ``config`` mirrors the previous on_event behaviour.
 
     @asynccontextmanager
-    async def _lifespan(app: FastAPI):
+    async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         install_sensitive_data_filters()
         operations_window_started_at = utc_timestamp_now()
         svc = MemplexService(config=config)
@@ -2131,8 +2108,8 @@ def create_app(config=None) -> FastAPI:
                 config.operations.request_drain_timeout_seconds
             )
             service_shutdown = svc.stop()
-            sync_shutdown = service_shutdown.get("sync")
-            worker_shutdown = service_shutdown.get("worker")
+            sync_shutdown: Any = service_shutdown.get("sync")
+            worker_shutdown: Any = service_shutdown.get("worker")
             fully_drained = (
                 request_drained
                 and (sync_shutdown is None or bool(sync_shutdown.get("drained")))
@@ -2165,7 +2142,7 @@ def create_app(config=None) -> FastAPI:
                     try:
                         window_ended_at = utc_timestamp_now()
                         report = create_operations_evidence(
-                            metrics_snapshot=operations_metrics.snapshot(),
+                            metrics_snapshot=cast(dict[str, object], operations_metrics.snapshot()),
                             shutdown_result={
                                 "request_drained": fully_drained,
                                 "deadline_exceeded": deadline_exceeded,
@@ -2202,7 +2179,10 @@ def create_app(config=None) -> FastAPI:
     app.state.auth_failures_total = 0
 
     @app.middleware("http")
-    async def _operations_admission_middleware(request: Request, call_next):
+    async def _operations_admission_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
         if request.url.path in _OPERATIONS_CONTROL_PATHS:
             return await call_next(request)
         if not operations_admission.begin():
@@ -2288,7 +2268,7 @@ def _register_admin_routes(app: FastAPI) -> None:
         q: str | None = None,
         tier: str | None = None,
         limit: int = 200,
-    ):
+    ) -> JSONResponse:
         context = _authorization(request)
         svc = _get_service(request)
         store = svc._store_for(context)
@@ -2318,7 +2298,7 @@ def _register_admin_routes(app: FastAPI) -> None:
         ]})
 
     @app.post("/admin/api/promote", include_in_schema=False)
-    async def admin_promote(request: Request, body: dict):
+    async def admin_promote(request: Request, body: dict[str, Any]) -> JSONResponse:
         context = _authorization(request)
         svc = _get_service(request)
         try:
@@ -2328,7 +2308,7 @@ def _register_admin_routes(app: FastAPI) -> None:
         return JSONResponse(result)
 
     @app.post("/admin/api/share", include_in_schema=False)
-    async def admin_share(request: Request, body: dict):
+    async def admin_share(request: Request, body: dict[str, Any]) -> JSONResponse:
         context = _authorization(request)
         svc = _get_service(request)
         try:
@@ -2338,7 +2318,9 @@ def _register_admin_routes(app: FastAPI) -> None:
         return JSONResponse(result)
 
     @app.get("/admin/api/facts", include_in_schema=False)
-    async def admin_facts(request: Request, as_of: str | None = None, limit: int = 100):
+    async def admin_facts(
+        request: Request, as_of: str | None = None, limit: int = 100
+    ) -> JSONResponse:
         context = _authorization(request)
         svc = _get_service(request)
         facts = svc.list_facts(as_of=as_of, limit=min(limit, 500), authorization=context)

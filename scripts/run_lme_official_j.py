@@ -396,6 +396,30 @@ def session_fulltexts_for_hits(svc, sample, hits: list, cap: int = 6) -> list[st
     return texts
 
 
+def _merge_query_hits(svc, query_text: str, top_k: int, hits: list, seen_ids: set[str]) -> None:
+    for r in svc.query(query_text, top_k=top_k, explain=False).results[:top_k]:
+        if r.func_id not in seen_ids:
+            seen_ids.add(r.func_id)
+            hits.append(r)
+
+
+def _expand_adjacent_turns(
+    hits: list, seen_ids: set[str], unit_text, context_items: list[str]
+) -> None:
+    for r in hits[:TOP_K]:
+        for delta in (-1, 1):
+            parts = r.func_id.rsplit("-s", 1)
+            if len(parts) != 2 or not parts[1].isdigit():
+                continue
+            neighbour_id = f"{parts[0]}-s{int(parts[1]) + delta}"
+            if neighbour_id in seen_ids:
+                continue
+            text = unit_text(neighbour_id)
+            if text is not None:
+                seen_ids.add(neighbour_id)
+                context_items.append(text)
+
+
 def collect_context(svc, proxy: Proxy, question: str) -> tuple[str, list]:
     """Main retrieval + decomposition union + summary-to-session + adjacency.
 
@@ -412,20 +436,14 @@ def collect_context(svc, proxy: Proxy, question: str) -> tuple[str, list]:
     # remaining hard-pool fails are evidence-miss across three autopsies).
     seen_ids = {r.func_id for r in hits}
     for sub_query in proxy.decompose(question):
-        for r in svc.query(sub_query, top_k=8, explain=False).results[:8]:
-            if r.func_id not in seen_ids:
-                seen_ids.add(r.func_id)
-                hits.append(r)
+        _merge_query_hits(svc, sub_query, 8, hits, seen_ids)
     # Pseudo-answer rewriting (PAR): retrieve with a hypothetical answer
     # text as well. Answer phrasing sits closer to evidence phrasing than
     # question phrasing does (DMQR-RAG: PAR was the largest contributor
     # among four rewrite variants, P@5 +14.46% overall).
     if os.environ.get("MEMPLEX_LME_PAR", "1") == "1":
         for pseudo in proxy.pseudo_answer(question):
-            for r in svc.query(pseudo, top_k=8, explain=False).results[:8]:
-                if r.func_id not in seen_ids:
-                    seen_ids.add(r.func_id)
-                    hits.append(r)
+            _merge_query_hits(svc, pseudo, 8, hits, seen_ids)
     # IRCoT gated round-2: conditioned on the round-1 union, ask the LLM
     # what evidence is missing and retrieve once more (IRCoT: retrieval
     # need is sequential-dependent; peak gains up to +21 recall on multi-hop
@@ -434,10 +452,7 @@ def collect_context(svc, proxy: Proxy, question: str) -> tuple[str, list]:
         round1 = "\n".join(r.summary for r in hits[:12])
         followup = proxy.ircot_followup(question, round1)
         if followup:
-            for r in svc.query(followup, top_k=8, explain=False).results[:8]:
-                if r.func_id not in seen_ids:
-                    seen_ids.add(r.func_id)
-                    hits.append(r)
+            _merge_query_hits(svc, followup, 8, hits, seen_ids)
     get = getattr(svc.store, "get", None)
 
     def unit_text(fid: str) -> str | None:
@@ -470,18 +485,7 @@ def collect_context(svc, proxy: Proxy, question: str) -> tuple[str, list]:
     # the multi-session counting fails are evidence-starved, and
     # deeper top-k saturates (0.782 @24 vs 0.790 @40).
     if callable(get):
-        for r in hits[:TOP_K]:
-            for delta in (-1, 1):
-                parts = r.func_id.rsplit("-s", 1)
-                if len(parts) != 2 or not parts[1].isdigit():
-                    continue
-                neighbour_id = f"{parts[0]}-s{int(parts[1]) + delta}"
-                if neighbour_id in seen_ids:
-                    continue
-                text = unit_text(neighbour_id)
-                if text is not None:
-                    seen_ids.add(neighbour_id)
-                    context_items.append(text)
+        _expand_adjacent_turns(hits, seen_ids, unit_text, context_items)
     return "\n".join(f"- {item}" for item in context_items), hits
 
 
@@ -739,9 +743,155 @@ def generate_answer(
     return answer
 
 
-def main() -> int:  # noqa: C901 - benchmark main: pool loops + fail-soft
-    # phases; not in the repo's pinned lint gate, kept under the same
-    # standard via targeted noqa with reason.
+def _build_service(args) -> MemplexService:
+    config = load_config()
+    config.storage.backend = "lite"
+    config.storage.path = str(pathlib.Path(tempfile.mkdtemp(prefix="lme-j-")) / "s.sqlite3")
+    config.llm.query_enhancement = False
+    if args.product_orchestration:
+        # Wire the service's own LLM (anthropic-compatible bigmodel proxy)
+        # so orchestrated retrieval decomposes inside the PRODUCT path.
+        settings = json.loads(
+            pathlib.Path(os.path.expanduser("~/.claude/settings.json")).read_text()
+        )["env"]
+        os.environ["ANTHROPIC_BASE_URL"] = settings["ANTHROPIC_BASE_URL"]
+        config.llm.query_enhancement = True
+        config.llm.provider = "anthropic"
+        config.llm.anthropic_api_key = settings["ANTHROPIC_AUTH_TOKEN"]
+        config.llm.anthropic_model = "glm-5.3"
+        # Thinking-model round-trips need tens of seconds; HyDE would add
+        # another LLM leg per query without helping the parity probe.
+        config.llm.enhancement_timeout_seconds = 90.0
+        config.embedding.hyde_enabled = False
+    svc = MemplexService(config=config)
+    svc.start()
+    return svc
+
+
+def _load_samples_and_done(parser, args, hyp_path):
+    ds = LongMemEvalDataset()
+    samples = ds.load(str(DATASET_PATH))
+    if args.only_type:
+        samples = [
+            s for s in samples
+            if (s.metadata or {}).get("question_type") == args.only_type
+        ]
+    if args.limit:
+        samples = samples[: args.limit]
+    if args.shard_count > 1:
+        if not 0 <= args.shard_index < args.shard_count:
+            parser.error("--shard-index must be within [0, --shard-count)")
+        samples = samples[args.shard_index :: args.shard_count]
+    done: set[str] = set()
+    if hyp_path.exists():
+        for line in hyp_path.read_text().splitlines():
+            if line.strip():
+                record = json.loads(line)
+                # null-label records (e.g. rate-limited judges) retry on
+                # resume; only confirmed labels are skipped.
+                if record["autoeval_label"] is not None:
+                    done.add(record["question_id"])
+    return ds, samples, done
+
+
+def _evaluate_sample(
+    svc, runner, ds, proxy: Proxy, sample, session_summaries, entity_hubs, args
+) -> dict:
+    metadata = sample.metadata or {}
+    qid = metadata.get("question_id") or sample.id
+    question = sample.query
+    gold = (metadata.get("answers") or [""])[0]
+    qtype = metadata.get("question_type", "multi-session")
+    abstention = str(qid).endswith("_abs")
+
+    _clear_store(svc)
+    if os.environ.get("MEMPLEX_LME_SUMMARIES") == "1":
+        runner._seed(svc, build_observations(ds, sample, session_summaries))
+    else:
+        runner._seed(svc, ds.to_memories(sample))
+    if os.environ.get("MEMPLEX_LME_ENTITY_HUBS", "0") == "1":
+        runner._seed(svc, entity_hub_observations(ds, sample, entity_hubs))
+    if args.product_orchestration:
+        context = product_context(svc, question)
+    else:
+        context, hits = collect_context(svc, proxy, question)
+        if counting_intent(question) and os.environ.get("MEMPLEX_LME_COUNT_FULL", "1") == "1":
+            full_sessions = session_fulltexts_for_hits(svc, sample, hits)
+            if full_sessions:
+                context = "- " + "\n- ".join(full_sessions) + "\n" + context
+
+    try:
+        answer = generate_answer(
+            proxy, qtype, question, context, metadata.get("question_date", "unknown")
+        )
+    except QuotaExhaustedError:
+        print(f"{qid}: quota exhausted - aborting for resume", flush=True)
+        raise
+    except Exception as exc:  # noqa: BLE001 - one failed generation must not kill the run
+        print(f"{qid}: generation failed: {exc}", flush=True)
+        answer = ""
+    try:
+        verdict = proxy.complete(
+            judge_prompt(qtype, question, gold, answer, abstention),
+            max_tokens=512,
+            temperature=0.0,
+        )
+        label: bool | None = "yes" in verdict.lower()
+    except QuotaExhaustedError:
+        print(f"{qid}: judge quota exhausted - aborting for resume", flush=True)
+        raise
+    except Exception as exc:  # noqa: BLE001
+        print(f"{qid}: judge failed: {exc}", flush=True)
+        label = None
+        verdict = f"error: {exc}"
+
+    return {
+        "question_id": qid,
+        "question_type": qtype,
+        "abstention": abstention,
+        "question": question,
+        "answer": gold,
+        "hypothesis": answer,
+        "autoeval_label": label,
+        "judge_verdict": verdict.strip()[:64],
+        "retrieved_context": context,
+    }
+
+
+def _write_summary(args, hyp_path: pathlib.Path) -> None:
+    deduped: dict[str, dict] = {}
+    for line in hyp_path.read_text().splitlines():
+        if line.strip():
+            record = json.loads(line)
+            deduped[record["question_id"]] = record
+    records = list(deduped.values())
+    labels = [r["autoeval_label"] for r in records if r["autoeval_label"] is not None]
+    by_type: dict[str, list[int]] = defaultdict(list)
+    for r in records:
+        if r["autoeval_label"] is not None:
+            by_type[r["question_type"]].append(int(r["autoeval_label"]))
+    summary = {
+        "benchmark": "longmemeval_s_official_j",
+        "dataset": "longmemeval_s_cleaned (500)",
+        "judge_model": JUDGE_MODEL,
+        "judge_protocol": "official evaluate_qa.py yes/no prompts, temperature 0",
+        "generation": (
+            f"bge-m3 retrieval top-{TOP_K} + {GENERATION_MODEL} generation "
+            f"({CONTEXT_CHAR_BUDGET}-char context budget, abstention-aware prompt)"
+        ),
+        "samples_judged": len(labels),
+        "samples_total": len(records),
+        "J": round(sum(labels) / len(labels), 4) if labels else None,
+        "by_type": {
+            qtype: {"J": round(sum(v) / len(v), 4), "n": len(v)}
+            for qtype, v in sorted(by_type.items())
+        },
+    }
+    (args.run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2), flush=True)
+
+
+def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument(
@@ -779,178 +929,36 @@ def main() -> int:  # noqa: C901 - benchmark main: pool loops + fail-soft
     entity_hubs = EntityHubs(
         proxy, _PROJECT_ROOT / "benchmarks/results/entity-hubs.json"
     )
-    config = load_config()
-    config.storage.backend = "lite"
-    config.storage.path = str(pathlib.Path(tempfile.mkdtemp(prefix="lme-j-")) / "s.sqlite3")
-    config.llm.query_enhancement = False
-    if args.product_orchestration:
-        # Wire the service's own LLM (anthropic-compatible bigmodel proxy)
-        # so orchestrated retrieval decomposes inside the PRODUCT path.
-        settings = json.loads(
-            pathlib.Path(os.path.expanduser("~/.claude/settings.json")).read_text()
-        )["env"]
-        os.environ["ANTHROPIC_BASE_URL"] = settings["ANTHROPIC_BASE_URL"]
-        config.llm.query_enhancement = True
-        config.llm.provider = "anthropic"
-        config.llm.anthropic_api_key = settings["ANTHROPIC_AUTH_TOKEN"]
-        config.llm.anthropic_model = "glm-5.3"
-        # Thinking-model round-trips need tens of seconds; HyDE would add
-        # another LLM leg per query without helping the parity probe.
-        config.llm.enhancement_timeout_seconds = 90.0
-        config.embedding.hyde_enabled = False
-    svc = MemplexService(config=config)
-    svc.start()
-    ds = LongMemEvalDataset()
-    samples = ds.load(str(DATASET_PATH))
-    if args.only_type:
-        samples = [
-            s for s in samples
-            if (s.metadata or {}).get("question_type") == args.only_type
-        ]
-    if args.limit:
-        samples = samples[: args.limit]
-    if args.shard_count > 1:
-        if not 0 <= args.shard_index < args.shard_count:
-            parser.error("--shard-index must be within [0, --shard-count)")
-        samples = samples[args.shard_index :: args.shard_count]
+    svc = _build_service(args)
+    ds, samples, done = _load_samples_and_done(parser, args, hyp_path)
     runner = LongMemEvalRunner()
-
-    done: set[str] = set()
-    if hyp_path.exists():
-        for line in hyp_path.read_text().splitlines():
-            if line.strip():
-                record = json.loads(line)
-                # null-label records (e.g. rate-limited judges) retry on
-                # resume; only confirmed labels are skipped.
-                if record["autoeval_label"] is not None:
-                    done.add(record["question_id"])
     print(f"dataset={len(samples)} already_done={len(done)}", flush=True)
 
     # Append-log kept open for the whole run: per-record flush is the
     # checkpoint contract, a context manager would add nothing.
     out = open(hyp_path, "a", encoding="utf-8")  # noqa: SIM115
     t0 = time.time()
-    for index, sample in enumerate(samples):
-        metadata = sample.metadata or {}
-        qid = metadata.get("question_id") or sample.id
-        if qid in done:
-            continue
-        question = sample.query
-        gold = (metadata.get("answers") or [""])[0]
-        qtype = metadata.get("question_type", "multi-session")
-        abstention = str(qid).endswith("_abs")
-
-        _clear_store(svc)
-        # Summaries are opt-in (MEMPLEX_LME_SUMMARIES=1): the two-stage
-        # summary probe scored 0.812 vs 0.8195 without them, so the final
-        # config ships the winning decomposition-only shape.
-        if os.environ.get("MEMPLEX_LME_SUMMARIES") == "1":
-            runner._seed(svc, build_observations(ds, sample, session_summaries))
-        else:
-            runner._seed(svc, ds.to_memories(sample))
-        if os.environ.get("MEMPLEX_LME_ENTITY_HUBS", "0") == "1":
-            runner._seed(svc, entity_hub_observations(ds, sample, entity_hubs))
-        if args.product_orchestration:
-            context = product_context(svc, question)
-        else:
-            context, hits = collect_context(svc, proxy, question)
-            if counting_intent(question) and os.environ.get(
-                "MEMPLEX_LME_COUNT_FULL", "1"
-            ) == "1":
-                full_sessions = session_fulltexts_for_hits(svc, sample, hits)
-                if full_sessions:
-                    # Prepend: the budget truncation keeps the front, and
-                    # completeness carriers must survive it.
-                    context = (
-                        "- " + "\n- ".join(full_sessions) + "\n" + context
-                    )
-
-        try:
-            answer = generate_answer(
-                proxy,
-                qtype,
-                question,
-                context,
-                metadata.get("question_date", "unknown"),
+    try:
+        for index, sample in enumerate(samples):
+            metadata = sample.metadata or {}
+            qid = metadata.get("question_id") or sample.id
+            if qid in done:
+                continue
+            record = _evaluate_sample(
+                svc, runner, ds, proxy, sample, session_summaries, entity_hubs, args
             )
-        except QuotaExhaustedError:
-            print(f"{qid}: quota exhausted - aborting for resume", flush=True)
-            raise
-        except Exception as exc:  # noqa: BLE001 - one failed generation must not kill the run
-            print(f"{qid}: generation failed: {exc}", flush=True)
-            answer = ""
-        try:
-            verdict = proxy.complete(
-                judge_prompt(qtype, question, gold, answer, abstention),
-                # glm-5.3 is a thinking model: the official 10-token budget
-                # would be consumed by the thinking block before any text.
-                max_tokens=512,
-                temperature=0.0,
-            )
-            label = "yes" in verdict.lower()
-        except QuotaExhaustedError:
-            print(f"{qid}: judge quota exhausted - aborting for resume", flush=True)
-            raise
-        except Exception as exc:  # noqa: BLE001
-            print(f"{qid}: judge failed: {exc}", flush=True)
-            label = None
-            verdict = f"error: {exc}"
+            out.write(json.dumps(record, ensure_ascii=False) + "\n")
+            out.flush()
+            if (index + 1) % 10 == 0:
+                elapsed = time.time() - t0
+                print(f"{index + 1}/{len(samples)} elapsed={elapsed:.0f}s", flush=True)
+    finally:
+        out.close()
+        session_summaries.close()
+        entity_hubs.close()
+        svc.stop()
 
-        record = {
-            "question_id": qid,
-            "question_type": qtype,
-            "abstention": abstention,
-            "question": question,
-            "answer": gold,
-            "hypothesis": answer,
-            "autoeval_label": label,
-            "judge_verdict": verdict.strip()[:64],
-            "retrieved_context": context,
-        }
-        out.write(json.dumps(record, ensure_ascii=False) + "\n")
-        out.flush()
-        if (index + 1) % 10 == 0:
-            elapsed = time.time() - t0
-            print(f"{index + 1}/{len(samples)} elapsed={elapsed:.0f}s", flush=True)
-
-    out.close()
-    session_summaries.close()
-    entity_hubs.close()
-    svc.stop()
-
-    # ── aggregate (official scoring: mean label + per-type breakdown) ──
-    # Dedupe by question_id keeping the last occurrence so retried
-    # records supersede their null-label first attempts.
-    deduped: dict[str, dict] = {}
-    for line in hyp_path.read_text().splitlines():
-        if line.strip():
-            record = json.loads(line)
-            deduped[record["question_id"]] = record
-    records = list(deduped.values())
-    labels = [r["autoeval_label"] for r in records if r["autoeval_label"] is not None]
-    by_type: dict[str, list[int]] = defaultdict(list)
-    for r in records:
-        if r["autoeval_label"] is not None:
-            by_type[r["question_type"]].append(int(r["autoeval_label"]))
-    summary = {
-        "benchmark": "longmemeval_s_official_j",
-        "dataset": "longmemeval_s_cleaned (500)",
-        "judge_model": JUDGE_MODEL,
-        "judge_protocol": "official evaluate_qa.py yes/no prompts, temperature 0",
-        "generation": (
-            f"bge-m3 retrieval top-{TOP_K} + {GENERATION_MODEL} generation "
-            f"({CONTEXT_CHAR_BUDGET}-char context budget, abstention-aware prompt)"
-        ),
-        "samples_judged": len(labels),
-        "samples_total": len(records),
-        "J": round(sum(labels) / len(labels), 4) if labels else None,
-        "by_type": {
-            qtype: {"J": round(sum(v) / len(v), 4), "n": len(v)}
-            for qtype, v in sorted(by_type.items())
-        },
-    }
-    (args.run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
-    print(json.dumps(summary, indent=2), flush=True)
+    _write_summary(args, hyp_path)
     return 0
 
 

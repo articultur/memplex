@@ -235,9 +235,6 @@ def evaluate() -> int:
         both_miss += (not t_hit) and (not c_hit)
         _ = teacher_order
 
-    gold_n = teacher_top3_gold + ce_top3_gold - both_miss if False else max(
-        teacher_top3_gold, 1
-    )
     print(
         json.dumps(
             {

@@ -301,6 +301,20 @@ class CoreEngine:
     #  Internal: content acquisition
     # ════════════════════════════════════════════════════════════════
 
+    def _extract_pdf_content(
+        self, content: str, extracted_images: list[Any]
+    ) -> str:
+        pdf_full = self.pdf_extractor.extract_full(content)
+        if pdf_full is None:
+            return ""
+        text = "\n\n".join(pdf_full.get("pages", []))
+        for page_images in pdf_full.get("images", []):
+            for img in page_images:
+                if img.get("path"):
+                    img["_tmp"] = True
+                    extracted_images.append(img)
+        return text
+
     def _acquire_content(self, source: SourceDocument) -> tuple[str, list[Any], str]:
         """Route source to the correct handler and return normalized content.
 
@@ -343,15 +357,7 @@ class CoreEngine:
                 return combined_text, extracted_images, "image"
 
             if content_type == "pdf":
-                full = self.pdf_extractor.extract_full(content)
-                if full is None:
-                    return "", extracted_images, "pdf"
-                text = "\n\n".join(full.get("pages", []))
-                for page_images in full.get("images", []):
-                    for img in page_images:
-                        if img.get("path"):
-                            img["_tmp"] = True
-                            extracted_images.append(img)
+                text = self._extract_pdf_content(content, extracted_images)
                 return text, extracted_images, "pdf"
 
             if content_type == "docx":
@@ -377,16 +383,7 @@ class CoreEngine:
                 return combined_text, extracted_images, "image"
 
             if content_type == "pdf":
-                full = self.pdf_extractor.extract_full(content)
-                if full is None:
-                    self.url_handler.cleanup_temp_file(content)
-                    return "", extracted_images, "pdf"
-                text = "\n\n".join(full.get("pages", []))
-                for page_images in full.get("images", []):
-                    for img in page_images:
-                        if img.get("path"):
-                            img["_tmp"] = True
-                            extracted_images.append(img)
+                text = self._extract_pdf_content(content, extracted_images)
                 self.url_handler.cleanup_temp_file(content)
                 return text, extracted_images, "pdf"
 
@@ -421,12 +418,15 @@ class CoreEngine:
         """
         raw = (para.raw_text or "").strip()
         first_sentence = re.split(r"[。.!?！？\n]", raw, maxsplit=1)[0].strip() or raw
+        remainder = raw[len(first_sentence) :].lstrip("。.!?！？ \n\t")
         subject, predicate, obj = "", "states", first_sentence
         for copula in (" is ", " are ", " means ", "是", "指的是", "定义为", "意味着"):
             if copula in first_sentence:
                 head, _, tail = first_sentence.partition(copula)
                 subject, predicate, obj = head.strip(), copula.strip(), tail.strip()
                 break
+        if remainder:
+            obj = f"{obj}. {remainder}" if obj else remainder
         content_hash = hashlib.sha256(raw.encode()).hexdigest()
         name = para.section if para.section else raw[:50]
         now = datetime.now(UTC).isoformat()

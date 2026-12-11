@@ -447,3 +447,52 @@ def test_consolidated_paragraph_demotes_below_plain_rows(tmp_path):
     assert scores["plain"] > scores["stamped"], (
         "the consolidated row must rank below an equal plain row"
     )
+
+
+def test_consolidate_supports_sql_style_store_without_paragraphs_dict(monkeypatch):
+    """Stores exposing list/mark/evict maintenance methods (PG parity) consolidate cleanly."""
+    monkeypatch.setenv("MEMPLEX_CONSOLIDATION", "1")
+    monkeypatch.setenv("MEMPLEX_CONSOLIDATION_MIN_OBSERVATIONS", "3")
+    monkeypatch.setenv("MEMPLEX_CONSOLIDATION_MIN_SPAN_DAYS", "1")
+    monkeypatch.setenv("MEMPLEX_CONSOLIDATION_PARAGRAPH_TTL_DAYS", "30")
+
+    base = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+
+    class _SqlStyleStore:
+        def __init__(self):
+            self.rows = {
+                "p1": _row("p1", "I drink green tea every morning.", base),
+                "p2": _row("p2", "I always drink green tea each morning.", base + timedelta(days=1)),
+                "p3": _row("p3", "I drink green tea in the morning.", base + timedelta(days=3)),
+                "expired": _row("expired", "Old stray note from months ago.", base - timedelta(days=60)),
+            }
+            self.facts = []
+            self.preferences = []
+            self.marked = {}
+            self.evicted = []
+
+        def list_paragraphs(self):
+            return dict(self.rows)
+
+        def add_fact(self, fact):
+            self.facts.append(fact)
+
+        def add_preference(self, pref):
+            self.preferences.append(pref)
+
+        def mark_paragraphs_consolidated(self, mapping):
+            self.marked.update(mapping)
+            return len(mapping)
+
+        def evict_paragraphs(self, paragraph_ids):
+            self.evicted.extend(paragraph_ids)
+            return len(paragraph_ids)
+
+    store = _SqlStyleStore()
+    report = consolidate(store, now=base + timedelta(days=4))
+    assert len(report.promoted) == 1
+    assert report.evicted == ["expired"]
+    assert len(store.facts) + len(store.preferences) == 1
+    assert set(store.marked.keys()) == {"p1", "p2", "p3"}
+    assert set(store.marked.values()) == {report.promoted[0]}
+    assert store.evicted == ["expired"]

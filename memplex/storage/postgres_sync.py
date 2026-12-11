@@ -43,6 +43,14 @@ from memplex.sync_repository import (
 class PostgresSyncRepository(AbstractSyncRepository):
     """Sync repository implemented on top of PostgreSQL durable tables."""
 
+    @staticmethod
+    def _validate_positive_int(value: int, name: str) -> int:
+        if type(value) is not int:
+            raise TypeError(f"{name} must be an int")
+        if value < 1:
+            raise ValueError(f"{name} must be >= 1")
+        return value
+
     def __init__(
         self,
         store: Any,
@@ -56,58 +64,37 @@ class PostgresSyncRepository(AbstractSyncRepository):
         consumer_ttl_seconds: int = 86400,
         retention_min_seconds: int = 86400,
     ) -> None:
-        if type(max_attempts) is not int:
-            raise TypeError("max_attempts must be an int")
-        if max_attempts < 1:
-            raise ValueError("max_attempts must be >= 1")
-        if type(snapshot_ttl_seconds) is not int:
-            raise TypeError("snapshot_ttl_seconds must be an int")
-        if snapshot_ttl_seconds < 1:
-            raise ValueError("snapshot_ttl_seconds must be >= 1")
-        if type(max_snapshot_items) is not int:
-            raise TypeError("max_snapshot_items must be an int")
-        if max_snapshot_items < 1:
-            raise ValueError("max_snapshot_items must be >= 1")
-        if type(max_active_snapshots_per_tenant) is not int:
-            raise TypeError("max_active_snapshots_per_tenant must be an int")
-        if max_active_snapshots_per_tenant < 1:
-            raise ValueError("max_active_snapshots_per_tenant must be >= 1")
-        if type(max_active_snapshots_per_remote) is not int:
-            raise TypeError("max_active_snapshots_per_remote must be an int")
-        if max_active_snapshots_per_remote < 1:
-            raise ValueError("max_active_snapshots_per_remote must be >= 1")
-        if type(snapshot_create_timeout_seconds) is not int:
-            raise TypeError("snapshot_create_timeout_seconds must be an int")
-        if snapshot_create_timeout_seconds < 1:
-            raise ValueError("snapshot_create_timeout_seconds must be >= 1")
-        if type(consumer_ttl_seconds) is not int:
-            raise TypeError("consumer_ttl_seconds must be an int")
-        if consumer_ttl_seconds < 1:
-            raise ValueError("consumer_ttl_seconds must be >= 1")
-        if type(retention_min_seconds) is not int:
-            raise TypeError("retention_min_seconds must be an int")
-        if retention_min_seconds < 1:
-            raise ValueError("retention_min_seconds must be >= 1")
-        if not hasattr(store, "_authorization_context"):
-            raise TypeError("store must expose _authorization_context")
-        if not hasattr(store, "_pool_manager"):
-            raise TypeError("store must expose _pool_manager")
-        if not hasattr(store, "_bind_transaction_scope"):
-            raise TypeError("store must expose _bind_transaction_scope")
+        self._max_attempts = self._validate_positive_int(max_attempts, "max_attempts")
+        self._snapshot_ttl_seconds = self._validate_positive_int(
+            snapshot_ttl_seconds, "snapshot_ttl_seconds"
+        )
+        self._max_snapshot_items = self._validate_positive_int(
+            max_snapshot_items, "max_snapshot_items"
+        )
+        self._max_active_snapshots_per_tenant = self._validate_positive_int(
+            max_active_snapshots_per_tenant, "max_active_snapshots_per_tenant"
+        )
+        self._max_active_snapshots_per_remote = self._validate_positive_int(
+            max_active_snapshots_per_remote, "max_active_snapshots_per_remote"
+        )
+        self._snapshot_create_timeout_seconds = self._validate_positive_int(
+            snapshot_create_timeout_seconds, "snapshot_create_timeout_seconds"
+        )
+        self._consumer_ttl_seconds = self._validate_positive_int(
+            consumer_ttl_seconds, "consumer_ttl_seconds"
+        )
+        self._retention_min_seconds = self._validate_positive_int(
+            retention_min_seconds, "retention_min_seconds"
+        )
+        for attr in ("_authorization_context", "_pool_manager", "_bind_transaction_scope"):
+            if not hasattr(store, attr):
+                raise TypeError(f"store must expose {attr}")
         capture_policy: Any = getattr(store, "_sync_capture_policy", None)
         if type(capture_policy) is not SyncCapturePolicy:
             raise TypeError("store must expose an exact SyncCapturePolicy")
         if capture_policy.mode != "required":
             raise ValueError("PostgreSQL sync repository requires capture mode 'required'")
         self._store = store
-        self._max_attempts = max_attempts
-        self._snapshot_ttl_seconds = snapshot_ttl_seconds
-        self._max_snapshot_items = max_snapshot_items
-        self._max_active_snapshots_per_tenant = max_active_snapshots_per_tenant
-        self._max_active_snapshots_per_remote = max_active_snapshots_per_remote
-        self._snapshot_create_timeout_seconds = snapshot_create_timeout_seconds
-        self._consumer_ttl_seconds = consumer_ttl_seconds
-        self._retention_min_seconds = retention_min_seconds
         self._local_node_id = capture_policy.local_node_id
 
     @property

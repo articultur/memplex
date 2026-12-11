@@ -151,6 +151,29 @@ class ContextAssembly:
     dropped: Mapping[str, int]
     fragments: tuple[ContextFragment, ...] = ()
     evidence_guidance: str = ""
+    budget_omitted: tuple[ContextFragment, ...] = ()
+
+    def outline(self, max_items: int = 20) -> tuple[dict[str, Any], ...]:
+        """Layer-1 progressive-disclosure TOC over accepted/budget-trimmed fragments."""
+        cap = max(0, int(max_items))
+        if cap == 0:
+            return ()
+        entries: list[dict[str, Any]] = []
+        for included, items in ((True, self.fragments), (False, self.budget_omitted)):
+            for item in items:
+                if len(entries) >= cap:
+                    return tuple(entries)
+                entry: dict[str, Any] = {
+                    "id": item.memory_id,
+                    "name": item.name,
+                    "domain": item.domain,
+                    "est_tokens": item.tokens_used,
+                    "included": included,
+                }
+                if item.source_reported_at:
+                    entry["source_reported_at"] = item.source_reported_at
+                entries.append(entry)
+        return tuple(entries)
 
     def for_question(self, query: str, max_tokens: int) -> ContextAssembly:
         """Render source dates and reading guidance within the remaining budget."""
@@ -158,19 +181,23 @@ class ContextAssembly:
             raise ValueError("max_tokens must be non-negative")
         if self.tokens_used > max_tokens:
             kept: list[ContextFragment] = []
+            trimmed: list[ContextFragment] = []
             body = ""
             for fragment in self.fragments:
                 proposed = f"{body}\n\n{fragment.context}" if body else fragment.context
                 if estimate_context_tokens(proposed) <= max_tokens:
                     kept.append(fragment)
                     body = proposed
+                else:
+                    trimmed.append(fragment)
             drops = Counter(self.dropped)
             removed = len(self.fragments) - len(kept)
             if removed:
                 drops["budget"] += removed
             bounded = replace(self, context=body, memory_ids=tuple(f.memory_id for f in kept), fragments=tuple(kept),
                               tokens_used=estimate_context_tokens(body), truncated=self.truncated or bool(removed),
-                              dropped=MappingProxyType(dict(drops)), evidence_guidance="")
+                              dropped=MappingProxyType(dict(drops)), evidence_guidance="",
+                              budget_omitted=(*trimmed, *self.budget_omitted))
             return bounded.for_question(query, max_tokens)
         if not self.fragments:
             return self
@@ -376,6 +403,7 @@ def assemble_context(
     context = ""
     visible: list[str] = []
     fragments: list[ContextFragment] = []
+    omitted_for_budget: list[ContextFragment] = []
     for memory_id in ids:
         fragment, reason = _current_fragment(
             memory_id, nodes.get(memory_id), allow=allow, now=now,
@@ -384,19 +412,22 @@ def assemble_context(
         if fragment is None:
             dropped[reason] += 1
             continue
+        stamp = _reported_at(nodes[memory_id], dates)
+        stamped = replace(fragment, source_reported_at=stamp) if stamp else fragment
         proposed = f"{context}\n\n{fragment.context}" if context else fragment.context
         if estimate_context_tokens(proposed) > max_tokens:
             dropped["budget"] += 1
+            omitted_for_budget.append(stamped)
             continue
         context = proposed
         visible.append(memory_id)
-        stamp = _reported_at(nodes[memory_id], dates)
-        fragments.append(replace(fragment, source_reported_at=stamp) if stamp else fragment)
+        fragments.append(stamped)
     return ContextAssembly(
         context=context, memory_ids=tuple(visible),
         tokens_used=estimate_context_tokens(context),
         truncated=bool(dropped["budget"] or dropped["candidate_limit"]),
         dropped=MappingProxyType(dict(dropped)), fragments=tuple(fragments),
+        budget_omitted=tuple(omitted_for_budget),
     )
 
 

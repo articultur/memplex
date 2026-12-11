@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -833,6 +834,34 @@ def test_expected_target_uses_resolved_identity_not_credentials_or_dsn_spelling(
     assert len(equivalent.cursor_instance.executed) == 1
 
 
+def _invoke_target_aware_operation(runner_module: Any, runner: Any, operation: str, expected_target: Any) -> None:
+    calls = {
+        "plan": lambda: runner.plan(expected_target=expected_target),
+        "status": lambda: runner.status(expected_target=expected_target),
+        "dry_run": lambda: runner.apply(dry_run=True, expected_target=expected_target),
+        "apply": lambda: runner.apply(expected_target=expected_target),
+        "vector_required": lambda: runner.ensure_vector_capability(
+            runner_module.VectorCapabilityRequest(dim=8, policy="required"),
+            "production",
+            expected_target=expected_target,
+        ),
+        "vector_best_effort": lambda: runner.ensure_vector_capability(
+            runner_module.VectorCapabilityRequest(dim=8, policy="best_effort"),
+            "development",
+            expected_target=expected_target,
+        ),
+    }
+    action = calls.get(
+        operation,
+        lambda: runner.ensure_vector_capability(
+            runner_module.VectorCapabilityRequest(dim=0, policy="disabled"),
+            "development",
+            expected_target=expected_target,
+        ),
+    )
+    action()
+
+
 @pytest.mark.parametrize(
     "operation",
     (
@@ -930,32 +959,7 @@ def test_every_target_aware_entry_point_rejects_forged_expected_identity(
     )
 
     with pytest.raises(runner_module.MigrationIntegrityError, match="target identity"):
-        if operation == "plan":
-            runner.plan(expected_target=expected_target)
-        elif operation == "status":
-            runner.status(expected_target=expected_target)
-        elif operation == "dry_run":
-            runner.apply(dry_run=True, expected_target=expected_target)
-        elif operation == "apply":
-            runner.apply(expected_target=expected_target)
-        elif operation == "vector_required":
-            runner.ensure_vector_capability(
-                runner_module.VectorCapabilityRequest(dim=8, policy="required"),
-                "production",
-                expected_target=expected_target,
-            )
-        elif operation == "vector_best_effort":
-            runner.ensure_vector_capability(
-                runner_module.VectorCapabilityRequest(dim=8, policy="best_effort"),
-                "development",
-                expected_target=expected_target,
-            )
-        else:
-            runner.ensure_vector_capability(
-                runner_module.VectorCapabilityRequest(dim=0, policy="disabled"),
-                "development",
-                expected_target=expected_target,
-            )
+        _invoke_target_aware_operation(runner_module, runner, operation, expected_target)
 
     assert len(connection.cursor_instance.executed) == (
         0 if operation == "vector_disabled" else 1

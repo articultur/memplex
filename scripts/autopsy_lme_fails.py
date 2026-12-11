@@ -26,7 +26,6 @@ import time
 
 import httpx
 
-import sys
 RUN = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "benchmarks/results/lme-j500-v3")
 OUT = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else "benchmarks/results/lme-autopsy")
 OUT.mkdir(parents=True, exist_ok=True)

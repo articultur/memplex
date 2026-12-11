@@ -8,8 +8,14 @@ export PLUGIN_ROOT="${PLUGIN_ROOT:-${_PLUGIN_ROOT}}"
 export MEMPLEX_PLUGIN_ROOT="$_PLUGIN_ROOT"
 export CLAUDE_PLUGIN_ROOT="$_PLUGIN_ROOT"
 _IDENTITY_PATH="${_PLUGIN_ROOT}/memplex-agent.json"
-_IDENTITY_PARSER="/usr/bin/python3"
-if [ ! -x "$_IDENTITY_PARSER" ]; then
+_IDENTITY_PARSER=""
+for _candidate in /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+  if [ -x "$_candidate" ] && "$_candidate" -c "" </dev/null >/dev/null 2>&1; then
+    _IDENTITY_PARSER="$_candidate"
+    break
+  fi
+done
+if [ -z "$_IDENTITY_PARSER" ]; then
   echo "memplex: managed launcher cannot validate installation identity; reinstall required" >&2
   exit 1
 fi

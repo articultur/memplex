@@ -178,11 +178,6 @@ def search() -> None:
     print("baseline recall@1:", round(_recall_at_1(entries, baseline), 4))
 
     # Coordinate descent with normalization, exploring multiplicative moves.
-    import itertools
-    import random
-
-    rng = random.Random(17)
-
     def normalized(vec: list[float]) -> list[float]:
         total = sum(vec)
         return [v / total for v in vec]

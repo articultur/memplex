@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from itertools import islice
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from memplex.models import SearchResult
 
@@ -127,10 +127,87 @@ class MultiPathRetriever:
             try:
                 search = getattr(self._wiki_searcher, "search", None)
                 if callable(search):
-                    return list(search(text, top_k))
+                    wiki_hits = list(search(text, top_k))
+                    if wiki_hits:
+                        return wiki_hits
             except Exception as exc:  # noqa: BLE001 - logged degradation path
                 logger.debug("wiki_search: searcher failed, falling back to FTS: %s", exc)
         return self._store.fts_search(text, top_k)
+
+    @staticmethod
+    def _neighbor_summary(neighbor: Any) -> str:
+        """Build neighbor summary, appending first trigger/action cue when richer."""
+        name = str(getattr(neighbor, "name", "") or "")
+        for field_name in ("trigger", "action"):
+            items = getattr(neighbor, field_name, None)
+            if isinstance(items, (list, tuple)) and items:
+                desc = getattr(items[0], "desc", None)
+                if isinstance(desc, str) and desc.strip():
+                    clean = desc.strip()
+                    if clean != name:
+                        return (f"{name}: {clean}" if name else clean)[:240]
+        return name
+
+    @staticmethod
+    def _safe_trust_tier(node: Any) -> int:
+        raw = getattr(node, "trust_tier", 3)
+        if raw is None or isinstance(raw, bool):
+            return 3
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return 3
+
+    @classmethod
+    def _neighbor_search_result(cls, neighbor: Any, pos: int) -> SearchResult:
+        created = neighbor.created_at
+        updated = neighbor.updated_at
+        return SearchResult(
+            func_id=neighbor.id,
+            name=neighbor.name,
+            domain=neighbor.domain or "",
+            relevance_score=round(max(0.25, 0.50 * (0.90 ** pos)), 6),
+            summary=cls._neighbor_summary(neighbor),
+            trust_tier=cls._safe_trust_tier(neighbor),
+            created_at=(
+                datetime.fromisoformat(created)
+                if isinstance(created, str) and created
+                else created
+            ),
+            updated_at=(
+                datetime.fromisoformat(updated)
+                if isinstance(updated, str) and updated
+                else updated
+            ),
+            origin=neighbor.origin_session or "",
+        )
+
+    def _fetch_seed_neighbors(self, seed_id: str, max_hops: int, quota: int) -> list[Any]:
+        """Execute one bounded neighbor fetch for *seed_id*."""
+        try:
+            try:
+                return list(
+                    self._store.get_neighbors(
+                        seed_id,
+                        edge_types=_RELATION_EDGE_TYPES,
+                        max_hops=max_hops,
+                        limit=quota,
+                    )
+                )
+            except TypeError:
+                # A legacy store may omit edge_types, but it must still
+                # accept the hard ``limit``. Never fall back to an
+                # unbounded neighbour read.
+                return list(
+                    self._store.get_neighbors(
+                        seed_id,
+                        max_hops=max_hops,
+                        limit=quota,
+                    )
+                )
+        except Exception as exc:  # noqa: BLE001 - logged degradation path
+            logger.debug("graph_search: get_neighbors failed for %s: %s", seed_id, exc)
+            return []
 
     def graph_search(
         self,
@@ -145,8 +222,9 @@ class MultiPathRetriever:
         2. Divide the remaining budget across bounded neighbour reads of
            at most *max_hops* hops (1 = the historical seed + one-hop
            behaviour; 2 = bounded two-hop expansion under the same
-           budget). Bounded expansion, not generic multi-hop reasoning.
-        3. Filter to relation-type edges.
+           budget), applying rank decay and multi-seed bridge convergence
+           boost across shared neighbors.
+        3. Filter to relation-type edges and prefill neighbor vector cache.
 
         The *query_vector* parameter is retained for call-site
         compatibility; seeds get their own embedding in ``vector_cache``
@@ -184,55 +262,32 @@ class MultiPathRetriever:
             return results[:budget]
         per_seed, remainder = divmod(neighbor_budget, len(unique_seeds))
 
+        neighbor_by_id: dict[str, SearchResult] = {}
+        neighbor_order: dict[str, int] = {}
         for index, seed in enumerate(unique_seeds):
             quota = per_seed + (1 if index < remainder else 0)
             if quota == 0:
                 continue
-            try:
-                try:
-                    neighbors = self._store.get_neighbors(
-                        seed.func_id,
-                        edge_types=_RELATION_EDGE_TYPES,
-                        max_hops=max_hops,
-                        limit=quota,
-                    )
-                except TypeError:
-                    # A legacy store may omit edge_types, but it must still
-                    # accept the hard ``limit``. Never fall back to an
-                    # unbounded neighbour read.
-                    neighbors = self._store.get_neighbors(
-                        seed.func_id,
-                        max_hops=max_hops,
-                        limit=quota,
-                    )
-            except Exception as exc:  # noqa: BLE001 - logged degradation path
-                logger.debug("graph_search: get_neighbors failed for %s: %s", seed.func_id, exc)
-                continue
-            for neighbor in islice(neighbors, quota):
-                if neighbor.id not in seen:
-                    results.append(
-                        SearchResult(
-                            func_id=neighbor.id,
-                            name=neighbor.name,
-                            domain=neighbor.domain or "",
-                            relevance_score=0.5,
-                            summary=neighbor.name,
-                            created_at=(
-                                datetime.fromisoformat(neighbor.created_at)
-                                if isinstance(neighbor.created_at, str) and neighbor.created_at
-                                else neighbor.created_at
-                            ),
-                            updated_at=(
-                                datetime.fromisoformat(neighbor.updated_at)
-                                if isinstance(neighbor.updated_at, str) and neighbor.updated_at
-                                else neighbor.updated_at
-                            ),
-                            origin=neighbor.origin_session or "",
-                        )
-                    )
-                    seen.add(neighbor.id)
+            neighbors = self._fetch_seed_neighbors(seed.func_id, max_hops, quota)
+            seed_seen: set[str] = set()
+            for pos, neighbor in enumerate(islice(neighbors, quota)):
+                nid = neighbor.id
+                if nid in seen or nid in seed_seen:
+                    continue
+                seed_seen.add(nid)
+                if nid in neighbor_by_id:
+                    boosted = min(0.95, neighbor_by_id[nid].relevance_score + 0.15)
+                    neighbor_by_id[nid].relevance_score = round(boosted, 6)
+                else:
+                    neighbor_by_id[nid] = self._neighbor_search_result(neighbor, pos)
+                    neighbor_order[nid] = len(neighbor_order)
 
-        return results[:budget]
+        ordered_neighbors = sorted(
+            neighbor_by_id.values(),
+            key=lambda r: (-r.relevance_score, neighbor_order[r.func_id]),
+        )
+        self._prefill_result_vectors(ordered_neighbors)
+        return (results + ordered_neighbors)[:budget]
 
     # ── Post-retrieval helpers ───────────────────────────────────────
 

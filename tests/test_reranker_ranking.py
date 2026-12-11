@@ -83,8 +83,6 @@ def test_higher_confidence_ranks_above_lower():
 
 
 def test_missing_confidence_is_neutral_not_punitive():
-    now = datetime.now(UTC)
-    store = _Store({"absent": _Node(access_count=0), "explicit": _Node(confidence=1.0)})
     assert Reranker._confidence_score(None) == 0.5
     assert Reranker._confidence_score(_Node(confidence=7.0)) == 1.0  # clamped
     assert Reranker._confidence_score(_Node(confidence=-3.0)) == 0.0

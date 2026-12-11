@@ -292,3 +292,94 @@ def test_cross_encoder_rescores_and_updates_relevance():
     assert [x.func_id for x in out] == ["high", "low"]
     assert out[0].relevance_score == 2.0
     assert out[1].relevance_score == 0.5
+
+
+def test_recency_falls_back_to_hydrated_node_updated_at_when_result_omits_timestamp():
+    now = datetime.now(UTC)
+    old_node = SimpleNamespace(updated_at=now - timedelta(days=90), access_count=0, last_accessed=None)
+    fresh_node = SimpleNamespace(updated_at=now - timedelta(days=1), access_count=0, last_accessed=None)
+
+    class _Store:
+        def get_many(self, ids):
+            mapping = {"old": old_node, "fresh": fresh_node}
+            return {fid: mapping[fid] for fid in ids if fid in mapping}
+
+        def get(self, fid):
+            return None
+
+    old_sr = _sr("old", score=0.5, updated_at=None)
+    fresh_sr = _sr("fresh", score=0.5, updated_at=None)
+
+    r = Reranker(_FakeEmbedder(), weights=_weights(recency_decay=1.0), storage=_Store())
+    ranked = r.rerank("q", [old_sr, fresh_sr])
+    assert [item.func_id for item in ranked] == ["fresh", "old"]
+
+    # Tie-breaker also uses hydrated node updated_at when score weights match.
+    r_tie = Reranker(_FakeEmbedder(), weights=_weights(raw_relevance=1.0), storage=_Store())
+    tied = r_tie.rerank("q", [old_sr, fresh_sr])
+    assert [item.func_id for item in tied] == ["fresh", "old"]
+
+
+def test_procedural_query_boosts_runbook_and_bugfix_over_generic_notes():
+    from memplex.models import Preference
+
+    pref_sr = _sr("pref", score=0.6, summary="User likes espresso", source_type=SourceType.WIKI)
+    runbook_sr = _sr(
+        "runbook",
+        score=0.55,
+        summary="1. Drain connections\n2. Restart worker",
+        source_type=SourceType.WIKI,
+    )
+    bugfix_sr = _sr("bugfix", score=0.55, summary="Patched connection pool", source_type=SourceType.WIKI)
+    zero_sr = _sr("zero", score=0.0, summary="Workaround: retry", source_type=SourceType.CODE)
+
+    pref_node = Preference(id="pref", aspect="coffee", preference="espresso")
+    runbook_node = SimpleNamespace(action=[SimpleNamespace(desc="Drain and restart")], access_count=0, last_accessed=None)
+    bugfix_node = SimpleNamespace(obs_type="bugfix", access_count=0, last_accessed=None)
+
+    class _ProcStore:
+        def get_many(self, ids):
+            mapping = {"pref": pref_node, "runbook": runbook_node, "bugfix": bugfix_node}
+            return {fid: mapping[fid] for fid in ids if fid in mapping}
+
+        def get(self, fid):
+            return None
+
+    reranker = Reranker(_FakeEmbedder(), weights=_weights(raw_relevance=1.0), storage=_ProcStore())
+    proc_ranked = reranker.rerank("How to fix pool timeout error?", [pref_sr, runbook_sr, bugfix_sr, zero_sr])
+    assert [x.func_id for x in proc_ranked[:2]] == ["runbook", "bugfix"]
+    assert proc_ranked[-1].func_id == "zero"
+
+    # Non-procedural query leaves ranking untouched.
+    fact_ranked = reranker.rerank("What coffee do I like?", [pref_sr, runbook_sr])
+    assert [x.func_id for x in fact_ranked] == ["pref", "runbook"]
+
+
+def test_preference_and_user_turn_boosts_are_relevance_scaled():
+    from memplex.models import Preference
+
+    high_rel = _sr("high", score=0.9, summary="assistant: Sony camera flash guide")
+    low_pref = _sr("low_pref", score=0.1, summary="user: I love quinoa bowls")
+    mid_pref = _sr("mid_pref", score=0.58, summary="user: I prefer Sony E-mount lenses")
+    mid_other = _sr("mid_other", score=0.60, summary="assistant: generic lens info")
+
+    pref_node = Preference(id="mid_pref", aspect="lens", preference="Sony E-mount")
+
+    class _PrefStore:
+        def read_context_nodes(self, ids):
+            return {"mid_pref": pref_node} if "mid_pref" in ids else {}
+
+    reranker = Reranker(_FakeEmbedder(), weights=_weights(raw_relevance=1.0), storage=_PrefStore())
+    # Low-relevance preference noise must NEVER outrank a high-relevance hit.
+    ranked_noise = reranker.rerank(
+        "Can you suggest accessories for my photography setup?",
+        [low_pref, high_rel],
+    )
+    assert ranked_noise[0].func_id == "high"
+
+    # Among similarly relevant candidates, preference + user turn wins cleanly.
+    ranked_close = reranker.rerank(
+        "Can you suggest accessories for my photography setup?",
+        [mid_other, mid_pref],
+    )
+    assert ranked_close[0].func_id == "mid_pref"

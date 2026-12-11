@@ -57,6 +57,7 @@ from gap_forensics import (
 )
 
 from memplex.config import MemplexConfig
+from memplex.retrieval.session_evidence import _source_group
 from memplex.service import MemplexService
 from memplex.storage.lite.search_index import local_bm25_search
 
@@ -80,17 +81,23 @@ def _load_pool() -> list[dict]:
 
 
 def _sid_of_paragraph(svc: MemplexService, sids: list[str]) -> dict[str, str]:
-    """Single O(paragraphs) pass: row ids -> seeded session ids."""
-    mapping: dict[str, str] = {}
+    """Single O(paragraphs) pass: map every paragraph row via source_group -> sid."""
     wanted = set(sids)
-    for row in svc.store._paragraphs.values():
+    grp_to_sid: dict[str, str] = {}
+    rows = list(svc.store._paragraphs.values())
+    for row in rows:
         text = row.get("raw_text", "")
         if not text.startswith("["):
             continue
         sid = text[1:].split(" @", 1)[0]
-        if sid in wanted:
-            mapping[row["id"]] = sid
-    return mapping
+        grp = _source_group(row)
+        if sid in wanted and grp:
+            grp_to_sid[grp] = sid
+    return {
+        row["id"]: grp_to_sid[grp]
+        for row in rows
+        if (grp := _source_group(row)) in grp_to_sid
+    }
 
 
 def _covered_by_results(

@@ -227,7 +227,7 @@ def score_answer(question: dict, answer: str) -> bool:
                 "false" if re.search(r"false", answer_norm) else ""
             )
             return verdict == gold_norm
-        m = re.search(r"\b([A-E])\b", ans.upper())
+        m = re.search(r"\b([A-Z])\b", ans.upper())
         return bool(m) and m.group(1) == gold.strip().upper()
     if spec.startswith("llm_"):
         return llm_judge(question, gold, ans)

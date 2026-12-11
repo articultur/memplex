@@ -631,7 +631,6 @@ def test_calibration_search_recovers_dominant_dimension(tmp_path: Path) -> None:
     ]
     record_file = tmp_path / "features.json"
     record_file.write_text(json.dumps(fixture), encoding="utf-8")
-    monkeypatch_target = "os.environ"
     import os
 
     old = os.environ.get("CALIBRATION_RECORD")

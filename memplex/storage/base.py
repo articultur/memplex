@@ -8,7 +8,7 @@ implements this interface.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from memplex.models import (
@@ -148,6 +148,18 @@ class MemoryStore(ABC):
     def delete_observation(self, observation_id: str) -> None:
         """OPTIONAL: delete an Observation by ID. Default is a no-op."""
         return
+
+    def list_paragraphs(self, limit: int = 5000) -> dict[str, dict[str, Any]]:
+        """OPTIONAL: return bounded visible raw-paragraph rows keyed by ID."""
+        return {}
+
+    def mark_paragraphs_consolidated(self, mapping: Mapping[str, str]) -> int:
+        """OPTIONAL: stamp consolidated_into=<node_id> on durable paragraphs."""
+        return 0
+
+    def evict_paragraphs(self, paragraph_ids: Sequence[str]) -> int:
+        """OPTIONAL: remove expired unconsolidated paragraphs by ID."""
+        return 0
 
     @abstractmethod
     def increment_access(self, func_id: str) -> None:

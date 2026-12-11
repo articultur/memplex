@@ -2065,3 +2065,23 @@ class TestPluginConfig:
             assert content.startswith("---"), f"{skill_name} missing YAML frontmatter"
             assert "name:" in content
             assert "description:" in content
+
+    def test_hook_runner_canonical_and_plugin_mirror_are_byte_identical(self):
+        canonical = (PROJECT_ROOT / "memplex" / "_plugin" / "scripts" / "hook-runner.py").read_bytes()
+        mirror = (PROJECT_ROOT / "plugin" / "scripts" / "hook-runner.py").read_bytes()
+        assert canonical == mirror
+
+    def test_launchers_probe_trusted_system_python_paths_without_path_lookup(self):
+        for name in ("mcp-server.sh", "claude-hook.sh", "codex-plugin.sh"):
+            source = (PROJECT_ROOT / "plugin" / "scripts" / name).read_bytes()
+            packaged = (PROJECT_ROOT / "memplex" / "_plugin" / "scripts" / name).read_bytes()
+            assert source == packaged, f"mirror drifted: {name}"
+            text = source.decode("utf-8")
+            assert "command -v python3" not in text
+            for candidate in (
+                "/usr/bin/python3",
+                "/opt/homebrew/bin/python3",
+                "/usr/local/bin/python3",
+            ):
+                assert candidate in text
+            assert "</dev/null" in text

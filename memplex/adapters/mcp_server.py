@@ -36,6 +36,7 @@ from typing import Any, ClassVar, Optional
 from memplex.adapters._shared import (
     MAX_MODEL_COLLECTION_RESULTS,
     MAX_MODEL_SCAN_ITEMS,
+    MAX_MODEL_SEARCH_CANDIDATES,
     MAX_MODEL_SEARCH_RESULTS,
     MAX_MODEL_TOKEN_BUDGET,
 )
@@ -88,6 +89,12 @@ _TOOL_DEFINITIONS = [
                     "description": "Include retrieval-stage explanation and safety/filter trace.",
                     "default": False,
                 },
+                "detail": {
+                    "type": "string",
+                    "enum": ["full", "index"],
+                    "description": "Response detail level: 'full' (default, wrapped bodies) or 'index' (compact Layer-1 metadata without full bodies for progressive disclosure)",
+                    "default": "full",
+                },
             },
             "required": ["query"],
         },
@@ -116,7 +123,7 @@ _TOOL_DEFINITIONS = [
     },
     {
         "name": "memory_get",
-        "description": "Retrieve full details for a specific memory (~500-1000 tokens; response includes an est_tokens field). Use AFTER memory_search to get details only for filtered IDs.",
+        "description": "Retrieve full details for one or more memories (~500-1000 tokens each; response includes an est_tokens field). Use AFTER memory_search to fetch details only for filtered IDs.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -124,8 +131,20 @@ _TOOL_DEFINITIONS = [
                     "type": "string",
                     "description": "Memory ID from search results",
                 },
+                "memory_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_MODEL_SEARCH_CANDIDATES,
+                    "description": "Batch of memory IDs from search results to resolve in one call",
+                },
+                "max_tokens": {
+                    "type": "integer",
+                    "description": "Maximum response token budget when reading a batch via memory_ids (default 32000)",
+                    "minimum": 1,
+                    "maximum": MAX_MODEL_TOKEN_BUDGET,
+                    "default": MAX_MODEL_TOKEN_BUDGET,
+                },
             },
-            "required": ["memory_id"],
         },
     },
     {
@@ -400,6 +419,10 @@ class _UnknownToolError(ValueError):
     """Raised when ``tools/call`` names a tool that is not registered."""
 
 
+class _InvalidParamsError(ValueError):
+    """Raised when ``tools/call`` supplies invalid parameter values."""
+
+
 class MCPServer:
     """MCP Server for Memplex, communicating over stdio JSON-RPC.
 
@@ -534,8 +557,8 @@ class MCPServer:
 
             return self._make_result(result, req_id)
 
-        except _UnknownToolError as exc:
-            # Unknown tool name -> Invalid params (JSON-RPC -32602).
+        except (_UnknownToolError, _InvalidParamsError) as exc:
+            # Unknown tool name or invalid parameter value -> Invalid params (-32602).
             logger.error("Error handling %s: %s", method, exc)
             return self._make_error(-32602, str(exc), req_id)
         except Exception as exc:  # noqa: BLE001 - logged degradation path
@@ -547,12 +570,30 @@ class MCPServer:
 
     def _tool_memory_search(self, args: dict) -> dict:
         """Search memories."""
+        detail = args.get("detail", "full")
+        if detail not in {"full", "index"}:
+            raise _InvalidParamsError("detail must be 'full' or 'index'")
         result = self._agent_runtime(args).search_memories(
             args["query"],
             top_k=args.get("top_k", 10),
             max_tokens=args.get("max_tokens", 4000),
             explain=args.get("explain", False),
         )
+        entries: list[dict[str, Any]] = []
+        for r in result.results:
+            item: dict[str, Any] = {
+                "id": r.func_id,
+                "name": r.name,
+                "relevance": round(r.relevance_score, 4),
+                **({"summary": r.summary} if detail != "index" else {}),
+                "domain": r.domain,
+                # This is the complete accepted current fragment,
+                # including its protective memory wrapper.
+                "est_tokens": r.token_estimate or _estimate_tokens(r.summary),
+            }
+            if r.source_reported_at:
+                item["source_reported_at"] = r.source_reported_at
+            entries.append(item)
         payload = {
             "total": len(result.results),
             "scope": result.scope.value if hasattr(result.scope, "value") else str(result.scope),
@@ -563,20 +604,8 @@ class MCPServer:
             "token_budget_scope": "wrapped_memory_fragments_only",
             "max_tokens": result.max_tokens,
             "truncated": result.truncated,
-            "results": [
-                {
-                    "id": r.func_id,
-                    "name": r.name,
-                    "relevance": round(r.relevance_score, 4),
-                    "summary": r.summary,
-                    "domain": r.domain,
-                    # This is the complete accepted current fragment,
-                    # including its protective memory wrapper.
-                    "est_tokens": r.token_estimate or _estimate_tokens(r.summary),
-                    **({"source_reported_at": r.source_reported_at} if r.source_reported_at else {}),
-                }
-                for r in result.results
-            ],
+            **({"detail": "index"} if detail == "index" else {}),
+            "results": entries,
         }
         if args.get("explain", False):
             payload["explanation"] = result.explanation
@@ -621,8 +650,13 @@ class MCPServer:
         return accepted
 
     def _tool_memory_get(self, args: dict) -> dict:
-        """Get a memory by ID."""
-        nodes = self._resolve_model_nodes([args["memory_id"]], self._agent_runtime(args))
+        """Get one memory by ID or a budgeted batch by IDs."""
+        if args.get("memory_ids") is not None:
+            return self._tool_memory_get_batch(args)
+        memory_id = args.get("memory_id")
+        if not isinstance(memory_id, str) or not memory_id:
+            return {"error": "memory_id or memory_ids is required"}
+        nodes = self._resolve_model_nodes([memory_id], self._agent_runtime(args))
         func = nodes[0] if nodes else None
         if func is None or (isinstance(func, Fact) and not is_valid_at(func)):
             return {"error": "Memory not found"}
@@ -633,6 +667,61 @@ class MCPServer:
             json.dumps(payload, default=str, ensure_ascii=False)
         )
         return payload
+
+    def _tool_memory_get_batch(self, args: dict) -> dict[str, Any]:
+        """Resolve multiple memory IDs in one batched read within max_tokens."""
+        raw_ids = args.get("memory_ids")
+        if not isinstance(raw_ids, list) or not all(isinstance(mid, str) for mid in raw_ids):
+            return {"error": "memory_ids must be a list of strings"}
+        raw_budget = args.get("max_tokens", MAX_MODEL_TOKEN_BUDGET)
+        try:
+            max_tokens = min(MAX_MODEL_TOKEN_BUDGET, max(1, int(raw_budget)))
+        except (TypeError, ValueError):
+            return {"error": "max_tokens must be a positive integer"}
+
+        runtime = self._agent_runtime(args)
+        unique_all = list(dict.fromkeys(raw_ids))
+        truncated = len(unique_all) > MAX_MODEL_SEARCH_CANDIDATES
+        unique_ids = unique_all[:MAX_MODEL_SEARCH_CANDIDATES]
+        if not unique_ids:
+            return {
+                "memories": [],
+                "missing": [],
+                "tokens_used": 0,
+                "max_tokens": max_tokens,
+                "truncated": False,
+            }
+
+        nodes = self._resolve_model_nodes(unique_ids, runtime)
+        by_id = {
+            getattr(node, "id", None): node
+            for node in nodes
+            if getattr(node, "id", None) is not None
+            and not (isinstance(node, Fact) and not is_valid_at(node))
+        }
+        memories: list[dict[str, Any]] = []
+        missing: list[str] = []
+        tokens_used = 0
+        for mid in unique_ids:
+            node = by_id.get(mid)
+            if node is None:
+                missing.append(mid)
+                continue
+            payload = _dataclass_to_dict(node)
+            est_tokens = _estimate_tokens(json.dumps(payload, default=str, ensure_ascii=False))
+            payload["est_tokens"] = est_tokens
+            if tokens_used + est_tokens > max_tokens:
+                truncated = True
+                continue
+            memories.append(payload)
+            tokens_used += est_tokens
+        return {
+            "memories": memories,
+            "missing": missing,
+            "tokens_used": tokens_used,
+            "max_tokens": max_tokens,
+            "truncated": truncated,
+        }
 
     def _tool_memory_update(self, args: dict) -> dict:
         """Update a memory field."""

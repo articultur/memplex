@@ -624,7 +624,7 @@ class TestMemoryFeedbackTimezone:
         assert fb.timestamp == aware.replace(tzinfo=None)
 
     def test_naive_timestamp_unchanged(self):
-        naive = datetime(2026, 1, 1, 12, 0, 0)  # noqa: DTZ001 - deliberately naive input
+        naive = datetime(2026, 1, 1, 12, 0, 0)  # deliberately naive input
         fb = MemoryFeedback(
             memory_id="m1",
             field_role="trigger",

@@ -152,9 +152,9 @@ def _ensure_memplex_importable() -> None:
     # Try to find the project root (parent of plugin directory)
     plugin_root = _find_plugin_root()
     if plugin_root:
-        project_root = plugin_root.parent.parent
-        if str(project_root) not in sys.path:
-            sys.path.insert(0, str(project_root))
+        resolved_root = plugin_root.parent.parent
+        if str(resolved_root) not in sys.path:
+            sys.path.insert(0, str(resolved_root))
 
 
 def _init_service():

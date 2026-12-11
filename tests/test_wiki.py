@@ -793,3 +793,20 @@ def test_compile_all_excludes_community_pages_when_disabled(tmp_path):
     )
     pages = compiler.compile_all()
     assert not any(p.page_id.startswith("community_") for p in pages)
+
+
+def test_dual_index_vector_search_uses_embed_query_without_drifting_tfidf(tmp_path):
+    from memplex.retrieval.embedding import EmbeddingService
+
+    svc = EmbeddingService(model="default")
+    idx = DualIndexSearch(wiki_dir=tmp_path, embedding_service=svc, vector_threshold=0.0)
+    idx.add_page(_page("p1", "authentication token rotation policy"))
+
+    doc_count_before = svc._embedder._doc_count
+    vocab_before = dict(svc._embedder._vocab)
+
+    idx._vector_search("completelyunseenquerytokenxyz authentication")
+
+    assert svc._embedder._doc_count == doc_count_before
+    assert svc._embedder._vocab == vocab_before
+    assert "completelyunseenquerytokenxyz" not in svc._embedder._vocab

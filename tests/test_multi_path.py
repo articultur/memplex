@@ -522,6 +522,17 @@ def test_wiki_search_falls_back_to_fts_when_searcher_raises():
     assert store.fts_calls == 1
 
 
+def test_wiki_search_falls_back_to_fts_when_searcher_returns_empty():
+    """An uncompiled/empty wiki index must fall back to store FTS rather than
+    returning empty results for SYNTHESIS-scoped queries."""
+    searcher = _StubWikiSearcher(hits=[])
+    store = _StubStore(fts_hits=[_sr("fts_fallback")])
+    r = MultiPathRetriever(store, wiki_searcher=searcher).wiki_search("design", top_k=3)
+    assert [x.func_id for x in r] == ["fts_fallback"]
+    assert searcher.calls == [("design", 3)]
+    assert store.fts_calls == 1
+
+
 def test_wiki_search_without_searcher_keeps_fts_passthrough():
     """Default behaviour unchanged: no wiki_searcher -> store.fts_search."""
     store = _StubStore(fts_hits=[_sr("w1")])
@@ -613,3 +624,38 @@ def test_graph_search_default_stays_one_hop():
     r = MultiPathRetriever(store).graph_search("q", top_k=10)
     assert {x.func_id for x in r} == {"seed", "hub"}
     assert store.seen_hops == [1]
+
+
+def test_graph_search_bridge_convergence_boosts_and_orders_shared_neighbors():
+    seed1 = _sr("seed1", 0.9)
+    seed2 = _sr("seed2", 0.8)
+    bridge = _node("bridge")
+    only1 = _node("only1")
+    only2 = _node("only2")
+    store = _StubStore(
+        vector_hits=[seed1, seed2],
+        neighbors_by_id={
+            "seed1": [only1, bridge],
+            "seed2": [bridge, only2],
+        },
+    )
+    hits = MultiPathRetriever(store).graph_search("q", top_k=8)
+    by_id = {h.func_id: h for h in hits}
+    assert by_id["bridge"].relevance_score > by_id["only1"].relevance_score
+    assert by_id["bridge"].relevance_score > by_id["only2"].relevance_score
+    assert hits.index(by_id["bridge"]) < hits.index(by_id["only1"])
+
+
+def test_graph_search_enriches_neighbor_summary_and_prefills_vectors():
+    seed = _sr("seed", 0.8, name="seed name")
+    rich = _node("rich", name="restart_nginx")
+    rich.action = [SimpleNamespace(desc="Run systemctl reload nginx and verify health")]
+    embedder = _StubEmbeddingService()
+    store = _StubStore(
+        vector_hits=[seed],
+        neighbors_by_id={"seed": [rich]},
+    )
+    hits = MultiPathRetriever(store, embedding_service=embedder).graph_search("q", top_k=4)
+    rich_hit = next(h for h in hits if h.func_id == "rich")
+    assert "systemctl reload nginx" in rich_hit.summary
+    assert rich_hit.vector_cache == embedder.embed_query(rich_hit.summary)

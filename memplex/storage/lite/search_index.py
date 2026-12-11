@@ -2,41 +2,53 @@
 
 from __future__ import annotations
 
-import math
 import os
 import re
 import sqlite3
-from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
-from datetime import datetime
+from collections.abc import Callable
 from hashlib import sha1
 from pathlib import Path
-from typing import TypeVar
+from typing import Any
 
-from memplex.auth import LOCAL_DEVELOPMENT_SUBJECT_ID
-from memplex.models import Function, SearchResult, SourceType
+from memplex.models import Function
+from memplex.retrieval.bm25 import (
+    _BM25_B,
+    _BM25_K1,
+    _IDENTIFIER_PARTS,
+    _TOKEN_RE,
+    _character_ngrams,
+    _filter_query_terms,
+    _recency_tiebreak,
+    _tokenize_search_text,
+    local_bm25_search,
+)
 from memplex.retrieval.session_evidence import (
-    asks_about_user,
-    collection_subject,
-    conversation_subject,
-    has_dialogue_texts,
-    needs_source_dates,
-    quantity_report_weight,
-    report_date_reference,
-    requested_quantity,
-    starts_with_user_turn,
+    _source_group,
+    has_dialogue,
+    rank_session_passages,
 )
 
-_TOKEN_RE = re.compile(r"[a-z0-9_./:-]+|[\u4e00-\u9fff]+", re.IGNORECASE)
-_IDENTIFIER_PARTS = re.compile(r"[_\-./:]+")
-_BM25_K1 = 1.5
-_BM25_B = 0.75
+__all__ = [
+    "_BM25_B",
+    "_BM25_K1",
+    "_IDENTIFIER_PARTS",
+    "_TOKEN_RE",
+    "SQLiteFTSIndex",
+    "_character_ngrams",
+    "_fts_field_weights",
+    "_recency_tiebreak",
+    "_source_group",
+    "_tokenize_search_text",
+    "has_dialogue",
+    "local_bm25_search",
+    "rank_session_passages",
+]
+
 _MAX_SQLITE_QUERY_TERMS = 64
+_MAX_TRIGRAM_INDEX_CHARS = 1024
 # bm25() ranks differing by less than this are treated as tied, so identical
 # documents share one positional weight instead of decaying by row order.
 _BM25_TIE_EPSILON = 1e-9
-_Key = TypeVar("_Key")
-_Document = TypeVar("_Document")
 
 
 def _fts_field_weights() -> tuple[float, float, float] | None:
@@ -55,36 +67,10 @@ def _fts_field_weights() -> tuple[float, float, float] | None:
     return (parts[0], parts[1], parts[2])
 
 
-def _tokenize_search_text(text: str) -> list[str]:
-    """Tokenize text for local BM25 search without external dependencies."""
-    tokens: list[str] = []
-    for match in _TOKEN_RE.finditer(text.lower()):
-        part = match.group(0)
-        tokens.append(part)
-
-        # The two token patterns are disjoint. A CJK match contains only
-        # ideographs, so its first character identifies the whole run.
-        if "\u4e00" <= part[0] <= "\u9fff":
-            tokens.extend(part)
-            for size in (2, 3):
-                tokens.extend(part[i : i + size] for i in range(len(part) - size + 1))
-        elif not part.isalnum():
-            tokens.extend(piece for piece in _IDENTIFIER_PARTS.split(part) if piece)
-
-    return tokens
-
-
-def _character_ngrams(text: str, size: int = 3) -> set[str]:
-    """Return compact character n-grams for fuzzy local matching."""
-    normalized = re.sub(r"\s+", "", text.lower())
-    if len(normalized) < size:
-        return {normalized} if normalized else set()
-    return {normalized[i : i + size] for i in range(len(normalized) - size + 1)}
-
-
 def _encoded_trigram_tokens(text: str) -> list[str]:
-    """Encode fuzzy trigrams as FTS-safe ASCII tokens."""
-    return ["tri" + gram.encode("utf-8").hex() for gram in sorted(_character_ngrams(text)) if gram]
+    """Encode fuzzy trigrams as FTS-safe ASCII tokens (bounded for huge docs)."""
+    bounded = text[:_MAX_TRIGRAM_INDEX_CHARS]
+    return ["tri" + gram.encode("utf-8").hex() for gram in sorted(_character_ngrams(bounded)) if gram]
 
 
 def _sqlite_match_query(tokens: list[str]) -> str:
@@ -96,19 +82,6 @@ def _sqlite_match_query(tokens: list[str]) -> str:
     return " OR ".join(quoted)
 
 
-def _recency_tiebreak(value: object) -> str:
-    """Normalise an ``updated_at`` value for descending tie-break sorting.
-
-    ISO-8601 strings sort chronologically; datetimes are converted to ISO
-    first. Missing values sort as the oldest.
-    """
-    if value is None:
-        return ""
-    if isinstance(value, datetime):
-        return value.isoformat()
-    return str(value)
-
-
 class SQLiteFTSIndex:
     """SQLite FTS5 sidecar index for LiteMemoryStore search."""
 
@@ -117,48 +90,71 @@ class SQLiteFTSIndex:
         path: Path,
         functions: dict[str, Function],
         text_factory: Callable[[Function], str],
+        *,
+        facts: dict[str, Any] | None = None,
+        preferences: dict[str, Any] | None = None,
+        typed_text_factory: Callable[[Any], str] | None = None,
+        generation_provider: Callable[[], tuple[Any, ...]] | None = None,
     ) -> None:
         self._path = path
         self._functions = functions
         self._text_factory = text_factory
+        self._facts: dict[str, Any] = facts if facts is not None else {}
+        self._preferences: dict[str, Any] = preferences if preferences is not None else {}
+        self._typed_text_factory = typed_text_factory
+        self._generation_provider = generation_provider
         self._signature: tuple | None = None
+        self._typed_signature: tuple | None = None
+        self._cached_generation: tuple[Any, ...] | None = None
+        self._typed_cached_generation: tuple[Any, ...] | None = None
+        self._cached_file_stat: tuple[int, int] | None = None
+        self._typed_cached_file_stat: tuple[int, int] | None = None
         # Per-func signatures from the last index build. Empty until the
         # first build; used by _ensure_index to upsert/delete only changed
         # rows instead of rebuilding the whole FTS5 table on every write.
         self._indexed_sigs: dict = {}
+        self._typed_indexed_sigs: dict = {}
         self._disabled = False
 
     def search(self, text: str, top_k: int) -> list[tuple[str, float]]:
         """Return ``(func_id, score)`` matches from FTS5 BM25 plus trigrams."""
-        query_terms = _tokenize_search_text(text)
-        trigram_terms = _encoded_trigram_tokens(text)
+        query_terms = _filter_query_terms(_tokenize_search_text(text))
+        trigram_terms = _encoded_trigram_tokens(" ".join(query_terms))
         if not query_terms and not trigram_terms:
             return []
 
-        conn = self._ensure_index()
-        if conn is None:
-            return []
-
-        try:
-            scores: dict[str, float] = {}
-            limit = max(top_k * 4, top_k)
-            self._score_match_query(
-                conn=conn,
-                table="memplex_fts",
-                tokens=query_terms,
-                weight=2.0,
-                limit=limit,
-                scores=scores,
-                field_weights=_fts_field_weights(),
-            )
-            self._score_match_query(
-                conn=conn,
-                table="memplex_trigram",
-                tokens=trigram_terms,
-                weight=0.75,
-                limit=limit,
-                scores=scores,
-            )
+        for attempt in range(2):
+            conn = self._ensure_index()
+            if conn is None:
+                return []
+            try:
+                scores: dict[str, float] = {}
+                limit = max(top_k * 4, top_k)
+                self._score_match_query(
+                    conn=conn,
+                    table="memplex_fts",
+                    tokens=query_terms,
+                    weight=2.0,
+                    limit=limit,
+                    scores=scores,
+                    field_weights=_fts_field_weights(),
+                )
+                self._score_match_query(
+                    conn=conn,
+                    table="memplex_trigram",
+                    tokens=trigram_terms,
+                    weight=0.75,
+                    limit=limit,
+                    scores=scores,
+                )
+            except sqlite3.DatabaseError:
+                conn.close()
+                if attempt == 0:
+                    self._reset_corrupt_sidecar()
+                    continue
+                raise
+            finally:
+                conn.close()
 
             query_lower = text.lower()
             if query_lower:
@@ -174,8 +170,67 @@ class SQLiteFTSIndex:
                 return (item[1], _recency_tiebreak(getattr(func, "updated_at", None)))
 
             return sorted(scores.items(), key=_sort_key, reverse=True)[:top_k]
-        finally:
-            conn.close()
+        return []
+
+    def search_typed(self, text: str, top_k: int) -> list[tuple[str, float]]:
+        """Return ``(node_id, score)`` matches across Fact/Preference nodes via FTS5."""
+        if top_k <= 0 or self._typed_text_factory is None:
+            return []
+        if not self._facts and not self._preferences:
+            return []
+        query_terms = _filter_query_terms(_tokenize_search_text(text))
+        trigram_terms = _encoded_trigram_tokens(" ".join(query_terms))
+        if not query_terms and not trigram_terms:
+            return []
+
+        for attempt in range(2):
+            conn = self._ensure_typed_index()
+            if conn is None:
+                return []
+            try:
+                scores: dict[str, float] = {}
+                limit = max(top_k * 4, top_k)
+                self._score_match_query(
+                    conn=conn,
+                    table="memplex_typed_fts",
+                    tokens=query_terms,
+                    weight=2.0,
+                    limit=limit,
+                    scores=scores,
+                    field_weights=_fts_field_weights(),
+                )
+                self._score_match_query(
+                    conn=conn,
+                    table="memplex_typed_trigram",
+                    tokens=trigram_terms,
+                    weight=0.75,
+                    limit=limit,
+                    scores=scores,
+                )
+            except sqlite3.DatabaseError:
+                conn.close()
+                if attempt == 0:
+                    self._reset_corrupt_sidecar()
+                    continue
+                raise
+            finally:
+                conn.close()
+
+            query_lower = text.lower()
+            if query_lower:
+                for node_id in list(scores):
+                    node = self._facts.get(node_id) or self._preferences.get(node_id)
+                    if node is None:
+                        continue
+                    if query_lower in self._typed_text_factory(node).lower():
+                        scores[node_id] += 1.0
+
+            def _sort_key(item: tuple[str, float]) -> tuple[float, str]:
+                node = self._facts.get(item[0]) or self._preferences.get(item[0])
+                return (item[1], _recency_tiebreak(getattr(node, "updated_at", None)))
+
+            return sorted(scores.items(), key=_sort_key, reverse=True)[:top_k]
+        return []
 
     def rebuild(self) -> None:
         """Force a full rebuild of the FTS5 sidecar.
@@ -187,9 +242,17 @@ class SQLiteFTSIndex:
         """
         self._indexed_sigs = {}
         self._signature = None
+        self._cached_generation = None
+        self._typed_indexed_sigs = {}
+        self._typed_signature = None
+        self._typed_cached_generation = None
         conn = self._ensure_index()
         if conn is not None:
             conn.close()
+        if self._typed_text_factory is not None and (self._facts or self._preferences):
+            tconn = self._ensure_typed_index()
+            if tconn is not None:
+                tconn.close()
 
     def _score_match_query(
         self,
@@ -218,6 +281,21 @@ class SQLiteFTSIndex:
                 "SELECT func_id, bm25(memplex_fts) AS rank FROM memplex_fts WHERE memplex_fts MATCH ? ORDER BY rank LIMIT ?",
                 (match_query, limit),
             ).fetchall()
+        elif table == "memplex_typed_fts" and field_weights is not None:
+            rows = conn.execute(
+                "SELECT func_id, bm25(memplex_typed_fts, ?, ?, ?, ?) AS rank FROM memplex_typed_fts WHERE memplex_typed_fts MATCH ? ORDER BY rank LIMIT ?",
+                (0.0, field_weights[0], field_weights[1], field_weights[2], match_query, limit),
+            ).fetchall()
+        elif table == "memplex_typed_fts":
+            rows = conn.execute(
+                "SELECT func_id, bm25(memplex_typed_fts) AS rank FROM memplex_typed_fts WHERE memplex_typed_fts MATCH ? ORDER BY rank LIMIT ?",
+                (match_query, limit),
+            ).fetchall()
+        elif table == "memplex_typed_trigram":
+            rows = conn.execute(
+                "SELECT func_id, bm25(memplex_typed_trigram) AS rank FROM memplex_typed_trigram WHERE memplex_typed_trigram MATCH ? ORDER BY rank LIMIT ?",
+                (match_query, limit),
+            ).fetchall()
         else:
             rows = conn.execute(
                 "SELECT func_id, bm25(memplex_trigram) AS rank FROM memplex_trigram WHERE memplex_trigram MATCH ? ORDER BY rank LIMIT ?",
@@ -225,6 +303,7 @@ class SQLiteFTSIndex:
             ).fetchall()
         prev_rank: float | None = None
         group_start = 0
+        best_abs_rank = max((abs(float(r["rank"])) for r in rows), default=0.0)
         for idx, row in enumerate(rows):
             rank = float(row["rank"])
             # Tied bm25 ranks share the group's positional weight; without
@@ -233,19 +312,73 @@ class SQLiteFTSIndex:
             if prev_rank is None or abs(rank - prev_rank) > _BM25_TIE_EPSILON:
                 prev_rank = rank
                 group_start = idx
+            pos_score = 1.0 / (group_start + 1)
+            rel_mag = abs(rank) / best_abs_rank if best_abs_rank > 0.0 else pos_score
             scores[str(row["func_id"])] = scores.get(str(row["func_id"]), 0.0) + (
-                weight / (group_start + 1)
+                weight * (0.5 * pos_score + 0.5 * rel_mag)
             )
 
-    def _ensure_index(self) -> sqlite3.Connection | None:
+    def _open_connection(self) -> sqlite3.Connection:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._path))
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _sidecar_file_stat(self) -> tuple[int, int] | None:
+        try:
+            st = self._path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _reset_corrupt_sidecar(self) -> None:
+        for candidate in (
+            self._path,
+            self._path.with_name(self._path.name + "-wal"),
+            self._path.with_name(self._path.name + "-shm"),
+        ):
+            candidate.unlink(missing_ok=True)
+        self._indexed_sigs = {}
+        self._signature = None
+        self._cached_generation = None
+        self._cached_file_stat = None
+        self._typed_indexed_sigs = {}
+        self._typed_signature = None
+        self._typed_cached_generation = None
+        self._typed_cached_file_stat = None
+
+    def _generation_unchanged(
+        self,
+        cached: tuple[Any, ...] | None,
+        sig: tuple | None,
+        cached_stat: tuple[int, int] | None,
+    ) -> bool:
+        if (
+            self._generation_provider is None
+            or sig is None
+            or cached is None
+            or cached_stat is None
+        ):
+            return False
+        return (
+            self._sidecar_file_stat() == cached_stat
+            and self._generation_provider() == cached
+        )
+
+    def _ensure_index(self, *, _retried: bool = False) -> sqlite3.Connection | None:
         """Open and refresh the SQLite FTS5 sidecar for the current snapshot."""
+        if not self._disabled and self._generation_unchanged(
+            self._cached_generation, self._signature, self._cached_file_stat
+        ):
+            try:
+                return self._open_connection()
+            except sqlite3.DatabaseError:
+                self._reset_corrupt_sidecar()
         signature = self._search_signature()
         if self._disabled and self._signature == signature:
             return None
 
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self._path))
-        conn.row_factory = sqlite3.Row
+        conn = self._open_connection()
         try:
             conn.execute(
                 """
@@ -268,70 +401,184 @@ class SQLiteFTSIndex:
                 """
             )
             if self._signature != signature:
-                # Incremental diff against the last indexed per-func state.
-                # First build (_indexed_sigs empty) upserts every func; later
-                # builds only touch funcs whose signature changed or that
-                # were added/removed -- O(changes) instead of O(N) per write.
-                current_sigs = self._per_func_signatures()
-                indexed = self._indexed_sigs
-                cleared_stale_sidecar = not indexed
-                if cleared_stale_sidecar:
-                    # A new process can inherit a stale persistent sidecar.
-                    # Clear it before reindexing the current committed pair.
-                    conn.execute("DELETE FROM memplex_fts")
-                    conn.execute("DELETE FROM memplex_trigram")
-                to_upsert = [fid for fid, sig in current_sigs.items() if indexed.get(fid) != sig]
-                to_remove = [fid for fid in indexed if fid not in current_sigs]
-                for fid in to_upsert:
-                    func = self._functions.get(fid)
-                    if func is None:
-                        continue
-                    func_text = self._text_factory(func)
-                    conn.execute("DELETE FROM memplex_fts WHERE func_id = ?", (fid,))
-                    conn.execute("DELETE FROM memplex_trigram WHERE func_id = ?", (fid,))
-                    conn.execute(
-                        """
-                        INSERT INTO memplex_fts(func_id, name, domain, body)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (fid, func.name, func.domain or "", func_text),
-                    )
-                    conn.execute(
-                        """
-                        INSERT INTO memplex_trigram(func_id, trigrams)
-                        VALUES (?, ?)
-                        """,
-                        (fid, " ".join(_encoded_trigram_tokens(func_text))),
-                    )
-                for fid in to_remove:
-                    conn.execute("DELETE FROM memplex_fts WHERE func_id = ?", (fid,))
-                    conn.execute("DELETE FROM memplex_trigram WHERE func_id = ?", (fid,))
-                # Deleting a stale sidecar's final rows is itself a durable
-                # cache mutation.  Commit even when the authoritative pair is
-                # empty, otherwise close() rolls the DELETE back.
-                if cleared_stale_sidecar or to_upsert or to_remove:
-                    conn.commit()
-                self._indexed_sigs = current_sigs
+                self._sync_function_rows(conn)
                 self._signature = signature
                 self._disabled = False
+            if self._generation_provider is not None:
+                current_gen = self._generation_provider()
+                current_stat = self._sidecar_file_stat()
+                self._cached_generation = current_gen
+                self._cached_file_stat = current_stat
+                if (
+                    self._typed_signature is not None
+                    and self._typed_cached_generation == current_gen
+                ):
+                    self._typed_cached_file_stat = current_stat
             return conn
         except sqlite3.DatabaseError:
             conn.close()
-            # Search is an acceleration cache, never a source of truth.
-            # Recreate a corrupt sidecar from the published JSON snapshot.
-            for candidate in (
-                self._path,
-                self._path.with_name(self._path.name + "-wal"),
-                self._path.with_name(self._path.name + "-shm"),
-            ):
-                candidate.unlink(missing_ok=True)
-            self._indexed_sigs = {}
-            self._signature = None
-            return self._ensure_index()
+            if not _retried:
+                self._reset_corrupt_sidecar()
+                return self._ensure_index(_retried=True)
+            self._disabled = True
+            raise
         except sqlite3.Error:
             conn.close()
             self._disabled = True
             raise
+
+    def _sync_function_rows(self, conn: sqlite3.Connection) -> None:
+        current_sigs = self._per_func_signatures()
+        indexed = self._indexed_sigs
+        cleared_stale_sidecar = not indexed
+        if cleared_stale_sidecar:
+            conn.execute("DELETE FROM memplex_fts")
+            conn.execute("DELETE FROM memplex_trigram")
+        to_upsert = [fid for fid, sig in current_sigs.items() if indexed.get(fid) != sig]
+        to_remove = [fid for fid in indexed if fid not in current_sigs]
+        fts_inserts: list[tuple[str, str, str, str]] = []
+        tri_inserts: list[tuple[str, str]] = []
+        for fid in to_upsert:
+            func = self._functions.get(fid)
+            if func is None:
+                continue
+            func_text = self._text_factory(func)
+            if not cleared_stale_sidecar and fid in indexed:
+                conn.execute("DELETE FROM memplex_fts WHERE func_id = ?", (fid,))
+                conn.execute("DELETE FROM memplex_trigram WHERE func_id = ?", (fid,))
+            fts_inserts.append((fid, func.name, func.domain or "", func_text))
+            tri_inserts.append((fid, " ".join(_encoded_trigram_tokens(func_text))))
+        if fts_inserts:
+            conn.executemany(
+                "INSERT INTO memplex_fts(func_id, name, domain, body) VALUES (?, ?, ?, ?)",
+                fts_inserts,
+            )
+            conn.executemany(
+                "INSERT INTO memplex_trigram(func_id, trigrams) VALUES (?, ?)",
+                tri_inserts,
+            )
+        for fid in to_remove:
+            conn.execute("DELETE FROM memplex_fts WHERE func_id = ?", (fid,))
+            conn.execute("DELETE FROM memplex_trigram WHERE func_id = ?", (fid,))
+        if cleared_stale_sidecar or to_upsert or to_remove:
+            conn.commit()
+        self._indexed_sigs = current_sigs
+
+    def _ensure_typed_index(self, *, _retried: bool = False) -> sqlite3.Connection | None:
+        """Open and refresh the FTS5 tables for Fact and Preference nodes."""
+        if not self._disabled and self._generation_unchanged(
+            self._typed_cached_generation, self._typed_signature, self._typed_cached_file_stat
+        ):
+            try:
+                return self._open_connection()
+            except sqlite3.DatabaseError:
+                self._reset_corrupt_sidecar()
+        signature = self._typed_search_signature()
+        if self._disabled and self._typed_signature == signature:
+            return None
+
+        conn = self._open_connection()
+        try:
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS memplex_typed_fts USING fts5(
+                    func_id UNINDEXED,
+                    name,
+                    domain,
+                    body,
+                    tokenize='unicode61'
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS memplex_typed_trigram USING fts5(
+                    func_id UNINDEXED,
+                    trigrams,
+                    tokenize='unicode61'
+                )
+                """
+            )
+            if self._typed_signature != signature:
+                self._sync_typed_rows(conn)
+                self._typed_signature = signature
+                self._disabled = False
+            if self._generation_provider is not None:
+                current_gen = self._generation_provider()
+                current_stat = self._sidecar_file_stat()
+                self._typed_cached_generation = current_gen
+                self._typed_cached_file_stat = current_stat
+                if self._signature is not None and self._cached_generation == current_gen:
+                    self._cached_file_stat = current_stat
+            return conn
+        except sqlite3.DatabaseError:
+            conn.close()
+            if not _retried:
+                self._reset_corrupt_sidecar()
+                return self._ensure_typed_index(_retried=True)
+            self._disabled = True
+            raise
+        except sqlite3.Error:
+            conn.close()
+            self._disabled = True
+            raise
+
+    def _sync_typed_rows(self, conn: sqlite3.Connection) -> None:
+        assert self._typed_text_factory is not None
+        current_sigs = self._per_typed_signatures()
+        indexed = self._typed_indexed_sigs
+        cleared_stale = not indexed
+        if cleared_stale:
+            conn.execute("DELETE FROM memplex_typed_fts")
+            conn.execute("DELETE FROM memplex_typed_trigram")
+        to_upsert = [nid for nid, sig in current_sigs.items() if indexed.get(nid) != sig]
+        to_remove = [nid for nid in indexed if nid not in current_sigs]
+        fts_inserts: list[tuple[str, str, str, str]] = []
+        tri_inserts: list[tuple[str, str]] = []
+        for nid in to_upsert:
+            node = self._facts.get(nid) or self._preferences.get(nid)
+            if node is None:
+                continue
+            node_text = self._typed_text_factory(node)
+            if not cleared_stale and nid in indexed:
+                conn.execute("DELETE FROM memplex_typed_fts WHERE func_id = ?", (nid,))
+                conn.execute("DELETE FROM memplex_typed_trigram WHERE func_id = ?", (nid,))
+            fts_inserts.append(
+                (nid, getattr(node, "name", "") or "", getattr(node, "domain", "") or "", node_text)
+            )
+            tri_inserts.append((nid, " ".join(_encoded_trigram_tokens(node_text))))
+        if fts_inserts:
+            conn.executemany(
+                "INSERT INTO memplex_typed_fts(func_id, name, domain, body) VALUES (?, ?, ?, ?)",
+                fts_inserts,
+            )
+            conn.executemany(
+                "INSERT INTO memplex_typed_trigram(func_id, trigrams) VALUES (?, ?)",
+                tri_inserts,
+            )
+        for nid in to_remove:
+            conn.execute("DELETE FROM memplex_typed_fts WHERE func_id = ?", (nid,))
+            conn.execute("DELETE FROM memplex_typed_trigram WHERE func_id = ?", (nid,))
+        if cleared_stale or to_upsert or to_remove:
+            conn.commit()
+        self._typed_indexed_sigs = current_sigs
+
+    def _per_typed_signatures(self) -> dict:
+        assert self._typed_text_factory is not None
+        sigs: dict = {}
+        for collection in (self._facts, self._preferences):
+            for node in collection.values():
+                node_text = self._typed_text_factory(node)
+                sigs[node.id] = (
+                    getattr(node, "version", 1),
+                    getattr(node, "updated_at", None) or "",
+                    getattr(node, "content_hash", None) or "",
+                    sha1(node_text.encode("utf-8")).hexdigest(),
+                )
+        return sigs
+
+    def _typed_search_signature(self) -> tuple:
+        return tuple(sorted(self._per_typed_signatures().items()))
 
     def _per_func_signatures(self) -> dict:
         """Per-func signature map: {func_id: (version, updated_at, hash)}.
@@ -352,140 +599,3 @@ class SQLiteFTSIndex:
     def _search_signature(self) -> tuple:
         """Return a compact whole-store signature for fast no-change short-circuit."""
         return tuple(sorted(self._per_func_signatures().items()))
-
-
-def local_bm25_search(
-    *,
-    text: str,
-    functions: Mapping[_Key, _Document],
-    text_factory: Callable[[_Document], str],
-    top_k: int,
-    bm25_only: bool = False,
-) -> list[tuple[_Document, str, float]]:
-    """Rank documents with BM25 and optional phrase and trigram boosts."""
-    query_terms = _tokenize_search_text(text)
-    query_term_counts = Counter(query_terms)
-    query_ngrams = set() if bm25_only else _character_ngrams(text)
-    if not query_terms and not query_ngrams:
-        return []
-
-    documents: list[tuple[_Document, str, Counter[str], int, set[str]]] = []
-    document_frequency: Counter[str] = Counter()
-    for func in functions.values():
-        func_text = text_factory(func)
-        func_terms = _tokenize_search_text(func_text)
-        term_counts = Counter(func_terms)
-        documents.append(
-            (
-                func,
-                func_text,
-                term_counts,
-                max(len(func_terms), 1),
-                _character_ngrams(func_text) if query_ngrams else set(),
-            )
-        )
-        for term in query_term_counts:
-            if term in term_counts:
-                document_frequency[term] += 1
-
-    if not documents:
-        return []
-
-    doc_count = len(documents)
-    avg_doc_len = sum(doc_len for _, _, _, doc_len, _ in documents) / doc_count
-    query_lower = text.lower()
-    raw_scores: list[tuple[float, _Document, str]] = []
-
-    for func, func_text, term_counts, doc_len, doc_ngrams in documents:
-        bm25 = 0.0
-        for term, query_count in query_term_counts.items():
-            term_frequency = term_counts.get(term, 0)
-            if term_frequency <= 0:
-                continue
-            df = document_frequency[term]
-            idf = math.log(1 + (doc_count - df + 0.5) / (df + 0.5))
-            denom = term_frequency + _BM25_K1 * (1 - _BM25_B + _BM25_B * (doc_len / avg_doc_len))
-            bm25 += query_count * idf * ((term_frequency * (_BM25_K1 + 1)) / denom)
-
-        phrase_boost = 0.0
-        func_lower = func_text.lower()
-        if not bm25_only and query_lower and query_lower in func_lower:
-            phrase_boost = 1.0
-
-        ngram_overlap = 0.0
-        if query_ngrams and doc_ngrams:
-            ngram_overlap = len(query_ngrams & doc_ngrams) / len(query_ngrams)
-
-        score = bm25 + phrase_boost + (0.75 * ngram_overlap)
-        if score > 0:
-            raw_scores.append((score, func, func_text))
-
-    raw_scores.sort(key=lambda x: (x[0], _recency_tiebreak(getattr(x[1], "updated_at", None))), reverse=True)
-    return [(func, func_text, score) for score, func, func_text in raw_scores[:top_k]]
-
-
-def has_dialogue(rows: Iterable[dict]) -> bool:
-    """Recognize captured exchanges without relying on a host or import format."""
-    return has_dialogue_texts(row["raw_text"] for row in rows)
-
-
-def _source_group(row: dict) -> tuple:
-    provenance = row.get("provenance") or {}
-    session = row.get("origin_session")
-    if session and session != LOCAL_DEVELOPMENT_SUBJECT_ID:
-        unit = ("session", session)
-    elif provenance.get("source_document_id"):
-        unit = ("document", provenance["source_document_id"])
-    else:
-        unit = ("capture", row.get("created_at") or row["id"])
-    return (row.get("tenant_id"), row.get("workspace_id"), row.get("owner_subject_id"),
-            provenance.get("agent_id"), *unit)
-
-
-def rank_session_passages(text: str, rows: Iterable[dict], limit: int, *, conversations_only: bool) -> list[SearchResult]:
-    """Rank committed source documents, then select evidence using corpus-wide passage weights.
-
-    Identity, visibility and validity are established by the caller. A passage
-    retains its own ID and full verbatim body even when its source ranked first.
-    """
-    groups: dict[tuple, dict[str, dict]] = {}
-    for row in rows:
-        groups.setdefault(_source_group(row), {})[row["id"]] = row
-    if len(groups) < 2 and not conversations_only:
-        return []
-    topic = collection_subject(text) or conversation_subject(text)
-    selected = local_bm25_search(text=topic, functions=groups, top_k=limit, bm25_only=True,
-                                 text_factory=lambda group: "\n".join(row["raw_text"] for row in group.values()))
-    if conversations_only and not any(has_dialogue(group.values()) for group, _, _ in selected):
-        return []
-    candidates = {pid: row for group, _, _ in selected for pid, row in group.items()}
-    ranked = local_bm25_search(text=topic, functions=candidates, top_k=len(candidates), bm25_only=True,
-                               text_factory=lambda row: row["raw_text"])
-    user_question = asks_about_user(text)
-    quantity = requested_quantity(text)
-    if user_question or quantity is not None:
-        def passage_score(item: tuple[dict, str, float]) -> float:
-            _, body, score = item
-            if user_question and starts_with_user_turn(body):
-                score *= 1.4
-            return score * quantity_report_weight(body, quantity) if quantity is not None else score
-
-        ranked.sort(key=passage_score, reverse=True)
-    best: dict[tuple, tuple[dict, str]] = {}
-    for row, body, _ in ranked:
-        best.setdefault(_source_group(row), (row, body))
-    hits = []
-    dated_query = needs_source_dates(text)
-    for group, _, score in selected:
-        key = _source_group(next(iter(group.values())))
-        if key not in best:
-            continue
-        row, body = best[key]
-        hits.append(SearchResult(
-            func_id=row["id"], name=body[:50], domain="", summary=body,
-            relevance_score=score / (score + 1.0), origin=row.get("origin_session") or "",
-            source_type=SourceType.WIKI, trust_tier=row.get("trust_tier", 3),
-            created_at=row.get("created_at"), updated_at=row.get("created_at"),
-            report_date_reference=report_date_reference(group.values()) if dated_query else None,
-        ))
-    return hits

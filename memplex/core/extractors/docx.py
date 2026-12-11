@@ -1,7 +1,6 @@
 """Extract content from DOCX files."""
 
 import logging
-from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +54,7 @@ class DOCXExtractor:
             logger.warning("DOCX extraction failed for %s: %s", path, e)
             return None
 
-    def extract_full(self, path: str) -> dict:
+    def extract_full(self, path: str) -> dict | None:
         """
         Extract full content from DOCX including metadata.
 

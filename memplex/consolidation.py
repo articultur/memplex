@@ -53,6 +53,7 @@ import logging
 import math
 import os
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -233,7 +234,12 @@ def _cluster_embedded(
     ]
     if not rows:
         return [], []
-    vectors = embedder.embed_batch([text for _, _, text in rows])
+    texts = [text for _, _, text in rows]
+    embed_query_batch = getattr(embedder, "embed_query_batch", None)
+    if getattr(embedder, "supports_stateless_query", False) and callable(embed_query_batch):
+        vectors = embed_query_batch(texts)
+    else:
+        vectors = embedder.embed_batch(texts)
     clusters: list[list[tuple[str, dict[str, Any]]]] = []
     cluster_vectors: list[list[list[float]]] = []
     means: list[list[float]] = []
@@ -365,62 +371,17 @@ def _bind_cluster_lineage(node: Any, paragraphs: dict[str, Any]) -> None:
         )
 
 
-def consolidate(
-    store: Any,
-    *,
-    now: datetime | None = None,
-    embedder: Any = None,
-) -> ConsolidationReport:
-    """Run one offline consolidation pass over *store*; returns the report.
-
-    *store* is any store exposing a ``_paragraphs`` dict of rows
-    ({"id", "raw_text", "trust_tier", "created_at", ...}), an
-    ``add_fact``/``add_preference`` upsert and a ``deferred_commit``
-    context manager - i.e. the lite store or a facade over it. Facades
-    that hide the paragraph layer make the pass a no-op (reported, not
-    raised). *embedder* (optional, ``embed_batch`` API) upgrades
-    clustering from lexical to semantic at
-    MEMPLEX_CONSOLIDATION_EMBED_THRESHOLD (default 0.85).
-    """
-    if os.environ.get(_ENABLED_KEY) != "1":
-        return ConsolidationReport(
-            note=f"{_ENABLED_KEY}=1 required (off by default)"
-        )
-    paragraphs = getattr(store, "_paragraphs", None)
-    if not isinstance(paragraphs, dict):
-        return ConsolidationReport(enabled=True, note="no paragraph layer exposed")
-
-    min_observations = _env_int(_MIN_OBSERVATIONS_KEY, 3)
-    min_span_days = _env_int(_MIN_SPAN_DAYS_KEY, 1)
-    ttl_days = _env_int(_PARAGRAPH_TTL_DAYS_KEY, 90)
-    embed_threshold = _env_float(_EMBED_THRESHOLD_KEY, 0.85)
-    report = ConsolidationReport(enabled=True)
-
-    current = now or datetime.now(UTC)
-    parseable: dict[str, dict[str, Any]] = {}
-    for row_id, row in paragraphs.items():
-        if not isinstance(row, dict):
-            continue
-        if _parse_ts(row.get("created_at")) is None:
-            report.skipped_unparseable += 1
-            continue
-        parseable[row_id] = row
-
-    clusters, cluster_vectors = _cluster_rows(
-        parseable, embedder, embed_threshold
-    )
-    report.clusters = len(clusters)
-
+def _build_promoted_cluster_nodes(
+    clusters: list[list[tuple[str, dict[str, Any]]]],
+    cluster_vectors: list[list[Any]],
+    min_observations: int,
+    min_span_days: int,
+) -> list[tuple[str, Any]]:
     from memplex.models import Fact, Preference, SourceType
 
     promoted_nodes: list[tuple[str, Any]] = []
     for ci, rows in enumerate(clusters):
-        # F3 observation counter: a row re-observed N times from the same
-        # source carries observation_count=N (write-path dedup keeps one
-        # row), so the repetition gate sums counts; legacy rows default
-        # to 1 and reduce to the old row-count gate. The span runs from
-        # first creation to last observation.
-        timestamps = []
+        timestamps: list[datetime] = []
         observations = 0
         for _, r in rows:
             created = _parse_ts(r.get("created_at"))
@@ -430,32 +391,22 @@ def consolidate(
             if last is not None:
                 timestamps.append(last)
             observations += int(r.get("observation_count", 1) or 1)
-        valid = [t for t in timestamps if t is not None]
         span_days = 0.0
-        if len(valid) >= 2:
-            span_days = (max(valid) - min(valid)).total_seconds() / 86400.0
+        if len(timestamps) >= 2:
+            span_days = (max(timestamps) - min(timestamps)).total_seconds() / 86400.0
         if observations < min_observations or span_days < float(min_span_days):
             continue
 
-        canonical = _pick_canonical(
-            rows, cluster_vectors[ci] if cluster_vectors else []
-        )
+        canonical = _pick_canonical(rows, cluster_vectors[ci] if cluster_vectors else [])
         tiers = [int(r.get("trust_tier", 3)) for _, r in rows]
         node_id = "consol-" + hashlib.sha256(canonical.encode()).hexdigest()[:12]
-        # v3 cadence synthesis: the suffix rides the text facet so the
-        # frequency is retrievable. The node id stays keyed on the raw
-        # canonical text and add_* upserts replace the text wholesale, so
-        # re-promotion of the same cluster yields a byte-identical node -
-        # the suffix can never stack.
         text = canonical + _cadence_suffix(observations, span_days)
-        earliest = min(valid).isoformat()
-        latest = max(valid).isoformat()
-        stamps = {
-            "consolidated": current.isoformat(),
-            "observations": str(observations),
-        }
+        earliest = min(timestamps).isoformat()
+        latest = max(timestamps).isoformat()
+        stamps = {"consolidated": datetime.now(UTC).isoformat(), "observations": str(observations)}
+        # Use cluster's timestamps coherently; caller overrides if needed.
         if _PREFERENCE_RE.match(canonical):
-            node = Preference(
+            node: Any = Preference(
                 id=node_id,
                 aspect="",
                 preference=text,
@@ -481,39 +432,138 @@ def consolidate(
             )
             fact.namespace = stamps
             promoted_nodes.append(("fact", fact))
+    return promoted_nodes
 
-    # Forgetting: episodic rows past the TTL that never consolidated.
+
+def _expired_unconsolidated_ids(
+    parseable: dict[str, dict[str, Any]], current: datetime, ttl_days: int
+) -> list[str]:
     evict: list[str] = []
     for row_id, row in parseable.items():
         if row.get(_CONSOLIDATED_KEY):
             continue
         created = _parse_ts(row.get("created_at"))
-        if created is None:
-            continue
-        if (current - created).total_seconds() > ttl_days * 86400.0:
+        if created is not None and (current - created).total_seconds() > ttl_days * 86400.0:
             evict.append(row_id)
+    return evict
 
-    if not promoted_nodes and not evict:
-        return report
 
-    try:
-        with store.deferred_commit():
-            for kind, node in promoted_nodes:
-                _bind_cluster_lineage(node, paragraphs)
-                if kind == "preference":
-                    store.add_preference(node)
-                else:
-                    store.add_fact(node)
+def _resolve_paragraphs(store: Any) -> tuple[dict[str, dict[str, Any]] | None, bool]:
+    """Return ``(paragraphs_by_id, is_live_dict)`` for Lite or SQL stores."""
+    direct = getattr(store, "_paragraphs", None)
+    if isinstance(direct, dict):
+        return direct, True
+    list_fn = getattr(store, "list_paragraphs", None)
+    if callable(list_fn):
+        rows = list_fn()
+        if isinstance(rows, dict):
+            return dict(rows), False
+    return None, False
+
+
+def _commit_consolidation(
+    store: Any,
+    paragraphs: dict[str, dict[str, Any]],
+    has_direct_dict: bool,
+    promoted_nodes: list[tuple[str, Any]],
+    evict: list[str],
+) -> None:
+    """Persist promoted nodes, eviction, and consolidated lineage stamps."""
+    deferred_fn = getattr(store, "deferred_commit", None)
+    commit_ctx = deferred_fn() if callable(deferred_fn) else nullcontext()
+    with commit_ctx:
+        for kind, node in promoted_nodes:
+            _bind_cluster_lineage(node, paragraphs)
+            if kind == "preference":
+                store.add_preference(node)
+            else:
+                store.add_fact(node)
+        stamp_map = {
+            row_id: node.id
+            for _, node in promoted_nodes
+            for row_id in node.source_paragraphs
+            if row_id in paragraphs
+        }
+        if has_direct_dict:
             for row_id in evict:
                 paragraphs.pop(row_id, None)
             # Stamps ride the same atomic commit as the promotion, so a
             # crash cannot split the pair (re-promotion stays harmless
             # anyway: the node id is deterministic and add_* merges).
-            for _, node in promoted_nodes:
-                for row_id in node.source_paragraphs:
-                    row = paragraphs.get(row_id)
-                    if row is not None:
-                        row[_CONSOLIDATED_KEY] = node.id
+            for row_id, node_id in stamp_map.items():
+                row = paragraphs.get(row_id)
+                if row is not None:
+                    row[_CONSOLIDATED_KEY] = node_id
+            return
+        if evict:
+            evict_fn = getattr(store, "evict_paragraphs", None)
+            if callable(evict_fn):
+                evict_fn(evict)
+        if stamp_map:
+            mark_fn = getattr(store, "mark_paragraphs_consolidated", None)
+            if callable(mark_fn):
+                mark_fn(stamp_map)
+
+
+def consolidate(
+    store: Any,
+    *,
+    now: datetime | None = None,
+    embedder: Any = None,
+) -> ConsolidationReport:
+    """Run one offline consolidation pass over *store*; returns the report.
+
+    *store* is any store exposing a ``_paragraphs`` dict or
+    ``list_paragraphs``/``mark_paragraphs_consolidated``/``evict_paragraphs``
+    maintenance methods plus ``add_fact``/``add_preference`` upserts.
+    Facades that hide the paragraph layer make the pass a no-op
+    (reported, not raised). *embedder* (optional, ``embed_batch`` API)
+    upgrades clustering from lexical to semantic at
+    MEMPLEX_CONSOLIDATION_EMBED_THRESHOLD (default 0.85).
+    """
+    if os.environ.get(_ENABLED_KEY) != "1":
+        return ConsolidationReport(
+            note=f"{_ENABLED_KEY}=1 required (off by default)"
+        )
+    paragraphs, has_direct_dict = _resolve_paragraphs(store)
+    if paragraphs is None:
+        return ConsolidationReport(enabled=True, note="no paragraph layer exposed")
+
+    min_observations = _env_int(_MIN_OBSERVATIONS_KEY, 3)
+    min_span_days = _env_int(_MIN_SPAN_DAYS_KEY, 1)
+    ttl_days = _env_int(_PARAGRAPH_TTL_DAYS_KEY, 90)
+    embed_threshold = _env_float(_EMBED_THRESHOLD_KEY, 0.85)
+    report = ConsolidationReport(enabled=True)
+
+    current = now or datetime.now(UTC)
+    parseable: dict[str, dict[str, Any]] = {}
+    for row_id, row in paragraphs.items():
+        if not isinstance(row, dict):
+            continue
+        if _parse_ts(row.get("created_at")) is None:
+            report.skipped_unparseable += 1
+            continue
+        parseable[row_id] = row
+
+    clusters, cluster_vectors = _cluster_rows(
+        parseable, embedder, embed_threshold
+    )
+    report.clusters = len(clusters)
+
+    promoted_nodes = _build_promoted_cluster_nodes(
+        clusters, cluster_vectors, min_observations, min_span_days
+    )
+    for _, node in promoted_nodes:
+        node.namespace["consolidated"] = current.isoformat()
+    evict = _expired_unconsolidated_ids(parseable, current, ttl_days)
+
+    if not promoted_nodes and not evict:
+        return report
+
+    try:
+        _commit_consolidation(
+            store, paragraphs, has_direct_dict, promoted_nodes, evict
+        )
     except Exception as exc:  # noqa: BLE001 - degradation, not a crash
         logger.debug("consolidation commit failed: %s", exc)
         report.note = f"commit failed: {exc}"

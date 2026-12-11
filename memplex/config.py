@@ -66,57 +66,63 @@ _POSTGRES_DSN_KEYS = frozenset(
 )
 
 
+def _parse_postgres_dsn_uri(value: str) -> dict[str, str]:
+    try:
+        parsed_url = urlsplit(value)
+        query_items = parse_qsl(
+            parsed_url.query,
+            keep_blank_values=True,
+            strict_parsing=True,
+        )
+        parsed: dict[str, str] = {}
+        for key, item in query_items:
+            if key not in _POSTGRES_DSN_KEYS or key in parsed:
+                raise ValueError
+            parsed[key] = item
+        if parsed_url.fragment:
+            raise ValueError
+        uri_parts = (
+            ("user", parsed_url.username, unquote(parsed_url.username) if parsed_url.username is not None else None),
+            ("password", parsed_url.password, unquote(parsed_url.password) if parsed_url.password is not None else None),
+            ("host", parsed_url.hostname, parsed_url.hostname),
+            ("port", parsed_url.port, str(parsed_url.port) if parsed_url.port is not None else None),
+            (
+                "dbname",
+                None if parsed_url.path in {"", "/"} else parsed_url.path,
+                unquote(parsed_url.path[1:]) if parsed_url.path not in {"", "/"} else None,
+            ),
+        )
+        for dsn_key, present, val in uri_parts:
+            if present is not None and val is not None:
+                if dsn_key in parsed:
+                    raise ValueError
+                parsed[dsn_key] = val
+    except (TypeError, ValueError) as exc:
+        raise ValueError("PostgreSQL DSN is invalid") from exc
+    return parsed
+
+
+def _parse_postgres_dsn_kv(value: str) -> dict[str, str]:
+    try:
+        tokens = shlex.split(value, posix=True)
+    except ValueError as exc:
+        raise ValueError("PostgreSQL DSN is invalid") from exc
+    parsed: dict[str, str] = {}
+    for token in tokens:
+        if "=" not in token:
+            raise ValueError("PostgreSQL DSN is invalid")
+        key, item = token.split("=", 1)
+        if not key or key not in _POSTGRES_DSN_KEYS or key in parsed:
+            raise ValueError("PostgreSQL DSN is invalid")
+        parsed[key] = item
+    return parsed
+
+
 def _parse_postgres_dsn_without_driver(value: str) -> dict[str, str]:
     if value.startswith(("postgres://", "postgresql://")):
-        try:
-            parsed_url = urlsplit(value)
-            query_items = parse_qsl(
-                parsed_url.query,
-                keep_blank_values=True,
-                strict_parsing=True,
-            )
-            parsed: dict[str, str] = {}
-            for key, item in query_items:
-                if key not in _POSTGRES_DSN_KEYS or key in parsed:
-                    raise ValueError
-                parsed[key] = item
-            if parsed_url.fragment:
-                raise ValueError
-            if parsed_url.username is not None:
-                if "user" in parsed:
-                    raise ValueError
-                parsed["user"] = unquote(parsed_url.username)
-            if parsed_url.password is not None:
-                if "password" in parsed:
-                    raise ValueError
-                parsed["password"] = unquote(parsed_url.password)
-            if parsed_url.hostname is not None:
-                if "host" in parsed:
-                    raise ValueError
-                parsed["host"] = parsed_url.hostname
-            if parsed_url.port is not None:
-                if "port" in parsed:
-                    raise ValueError
-                parsed["port"] = str(parsed_url.port)
-            if parsed_url.path not in {"", "/"}:
-                if "dbname" in parsed:
-                    raise ValueError
-                parsed["dbname"] = unquote(parsed_url.path[1:])
-        except (TypeError, ValueError) as exc:
-            raise ValueError("PostgreSQL DSN is invalid") from exc
+        parsed = _parse_postgres_dsn_uri(value)
     else:
-        try:
-            tokens = shlex.split(value, posix=True)
-        except ValueError as exc:
-            raise ValueError("PostgreSQL DSN is invalid") from exc
-        parsed = {}
-        for token in tokens:
-            if "=" not in token:
-                raise ValueError("PostgreSQL DSN is invalid")
-            key, item = token.split("=", 1)
-            if not key or key not in _POSTGRES_DSN_KEYS or key in parsed:
-                raise ValueError("PostgreSQL DSN is invalid")
-            parsed[key] = item
+        parsed = _parse_postgres_dsn_kv(value)
     if not parsed or any("\x00" in item for item in parsed.values()):
         raise ValueError("PostgreSQL DSN is invalid")
     return parsed
@@ -457,31 +463,7 @@ class SyncConfig:
     def __post_init__(self) -> None:
         self.validate()
 
-    def validate(self) -> None:
-        if type(self.enabled) is not bool:
-            raise TypeError("sync.enabled must be bool")
-        positive_ints = (
-            "max_batch_events", "max_batch_bytes", "page_size", "max_page_size",
-            "claim_size", "max_in_flight", "per_target_in_flight",
-            "max_pending_events", "max_attempts", "lease_seconds",
-            "drain_timeout_seconds", "cursor_ttl_seconds", "consumer_ttl_seconds",
-            "retention_min_seconds", "max_snapshot_items",
-            "max_active_snapshots_per_tenant", "max_active_snapshots_per_remote",
-            "snapshot_create_timeout_seconds",
-        )
-        for name in positive_ints:
-            value = getattr(self, name)
-            if type(value) is not int:
-                raise TypeError(f"sync.{name} must be an exact int")
-            if value <= 0:
-                raise ValueError(f"sync.{name} must be positive")
-        if self.page_size > self.max_page_size:
-            raise ValueError("sync.page_size cannot exceed sync.max_page_size")
-        self._validate_protocol_hard_caps()
-        for name in ("node_id", "cursor_signing_key_id", "cursor_signing_secret"):
-            value = getattr(self, name)
-            if type(value) is not str:
-                raise TypeError(f"sync.{name} must be a string")
+    def _validate_sync_targets(self) -> dict[str, str]:
         if type(self.targets) is not dict:
             raise TypeError("sync.targets must be an exact dict")
         if self.targets and not self.node_id:
@@ -513,7 +495,9 @@ class SyncConfig:
                 )
             seen_urls.add(remote_url)
             detached_targets[remote_node_id] = remote_url
-        self.targets = detached_targets
+        return detached_targets
+
+    def _validate_sync_signing_keys(self) -> None:
         if type(self.cursor_previous_signing_keys) is not dict:
             raise TypeError("sync.cursor_previous_signing_keys must be an exact dict")
         for key_id, secret in self.cursor_previous_signing_keys.items():
@@ -530,6 +514,34 @@ class SyncConfig:
                 raise ValueError("enabled sync requires a cursor signing key id")
             if len(self.cursor_signing_secret.encode("utf-8")) < 32:
                 raise ValueError("enabled sync requires a cursor signing secret of at least 32 bytes")
+
+    def validate(self) -> None:
+        if type(self.enabled) is not bool:
+            raise TypeError("sync.enabled must be bool")
+        positive_ints = (
+            "max_batch_events", "max_batch_bytes", "page_size", "max_page_size",
+            "claim_size", "max_in_flight", "per_target_in_flight",
+            "max_pending_events", "max_attempts", "lease_seconds",
+            "drain_timeout_seconds", "cursor_ttl_seconds", "consumer_ttl_seconds",
+            "retention_min_seconds", "max_snapshot_items",
+            "max_active_snapshots_per_tenant", "max_active_snapshots_per_remote",
+            "snapshot_create_timeout_seconds",
+        )
+        for name in positive_ints:
+            value = getattr(self, name)
+            if type(value) is not int:
+                raise TypeError(f"sync.{name} must be an exact int")
+            if value <= 0:
+                raise ValueError(f"sync.{name} must be positive")
+        if self.page_size > self.max_page_size:
+            raise ValueError("sync.page_size cannot exceed sync.max_page_size")
+        self._validate_protocol_hard_caps()
+        for name in ("node_id", "cursor_signing_key_id", "cursor_signing_secret"):
+            value = getattr(self, name)
+            if type(value) is not str:
+                raise TypeError(f"sync.{name} must be a string")
+        self.targets = self._validate_sync_targets()
+        self._validate_sync_signing_keys()
 
     def _validate_protocol_hard_caps(self) -> None:
         """Enforce the sync protocol's fixed wire-format ceilings."""

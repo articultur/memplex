@@ -214,3 +214,122 @@ def test_classify_observation_tool_name_beats_text():
 def test_classify_observation_bugfix_beats_change_keyword():
     # "fixed" (bugfix) outranks "created" (change) in precedence order.
     assert classify_observation("fixed the bug and created a regression test") == "bugfix"
+
+
+# ── is_counting_query ────────────────────────────────────────────────
+
+
+def test_is_counting_query_matches_english_and_chinese_prompts():
+    from memplex.intent import is_counting_query
+
+    positives = [
+        "How many projects did I finish this year?",
+        "How often did I visit the gym?",
+        "What is the count of failed builds in total?",
+        "List all books I read last summer",
+        "我一共去过几次东京？",
+        "总共有几个项目？",
+        "帮我统计一下有多少家咖啡馆",
+        "列出全部部署记录",
+    ]
+    for query in positives:
+        assert is_counting_query(query), f"expected counting=True for {query!r}"
+
+
+def test_is_counting_query_avoids_substring_false_positives():
+    from memplex.intent import is_counting_query
+
+    negatives = [
+        "",
+        "   ",
+        "Update the service account credentials",
+        "Apply the autumn discount code",
+        "Which country is Zurich located in?",
+        "Did we encounter any error on staging?",
+    ]
+    for query in negatives:
+        assert not is_counting_query(query), f"expected counting=False for {query!r}"
+
+
+# ── is_procedural_query ──────────────────────────────────────────────
+
+
+def test_is_procedural_query_matches_how_to_and_troubleshooting():
+    from memplex.intent import is_procedural_query
+
+    positives = [
+        "How to fix Postgres connection pool timeout?",
+        "Steps to deploy the staging worker",
+        "Runbook for handling OOM error and exception traceback",
+        "如何解决 Nginx 502 报错？",
+        "怎么排查数据库迁移异常",
+        "部署流程和回滚步骤是什么？",
+    ]
+    for query in positives:
+        assert is_procedural_query(query), f"expected procedural=True for {query!r}"
+
+
+def test_is_procedural_query_ignores_static_fact_questions():
+    from memplex.intent import is_procedural_query
+
+    negatives = [
+        "",
+        "   ",
+        "What port does staging Postgres listen on?",
+        "Where is the Frankfurt office located?",
+        "我喜欢喝什么咖啡？",
+    ]
+    for query in negatives:
+        assert not is_procedural_query(query), f"expected procedural=False for {query!r}"
+
+
+def test_preference_keywords_use_word_boundaries_and_ignore_structured_dumps():
+    assert detect_memory_type("This outcome is likely unrelated to configuration.") == "fact"
+    assert detect_memory_type("Remove unwanted artifacts from build cache.") == "function"
+    dump = (
+        "[traj1 @ https://portal.example.com/incidents] action=click(42) "
+        "thought=open Preferences menu obs=" + ("row item details " * 50)
+    )
+    assert len(dump) > 500
+    assert detect_memory_type(dump) == "function"
+
+
+def test_is_preference_query_matches_recommendation_prompts():
+    from memplex.intent import is_preference_query
+
+    positives = [
+        "Can you suggest some accessories that would complement my current photography setup?",
+        "Can you recommend a hotel for my upcoming trip?",
+        "What is my favorite morning coffee?",
+        "请推荐几个适合我的开源项目",
+    ]
+    for query in positives:
+        assert is_preference_query(query), f"expected preference=True for {query!r}"
+
+    negatives = [
+        "",
+        "How many commits landed yesterday?",
+        "Where is the Frankfurt office located?",
+    ]
+    for query in negatives:
+        assert not is_preference_query(query), f"expected preference=False for {query!r}"
+
+
+def test_core_engine_fact_builder_preserves_multi_sentence_content():
+    from memplex.core.engine import CoreEngine
+    from memplex.models import SourceDocument, SourceType
+
+    engine = CoreEngine()
+    extracted = engine.extract(
+        SourceDocument(
+            type="text",
+            content=(
+                "The billing service is hosted in us-east-1. "
+                "Failover replicas run in eu-central-1 with 30s RPO."
+            ),
+            source_type=SourceType.WIKI,
+        )
+    )
+    assert extracted.facts
+    assert "eu-central-1" in extracted.facts[0].object_
+    assert "30s RPO" in extracted.facts[0].object_

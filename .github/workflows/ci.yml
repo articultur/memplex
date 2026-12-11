@@ -78,7 +78,9 @@ jobs:
     # Exercises the flagship PostgreSQL backend against the pgvector service
     # used in production-shaped CI.  The test fixture still creates a fresh
     # schema per test, so service reuse cannot leak catalogue state.
-    runs-on: ubuntu-latest
+    # Pin ubuntu-24.04 so native postgresql-client-16 stays in Ubuntu's signed
+    # main apt repository, matching the pinned pg16 service container.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       MEMPLEX_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/memplex

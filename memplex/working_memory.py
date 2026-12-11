@@ -276,7 +276,6 @@ class WorkingMemory:
         prefix = f"{scope}::" if scope else ""
         with self._lock:
             self._prune_locked()
-            ordered = sorted(self._entries.values(), key=lambda e: e.created_at, reverse=True)
             scoped = [
                 entry
                 for key, entry in self._entries.items()

@@ -204,11 +204,9 @@ class GraphBuilder:
                 if self._graph_config
                 else 20
             )
-            same_domain_ids = sorted(
-                other.id
-                for other in all_funcs
-                if other.id != func.id and other.domain == func.domain
-            )
+            same_domain_ids = [
+                oid for oid in self._domain_ids(func.domain) if oid != func.id
+            ]
             for other_id in same_domain_ids[:max_associated]:
                     key = (func.id, other_id, EdgeType.ASSOCIATED_WITH.value)
                     rev_key = (other_id, func.id, EdgeType.ASSOCIATED_WITH.value)
@@ -392,7 +390,11 @@ class GraphBuilder:
                     if part
                 )
             )
-            vector = list(service.embed(text))
+            embed_query = getattr(service, "embed_query", None)
+            if getattr(service, "supports_stateless_query", False) and callable(embed_query):
+                vector = list(embed_query(text))
+            else:
+                vector = list(service.embed(text))
         except Exception as exc:  # noqa: BLE001 - logged degradation path
             logger.debug("semantic-similar: embed failed for %s: %s", func.id, exc)
             vector = None
@@ -439,15 +441,41 @@ class GraphBuilder:
         return {(e.source, e.target, e.edge_type) for e in graph.edges}
 
     def _resolve_by_name(self, name: str) -> str | None:
-        """Look up a Function ID by its name via the store."""
+        """Look up a Function ID by its name via the fingerprint-cached index."""
         try:
-            funcs = self._store.list_functions(limit=100000)
-            for f in funcs:
-                if f.name == name:
-                    return f.id
+            fingerprint = getattr(self._store, "_pair_fingerprint", _NO_FINGERPRINT)
+            index = getattr(self, "_id_by_name", None)
+            if index is None or getattr(
+                self, "_id_by_name_fingerprint", _NO_FINGERPRINT
+            ) != fingerprint:
+                index = {}
+                for func in self._get_all_funcs():
+                    if func.name and func.name not in index:
+                        index[func.name] = func.id
+                self._id_by_name = index
+                self._id_by_name_fingerprint = fingerprint
+            return index.get(name)
         except Exception:
             logger.debug("graph name lookup failed for %r", name, exc_info=True)
         return None
+
+    def _domain_ids(self, domain: str) -> list[str]:
+        """Sorted Function IDs in *domain*, cached per store fingerprint."""
+        fingerprint = getattr(self._store, "_pair_fingerprint", _NO_FINGERPRINT)
+        groups = getattr(self, "_ids_by_domain", None)
+        if groups is None or getattr(
+            self, "_ids_by_domain_fingerprint", _NO_FINGERPRINT
+        ) != fingerprint:
+            by_domain: dict[str, list[str]] = {}
+            for func in self._get_all_funcs():
+                if func.domain:
+                    by_domain.setdefault(func.domain, []).append(func.id)
+            for ids in by_domain.values():
+                ids.sort()
+            self._ids_by_domain = by_domain
+            self._ids_by_domain_fingerprint = fingerprint
+            groups = by_domain
+        return groups.get(domain, [])
 
     def _get_all_funcs(self) -> list[Function]:
         """Retrieve all stored Functions (cached per build batch).
@@ -512,16 +540,17 @@ class GraphBuilder:
 
     def invalidate_cache(self) -> None:
         """Clear the internal function list and embedding caches."""
-        if hasattr(self, "_funcs_cache"):
-            del self._funcs_cache
-        if hasattr(self, "_embedding_cache"):
-            del self._embedding_cache
-        if hasattr(self, "_name_entries"):
-            del self._name_entries
-        if hasattr(self, "_conflict_groups"):
-            del self._conflict_groups
-        if hasattr(self, "_name_by_id"):
-            del self._name_by_id
+        for attr in (
+            "_funcs_cache",
+            "_embedding_cache",
+            "_name_entries",
+            "_conflict_groups",
+            "_name_by_id",
+            "_id_by_name",
+            "_ids_by_domain",
+        ):
+            if hasattr(self, attr):
+                delattr(self, attr)
 
 
 # ── Rule-based fallback (no store) ───────────────────────────────────

@@ -24,72 +24,55 @@ from memplex.storage.migrations._constants import (
     MigrationIntegrityError,
 )
 
+_SYNC_FUNCTION_SIGNATURES: dict[str, str] = {
+    "memplex_sync_apply_inbound": "bytea,text",
+    "memplex_configure_sync_ingress_principal": "name,text",
+    "memplex_sync_require_canonical_entity_key": "text,text",
+    "memplex_sync_require_canonical_version": "text,text,text",
+    "memplex_sync_encode_string_array": "jsonb",
+    "memplex_configure_sync_local_identity": "text",
+    "memplex_sync_assert_delivery_quota": "text,bigint",
+    "memplex_sync_compact": "timestamptz,timestamptz,integer",
+}
 
-def _verify_application_acl(
-    cur: Any,
-    contract: ApplicationAclContract,
-    profile: str,
-    *,
-    ingress_role: str | None = None,
-) -> bool:
-    """Accept only the one documented least-privilege business ACL.
 
-    This is intentionally separate from the immutable schema fingerprint: a
-    migration run without an application principal still treats any ACL as a
-    drift signal.  Readiness supplies one exact role and therefore may allow
-    only its direct grants, never PUBLIC, column grants, grant options or
-    access to runner-owned catalogues.
-    """
-    if type(contract) is not ApplicationAclContract:
-        raise TypeError("application ACL contract must be exact ApplicationAclContract")
-    application_role = contract.role
-    tables = _APPLICATION_ACL
-    if tuple(tables) != _APPLICATION_ACL_TABLES:
-        raise AssertionError("application ACL matrix must track application tables")
+def _verify_application_production_roles(cur: Any, role_oid: int) -> None:
     cur.execute(
-        "SELECT oid, rolsuper, rolbypassrls FROM pg_catalog.pg_roles WHERE rolname=%s",
-        (application_role,),
-    )
-    role = cur.fetchone()
-    if role is None:
-        raise MigrationIntegrityError("application role ACL is unsafe")
-    if bool(role[1]) or bool(role[2]):
-        if profile == "development":
-            return False
-        raise MigrationIntegrityError("application role ACL is unsafe")
-    role_oid = int(role[0])
-    if profile == "production":
-        cur.execute(
-            """
-            WITH RECURSIVE reachable(oid) AS (
-                SELECT %s::oid
-                UNION
-                SELECT membership.roleid
-                FROM pg_catalog.pg_auth_members membership
-                JOIN reachable ON membership.member=reachable.oid
-            )
-            SELECT role.rolname, role.rolsuper, role.rolbypassrls,
-                   EXISTS (
-                       SELECT 1 FROM pg_catalog.pg_namespace namespace
-                       WHERE namespace.nspname=current_schema() AND namespace.nspowner=role.oid
-                   ) OR EXISTS (
-                       SELECT 1 FROM pg_catalog.pg_class relation
-                       JOIN pg_catalog.pg_namespace namespace ON namespace.oid=relation.relnamespace
-                       WHERE namespace.nspname=current_schema()
-                         AND relation.relname=ANY(%s) AND relation.relowner=role.oid
-                   )
-            FROM reachable JOIN pg_catalog.pg_roles role ON role.oid=reachable.oid
-            """,
-            (role_oid, [*_MANAGED_TABLES]),
+        """
+        WITH RECURSIVE reachable(oid) AS (
+            SELECT %s::oid
+            UNION
+            SELECT membership.roleid
+            FROM pg_catalog.pg_auth_members membership
+            JOIN reachable ON membership.member=reachable.oid
         )
-        for role_name, is_super, bypass_rls, owns_managed in cur.fetchall():
-            if (
-                bool(is_super)
-                or bool(bypass_rls)
-                or bool(owns_managed)
-                or str(role_name) in {"pg_read_all_data", "pg_write_all_data"}
-            ):
-                raise MigrationIntegrityError("application role can SET ROLE to unsafe privilege")
+        SELECT role.rolname, role.rolsuper, role.rolbypassrls,
+               EXISTS (
+                   SELECT 1 FROM pg_catalog.pg_namespace namespace
+                   WHERE namespace.nspname=current_schema() AND namespace.nspowner=role.oid
+               ) OR EXISTS (
+                   SELECT 1 FROM pg_catalog.pg_class relation
+                   JOIN pg_catalog.pg_namespace namespace ON namespace.oid=relation.relnamespace
+                   WHERE namespace.nspname=current_schema()
+                     AND relation.relname=ANY(%s) AND relation.relowner=role.oid
+               )
+        FROM reachable JOIN pg_catalog.pg_roles role ON role.oid=reachable.oid
+        """,
+        (role_oid, [*_MANAGED_TABLES]),
+    )
+    for role_name, is_super, bypass_rls, owns_managed in cur.fetchall():
+        if (
+            bool(is_super)
+            or bool(bypass_rls)
+            or bool(owns_managed)
+            or str(role_name) in {"pg_read_all_data", "pg_write_all_data"}
+        ):
+            raise MigrationIntegrityError("application role can SET ROLE to unsafe privilege")
+
+
+def _verify_application_schema_acl(
+    cur: Any, role_oid: int, ingress_role: str | None
+) -> None:
     cur.execute(
         """
         SELECT n.nspowner = %s, n.nspowner, a.grantee, grantee_role.rolname,
@@ -106,9 +89,7 @@ def _verify_application_acl(
         raise MigrationIntegrityError("application role schema ACL is not least privilege")
     app_usage = False
     for _is_owner, schema_owner, grantee, grantee_name, privilege, grantable in schema_rows:
-        if grantee is None:
-            continue
-        if int(grantee) == int(schema_owner):
+        if grantee is None or int(grantee) == int(schema_owner):
             continue
         if bool(grantable) or str(privilege) == "CREATE":
             raise MigrationIntegrityError("application role schema ACL is not least privilege")
@@ -120,6 +101,11 @@ def _verify_application_acl(
         raise MigrationIntegrityError("application role schema ACL is not least privilege")
     if not app_usage:
         raise MigrationIntegrityError("application role schema ACL is not least privilege")
+
+
+def _verify_application_table_acls(
+    cur: Any, role_oid: int, tables: dict[str, frozenset[str]]
+) -> None:
     cur.execute(
         """
         SELECT c.relname, c.relowner = %s, a.attname
@@ -158,9 +144,163 @@ def _verify_application_acl(
         observed[name].add(str(privilege))
     if observed != tables:
         raise MigrationIntegrityError("application role table ACL is not least privilege")
+
+
+def _verify_application_acl(
+    cur: Any,
+    contract: ApplicationAclContract,
+    profile: str,
+    *,
+    ingress_role: str | None = None,
+) -> bool:
+    """Accept only the one documented least-privilege business ACL.
+
+    This is intentionally separate from the immutable schema fingerprint: a
+    migration run without an application principal still treats any ACL as a
+    drift signal.  Readiness supplies one exact role and therefore may allow
+    only its direct grants, never PUBLIC, column grants, grant options or
+    access to runner-owned catalogues.
+    """
+    if type(contract) is not ApplicationAclContract:
+        raise TypeError("application ACL contract must be exact ApplicationAclContract")
+    application_role = contract.role
+    tables = dict(_APPLICATION_ACL)
+    if tuple(tables) != _APPLICATION_ACL_TABLES:
+        raise AssertionError("application ACL matrix must track application tables")
+    cur.execute(
+        "SELECT oid, rolsuper, rolbypassrls FROM pg_catalog.pg_roles WHERE rolname=%s",
+        (application_role,),
+    )
+    role = cur.fetchone()
+    if role is None:
+        raise MigrationIntegrityError("application role ACL is unsafe")
+    if bool(role[1]) or bool(role[2]):
+        if profile == "development":
+            return False
+        raise MigrationIntegrityError("application role ACL is unsafe")
+    role_oid = int(role[0])
+    if profile == "production":
+        _verify_application_production_roles(cur, role_oid)
+    _verify_application_schema_acl(cur, role_oid, ingress_role)
+    _verify_application_table_acls(cur, role_oid, tables)
     _verify_application_sequence_acls(cur, role_oid)
     _verify_application_function_acls(cur, role_oid, ingress_role)
     return True
+
+
+def _verify_ingress_managed_relation_acls(
+    cur: Any, application_oid: int | None
+) -> None:
+    cur.execute(
+        """
+        SELECT c.relname, c.relowner, a.grantee, a.privilege_type, a.is_grantable
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) a
+        WHERE n.nspname=current_schema() AND c.relname = ANY(%s)
+        """,
+        (list(_MANAGED_TABLES),),
+    )
+    observed_relation_acl: dict[str, set[tuple[int, str]]] = {
+        name: set() for name in _MANAGED_TABLES
+    }
+    for name, owner, grantee, privilege, grantable in cur.fetchall():
+        if int(grantee) == int(owner):
+            continue
+        if bool(grantable):
+            raise MigrationIntegrityError("ingress role relation ACL is unsafe")
+        observed_relation_acl[str(name)].add((int(grantee), str(privilege)))
+    expected_relation_acl: dict[str, set[tuple[int, str]]] = {
+        name: set() for name in _MANAGED_TABLES
+    }
+    if application_oid is not None:
+        for name, privileges in _APPLICATION_ACL.items():
+            expected_relation_acl[name] = {
+                (application_oid, privilege) for privilege in privileges
+            }
+    if observed_relation_acl != expected_relation_acl:
+        raise MigrationIntegrityError("ingress role relation ACL is unsafe")
+
+
+def _verify_ingress_sequence_acls(
+    cur: Any, role_name: str, application_oid: int | None
+) -> None:
+    for sequence_name in ("memplex_changelog_id_seq", "memplex_sync_outbox_stream_seq_seq"):
+        cur.execute(
+            "SELECT has_sequence_privilege(%s::name, %s::regclass, 'USAGE,SELECT,UPDATE')",
+            (role_name, sequence_name),
+        )
+        if cur.fetchone() != (False,):
+            raise MigrationIntegrityError("ingress role has sequence ACL")
+    for sequence_name in ("memplex_changelog_id_seq", "memplex_sync_outbox_stream_seq_seq"):
+        cur.execute(
+            """
+            SELECT c.relowner, a.grantee, a.privilege_type, a.is_grantable
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) a
+            WHERE n.nspname=current_schema() AND c.relkind='S' AND c.relname=%s
+            """,
+            (sequence_name,),
+        )
+        sequence_rows = cur.fetchall()
+        if any(bool(grantable) for _owner, _grantee, _privilege, grantable in sequence_rows):
+            raise MigrationIntegrityError("ingress role sequence ACL is unsafe")
+        observed_sequence_acl = {
+            (int(grantee), str(privilege))
+            for owner, grantee, privilege, grantable in sequence_rows
+            if int(grantee) != int(owner) and not bool(grantable)
+        }
+        expected_sequence_acl = (
+            {(application_oid, "USAGE")} if application_oid is not None else set()
+        )
+        if observed_sequence_acl != expected_sequence_acl:
+            raise MigrationIntegrityError("ingress role sequence ACL is unsafe")
+
+
+def _verify_ingress_function_acls(
+    cur: Any, role_name: str, ingress_oid: int, application_oid: int | None
+) -> None:
+    cur.execute(
+        """
+        SELECT procedure.proname, procedure.proowner, privilege.grantee,
+               privilege.privilege_type, privilege.is_grantable
+        FROM pg_catalog.pg_proc procedure
+        JOIN pg_catalog.pg_namespace namespace ON namespace.oid=procedure.pronamespace
+        CROSS JOIN LATERAL pg_catalog.aclexplode(procedure.proacl) privilege
+        WHERE namespace.nspname=current_schema() AND procedure.proname = ANY(%s)
+        ORDER BY procedure.proname, privilege.grantee, privilege.privilege_type
+        """,
+        (list(_SYNC_FUNCTIONS),),
+    )
+    observed_functions: dict[str, set[tuple[int, str]]] = {
+        name: set() for name in _SYNC_FUNCTIONS
+    }
+    for name, owner, grantee, privilege, grantable in cur.fetchall():
+        if int(grantee) == int(owner):
+            continue
+        if bool(grantable) or int(grantee) == 0 or str(privilege) != "EXECUTE":
+            raise MigrationIntegrityError("ingress role function ACL is not least privilege")
+        observed_functions[str(name)].add((int(grantee), str(privilege)))
+    expected_functions: dict[str, set[tuple[int, str]]] = {
+        name: set() for name in _SYNC_FUNCTIONS
+    }
+    expected_functions["memplex_sync_apply_inbound"].add((ingress_oid, "EXECUTE"))
+    if application_oid is not None:
+        for name in _APPLICATION_ACL_FUNCTIONS:
+            expected_functions[name].add((application_oid, "EXECUTE"))
+    if observed_functions != expected_functions:
+        raise MigrationIntegrityError("ingress role function ACL is not least privilege")
+    for function in _SYNC_FUNCTIONS:
+        signature = _SYNC_FUNCTION_SIGNATURES.get(function, "")
+        cur.execute(
+            "SELECT has_function_privilege(%s::name, %s::regprocedure, 'EXECUTE')",
+            (role_name, f"{function}({signature})"),
+        )
+        if cur.fetchone() != ((function == "memplex_sync_apply_inbound"),):
+            raise MigrationIntegrityError("ingress role function ACL is not least privilege")
+
+
 def _verify_ingress_acl(
     cur: Any,
     contract: IngressAclContract,
@@ -196,110 +336,9 @@ def _verify_ingress_acl(
     )
     _verify_ingress_schema_acls(cur, ingress_oid, application_role)
     _verify_ingress_relation_acls(cur, contract.role)
-    for sequence_name in ("memplex_changelog_id_seq", "memplex_sync_outbox_stream_seq_seq"):
-        cur.execute(
-            "SELECT has_sequence_privilege(%s::name, %s::regclass, 'USAGE,SELECT,UPDATE')",
-            (contract.role, sequence_name),
-        )
-        if cur.fetchone() != (False,):
-            raise MigrationIntegrityError("ingress role has sequence ACL")
-    cur.execute(
-        """
-        SELECT c.relname, c.relowner, a.grantee, a.privilege_type, a.is_grantable
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-        CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) a
-        WHERE n.nspname=current_schema() AND c.relname = ANY(%s)
-        """,
-        (list(_MANAGED_TABLES),),
-    )
-    observed_relation_acl: dict[str, set[tuple[int, str]]] = {
-        name: set() for name in _MANAGED_TABLES
-    }
-    for name, owner, grantee, privilege, grantable in cur.fetchall():
-        if int(grantee) == int(owner):
-            continue
-        if bool(grantable):
-            raise MigrationIntegrityError("ingress role relation ACL is unsafe")
-        observed_relation_acl[str(name)].add((int(grantee), str(privilege)))
-    expected_relation_acl: dict[str, set[tuple[int, str]]] = {
-        name: set() for name in _MANAGED_TABLES
-    }
-    if application_oid is not None:
-        for name, privileges in _APPLICATION_ACL.items():
-            expected_relation_acl[name] = {(application_oid, privilege) for privilege in privileges}
-    if observed_relation_acl != expected_relation_acl:
-        raise MigrationIntegrityError("ingress role relation ACL is unsafe")
-    for sequence_name in ("memplex_changelog_id_seq", "memplex_sync_outbox_stream_seq_seq"):
-        cur.execute(
-            """
-            SELECT c.relowner, a.grantee, a.privilege_type, a.is_grantable
-            FROM pg_catalog.pg_class c
-            JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-            CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) a
-            WHERE n.nspname=current_schema() AND c.relkind='S' AND c.relname=%s
-            """,
-            (sequence_name,),
-        )
-        sequence_rows = cur.fetchall()
-        if any(bool(grantable) for owner, grantee, privilege, grantable in sequence_rows):
-            raise MigrationIntegrityError("ingress role sequence ACL is unsafe")
-        observed_sequence_acl = {
-            (int(grantee), str(privilege))
-            for owner, grantee, privilege, grantable in sequence_rows
-            if int(grantee) != int(owner) and not bool(grantable)
-        }
-        expected_sequence_acl = (
-            {(application_oid, "USAGE")} if application_oid is not None else set()
-        )
-        if observed_sequence_acl != expected_sequence_acl:
-            raise MigrationIntegrityError("ingress role sequence ACL is unsafe")
-    cur.execute(
-        """
-        SELECT procedure.proname, procedure.proowner, privilege.grantee,
-               privilege.privilege_type, privilege.is_grantable
-        FROM pg_catalog.pg_proc procedure
-        JOIN pg_catalog.pg_namespace namespace ON namespace.oid=procedure.pronamespace
-        CROSS JOIN LATERAL pg_catalog.aclexplode(procedure.proacl) privilege
-        WHERE namespace.nspname=current_schema() AND procedure.proname = ANY(%s)
-        ORDER BY procedure.proname, privilege.grantee, privilege.privilege_type
-        """,
-        (list(_SYNC_FUNCTIONS),),
-    )
-    observed_functions: dict[str, set[tuple[int, str]]] = {
-        name: set() for name in _SYNC_FUNCTIONS
-    }
-    for name, owner, grantee, privilege, grantable in cur.fetchall():
-        if int(grantee) == int(owner):
-            continue
-        if bool(grantable) or int(grantee) == 0 or str(privilege) != "EXECUTE":
-            raise MigrationIntegrityError("ingress role function ACL is not least privilege")
-        observed_functions[str(name)].add((int(grantee), str(privilege)))
-    expected_functions: dict[str, set[tuple[int, str]]] = {
-        name: set() for name in _SYNC_FUNCTIONS
-    }
-    expected_functions["memplex_sync_apply_inbound"].add((ingress_oid, "EXECUTE"))
-    if application_oid is not None:
-        for name in _APPLICATION_ACL_FUNCTIONS:
-            expected_functions[name].add((application_oid, "EXECUTE"))
-    if observed_functions != expected_functions:
-        raise MigrationIntegrityError("ingress role function ACL is not least privilege")
-    for function in _SYNC_FUNCTIONS:
-        signature = "bytea,text" if function == "memplex_sync_apply_inbound" else (
-            "name,text" if function == "memplex_configure_sync_ingress_principal" else
-            "text,text" if function == "memplex_sync_require_canonical_entity_key" else
-            "text,text,text" if function == "memplex_sync_require_canonical_version" else
-            "jsonb" if function == "memplex_sync_encode_string_array" else
-            "text" if function == "memplex_configure_sync_local_identity" else
-            "text,bigint" if function == "memplex_sync_assert_delivery_quota" else
-            "timestamptz,timestamptz,integer" if function == "memplex_sync_compact" else ""
-        )
-        cur.execute(
-            "SELECT has_function_privilege(%s::name, %s::regprocedure, 'EXECUTE')",
-            (contract.role, f'{function}({signature})'),
-        )
-        if cur.fetchone() != ((function == "memplex_sync_apply_inbound"),):
-            raise MigrationIntegrityError("ingress role function ACL is not least privilege")
+    _verify_ingress_sequence_acls(cur, contract.role, application_oid)
+    _verify_ingress_managed_relation_acls(cur, application_oid)
+    _verify_ingress_function_acls(cur, contract.role, ingress_oid, application_oid)
     return True
 
 

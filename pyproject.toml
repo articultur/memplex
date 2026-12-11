@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=83.0", "wheel"]  # PYSEC-2026-3447
+requires = ["setuptools>=84.1", "wheel"]  # clears PYSEC-2026-3447 & GHSA-xmj3-9gf7-h52w
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -57,7 +57,7 @@ embedding = [
 extractors = [
     "pdfplumber>=0.9.0,<1",
     "python-docx>=0.8.11,<2",
-    "Pillow>=9.0,<13",
+    "Pillow>=9.0,<14",
     "pytesseract>=0.3.10,<1",
 ]
 vector = [
@@ -105,8 +105,8 @@ dev = [
     # ``python -m build --no-isolation`` is an explicit release/package-data
     # contract in the test suite, so the selected backend must exist in the
     # locked development environment rather than arriving from ambient tools.
-    "setuptools>=83,<84",  # PYSEC-2026-3447
-    "wheel>=0.48,<1",  # pair with setuptools 83 (dependabot PR pending)
+    "setuptools>=84.1,<85",  # clears PYSEC-2026-3447 & GHSA-xmj3-9gf7-h52w
+    "wheel>=0.48,<1",
     "mypy>=1.13,<2",
     # PyYAML stubs: unblock yaml-importing modules (config, wiki/compiler,
     # adapters/yaml_edit, core/dictionaries) for the mypy gate.
@@ -115,9 +115,8 @@ dev = [
     "pytest-asyncio>=0.21",
     "pytest-cov>=4.0",
     "pytest-timeout>=2.3,<3",  # per-test hard stop; CI passes --timeout=120
-    # ruff 0.16 broadened default rule selection; the codebase is lint-clean on
-    # the 0.15 line. Cap until the codebase is migrated to the newer defaults.
-    "ruff>=0.1.0,<0.17",
+    # ruff 0.17 removes unused DTZ noqa checks flagged by RUF100.
+    "ruff>=0.1.0,<0.18",
     # HTTP adapter deps so test_sync / test_http_api run under a plain dev install
     "fastapi>=0.100.0,<1",
     "uvicorn>=0.23.0,<1",
@@ -265,6 +264,9 @@ files = [
     "memplex/processing/merger/confidence_calculator.py",
     "memplex/processing/merger/conflict_resolver.py",
     "memplex/retrieval/__init__.py",
+    "memplex/retrieval/bm25.py",
+    "memplex/retrieval/session_evidence.py",
+    "memplex/retrieval/trust_policy.py",
     # Remaining storage tree: feedback stores, the sync repositories, and the
     # migration runners.
     "memplex/storage/__init__.py",
@@ -285,14 +287,29 @@ files = [
     "memplex/storage/postgres_sync.py",
     "memplex/wiki/__init__.py",
     "memplex/wiki/compiler.py",
+    # Wave 3 typed-boundary expansion (148 / 151 non-plugin modules):
+    "memplex/adapters/hermes_memory_provider.py",
+    "memplex/adapters/http_api.py",
+    "memplex/capacity_chaos.py",
+    "memplex/capture_identity.py",
+    "memplex/core/associator/term_mapper.py",
+    "memplex/core/extractors/docx.py",
+    "memplex/core/extractors/image.py",
+    "memplex/core/extractors/pdf.py",
+    "memplex/factual_capture.py",
+    "memplex/factual_lineage.py",
+    "memplex/llm/factual_capture.py",
+    "memplex/llm/providers/anthropic.py",
+    "memplex/llm/providers/local.py",
+    "memplex/peer_mesh.py",
+    "memplex/peer_mesh_transport.py",
+    "memplex/premise_resolution.py",
+    "memplex/storage/lite/single_writer.py",
 ]
-# Deliberately outside the gate: memplex/capacity_chaos.py (large legacy
-# annotation debt), memplex/retrieval/{embedding,dedup}.py (function-level
-# numpy use trips the numpy 2.x stubs' python_version>=3.12 syntax; faiss),
-# memplex/core/associator/term_mapper.py (sentence-transformers),
-# memplex/core/extractors/{docx,image,pdf}.py and
-# memplex/llm/providers/{anthropic,local}.py (optional-extra imports), and
-# memplex/adapters/hermes_memory_provider.py (external Hermes package).
+# Deliberately outside the gate (only 3 numpy-2.x Python>=3.12 stub modules
+# remain): memplex/retrieval/{embedding,dedup}.py and
+# memplex/storage/lite/vector_index.py (their numpy stubs use PEP 695 ``type``
+# syntax under python_version = "3.11").
 python_version = "3.11"
 # follow_imports stays "skip": "silent" pulls the numpy 2.x stubs into the
 # analysis (gate modules import numpy at module level) and their 3.12-only
@@ -321,7 +338,18 @@ include = ["memplex*"]
 # locally the package exists and mypy passes. Declared missing-import-
 # tolerant so both environments check identically.
 [[tool.mypy.overrides]]
-module = "sentence_transformers"
+module = [
+    "sentence_transformers",
+    "docx",
+    "pdfplumber",
+    "fitz",
+    "pytesseract",
+    "PIL",
+    "PIL.*",
+    "anthropic",
+    "openai",
+    "agent.memory_provider",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
@@ -352,14 +380,12 @@ line-length = 100
 "memplex/core/extractors/pdf.py" = ["F401"]
 # Unused optional import
 "memplex/storage/__init__.py" = ["F401"]
-# Intentionally assigned variable
-"memplex/service.py" = ["F841"]
 "tests/test_hooks.py" = ["E741"]
 
 [tool.ruff.lint.mccabe]
-# Complexity freeze-gate: 25 is the current ceiling; known-debt functions
-# carry inline "# noqa: C901" markers in source, so any NEW violation fails CI.
-max-complexity = 25
+# Complexity ratchet: max 20 with zero `# noqa: C901` suppressions anywhere
+# in `memplex/` or `tests/`.
+max-complexity = 20
 
 [tool.importlinter]
 root_package = "memplex"
@@ -410,6 +436,15 @@ source_modules = [
     "memplex.worker",
     "memplex.working_memory",
     "memplex.context",
+    "memplex.capture_identity",
+    "memplex.consolidation",
+    "memplex.entity_hubs",
+    "memplex.factual_capture",
+    "memplex.factual_lineage",
+    "memplex.operations_assets",
+    "memplex.peer_mesh",
+    "memplex.peer_mesh_transport",
+    "memplex.premise_resolution",
 ]
 forbidden_modules = ["memplex.adapters"]
 
@@ -457,6 +492,19 @@ type = "forbidden"
 source_modules = ["memplex.context"]
 forbidden_modules = ["memplex.service", "memplex.storage", "memplex.adapters"]
 
+[[tool.importlinter.contracts]]
+name = "PostgreSQL storage never imports Lite storage"
+type = "forbidden"
+source_modules = [
+    "memplex.storage.postgres",
+    "memplex.storage.postgres_sync",
+    "memplex.storage.postgres_backup",
+    "memplex.storage.postgres_resources",
+    "memplex.storage.postgres_tasks",
+    "memplex.storage.migrations",
+]
+forbidden_modules = ["memplex.storage.lite"]
+
 [tool.ruff.lint]
 # C901 (mccabe) rides on top of the default rule set as a complexity freeze-gate.
 extend-select = ["C901", "E7"]
@@ -468,8 +516,6 @@ ignore = [
     "F401",
     # Factory registration at end of module files
     "E402",
-    # Intentionally assigned-but-unused variables in benchmark stubs
-    "F841",
 ]
 
 
@@ -490,4 +536,10 @@ name = "local"
 dev = [
     "pytest-timeout>=2.3,<3",
 ]
+
+# Pin canonical PyPI so local user-level uv.toml mirrors do not fail
+# `uv lock --check` or isolated release builds against uv.lock hashes.
+[[tool.uv.index]]
+url = "https://pypi.org/simple"
+default = true
 

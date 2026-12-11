@@ -103,12 +103,6 @@ def test_remove_wins_for_concurrent_delete_vs_write():
 
 def test_fact_supersession_edge_not_wall_clock():
     old_fact = _obj("f1", kind="fact", payload=b"mysql", vector=VersionVector({"a": 1}))
-    new_fact = _obj(
-        "f2",
-        kind="fact",
-        payload=b"postgres",
-        vector=VersionVector({"a": 2}),
-    )
     # remote knows the correction; local still holds the old fact
     # WITHOUT the edge (it hasn't seen f2 yet) -- the supersession is
     # visible on the new side.

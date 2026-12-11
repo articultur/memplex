@@ -3,7 +3,7 @@
 import logging
 import os
 from collections.abc import Callable
-from typing import Optional
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -19,10 +19,10 @@ class ImageExtractor:
     Priority: External provider > Internal OCR
     """
 
-    def __init__(self):
-        self._ocr_available = None
-        self._external_ocr: Callable | None = None
-        self._external_vision: Callable | None = None
+    def __init__(self) -> None:
+        self._ocr_available: bool | None = None
+        self._external_ocr: Callable[[str], str | None] | None = None
+        self._external_vision: Callable[..., dict[str, Any] | None] | None = None
         self._vision_timeout = 60  # seconds
         self._vision_max_retries = 2
 
@@ -152,6 +152,8 @@ class ImageExtractor:
         Providers registered before the ``prompt`` parameter existed accept
         only ``(image_path)``; fall back to the legacy call for those.
         """
+        if self._external_vision is None:
+            return None
         if prompt is not None:
             try:
                 return self._external_vision(image_path, prompt=prompt)
@@ -160,7 +162,7 @@ class ImageExtractor:
                 return self._external_vision(image_path)
         return self._external_vision(image_path)
 
-    def extract_full(self, image_path: str, vision_result: dict | None = None) -> dict:
+    def extract_full(self, image_path: str, vision_result: dict | None = None) -> dict[str, Any]:
         """
         Extract both OCR text and optionally pre-extracted vision understanding.
 
@@ -177,7 +179,7 @@ class ImageExtractor:
             - has_vision: whether vision was provided or extracted
             - combined_text: OCR + Vision text for paragraph extraction
         """
-        result = {
+        result: dict[str, Any] = {
             "ref": image_path,
             "type": "image",
             "ocr_text": None,

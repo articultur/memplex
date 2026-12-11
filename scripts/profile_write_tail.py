@@ -25,8 +25,8 @@ if str(_PROJECT_ROOT) not in sys.path:
 os.environ.setdefault("MEMPLEX_STORAGE_BACKEND", "lite")
 os.environ.setdefault("MEMPLEX_LLM_QUERY_ENHANCEMENT", "false")
 
-from memplex.config import load_config  # noqa: E402
-from memplex.service import MemplexService  # noqa: E402
+from memplex.config import load_config
+from memplex.service import MemplexService
 
 N_SEED = int(sys.argv[1]) if len(sys.argv) > 1 else 50000
 TAIL_BATCHES = int(sys.argv[2]) if len(sys.argv) > 2 else 25

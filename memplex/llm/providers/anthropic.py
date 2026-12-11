@@ -2,6 +2,7 @@
 
 import json
 import logging
+from typing import Any
 
 from memplex.llm.providers._common import (
     classify_intent_prompt,
@@ -37,7 +38,7 @@ class AnthropicProvider:
         model: str = "claude-sonnet-4-6",
         max_tokens: int = 2048,
         *,
-        client=None,
+        client: Any = None,
     ) -> None:
         if client is None:
             if anthropic is None:

@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -95,8 +96,8 @@ class PeerMeshService:
         replica_id: str,
         peers: list[str],
         fetcher: Fetcher,
-        snapshot,
-        commit,
+        snapshot: Callable[[], dict[str, MeshObject]],
+        commit: Callable[[dict[str, MeshObject]], Any],
     ) -> None:
         self.replica_id = replica_id
         self.peers = list(peers)

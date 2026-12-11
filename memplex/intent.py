@@ -39,6 +39,33 @@ logger = logging.getLogger(__name__)
 # ── Memory type classification ────────────────────────────────────────
 
 
+_OBS_KEYWORDS_EN_RE = re.compile(
+    r"\b(?:observe[ds]?|observing|notice[ds]?|noticing|happened|occurred)\b",
+    re.IGNORECASE,
+)
+_OBS_KEYWORDS_ZH = ("事件", "观察", "发生", "记录")
+
+_PREF_KEYWORDS_EN_RE = re.compile(
+    r"\b(?:prefer(?:s|red)?|like[sd]?|dislike[sd]?|want(?:s|ed)?|always|never)\b",
+    re.IGNORECASE,
+)
+_PREF_KEYWORDS_ZH = ("喜欢", "偏好", "讨厌", "倾向", "总是", "从不")
+
+_FACT_KEYWORDS_EN_RE = re.compile(
+    r"\b(?:is|are|means|defined\s+as|refers\s+to)\b",
+    re.IGNORECASE,
+)
+_FACT_KEYWORDS_ZH = ("是", "意味着", "定义为", "指的是", "事实")
+
+# Large structured UI/trajectory/log dumps contain incidental words like
+# "Preferences", "like", or "is" inside accessibility trees or traces; they
+# represent episodic/procedural records rather than personal preferences.
+_STRUCTURED_DUMP_RE = re.compile(
+    r"\[trajectory\s|\bobs=|\baction=|\bthought=|https?://",
+    re.IGNORECASE,
+)
+
+
 def detect_memory_type(text: str) -> str:
     """Heuristic: classify text into a memory type.
 
@@ -47,60 +74,19 @@ def detect_memory_type(text: str) -> str:
     """
     text_lower = text.lower()
 
-    # Observation patterns
-    obs_keywords = [
-        "observe",
-        "observed",
-        "noticed",
-        "happened",
-        "occurred",
-        "事件",
-        "观察",
-        "发生",
-        "记录",
-    ]
-    if any(k in text_lower for k in obs_keywords):
+    if len(text) > 500 and _STRUCTURED_DUMP_RE.search(text):
+        return "function"
+
+    # Observation patterns (word-boundary EN, substring ZH).
+    if _OBS_KEYWORDS_EN_RE.search(text_lower) or any(k in text_lower for k in _OBS_KEYWORDS_ZH):
         return "observation"
 
-    # Preference patterns
-    pref_keywords = [
-        "prefer",
-        "like",
-        "dislike",
-        "want",
-        "always",
-        "never",
-        "喜欢",
-        "偏好",
-        "讨厌",
-        "倾向",
-        "总是",
-        "从不",
-    ]
-    if any(k in text_lower for k in pref_keywords):
+    # Preference patterns (word-boundary EN, substring ZH).
+    if _PREF_KEYWORDS_EN_RE.search(text_lower) or any(k in text_lower for k in _PREF_KEYWORDS_ZH):
         return "preference"
 
-    # Fact patterns.
-    # English keywords use word-boundary matching so that substrings inside
-    # unrelated words ("is" in "this"/"history"/"list") do not false-positive.
-    fact_keywords_en = [
-        "is",
-        "are",
-        "means",
-        "defined as",
-        "refers to",
-    ]
-    # CJK has no word boundaries; keep substring matching for Chinese.
-    fact_keywords_zh = [
-        "是",
-        "意味着",
-        "定义为",
-        "指的是",
-        "事实",
-    ]
-    if any(re.search(rf"\b{re.escape(k)}\b", text_lower) for k in fact_keywords_en):
-        return "fact"
-    if any(k in text_lower for k in fact_keywords_zh):
+    # Fact patterns (word-boundary EN, substring ZH).
+    if _FACT_KEYWORDS_EN_RE.search(text_lower) or any(k in text_lower for k in _FACT_KEYWORDS_ZH):
         return "fact"
 
     # Default: function (procedural / action-oriented)
@@ -262,3 +248,73 @@ def detect_scope_by_keywords(text: str) -> QueryScope:
         return QueryScope.IMMEDIATE
     top_scopes = [s for s, v in scores.items() if v == max_score]
     return QueryScope.ALL if len(top_scopes) > 1 else top_scopes[0]
+
+
+# ── Counting / enumeration intent detection ───────────────────────────
+
+_COUNTING_EN_RE = re.compile(
+    r"\bhow\s+(?:many|often)\b"
+    r"|\bhow\s+much\s+(?:have|has|had|did|do|does|in\s+total|money|time|was|were)\b"
+    r"|\b(?:total\s+(?:number|count)|number\s+of|count\s+of|in\s+total)\b"
+    r"|\b(?:count|tally|sum\s+up|enumerate|list\s+all|list\s+every|name\s+all|name\s+every|what\s+(?:are|were)\s+all)\b"
+    r"|\b(?:each|every)\s+time\b",
+    re.IGNORECASE,
+)
+
+_COUNTING_ZH_RE = re.compile(
+    r"多少(?:次|个|场|件|天|周|个月|月|年|种|本|部|项|家|位|名|小时|分钟|钱)"
+    r"|几(?:次|个|场|件|天|周|个月|月|年|种|本|部|项|家|位|名|小时|分钟)"
+    r"|一共|总共|总计|合计|有多少|统计|汇总|盘点|列出(?:全部|所有)|历次|跨会话"
+)
+
+
+def is_counting_query(text: str) -> bool:
+    """Return True when *text* asks to count, total, or enumerate instances."""
+    if not text or not text.strip():
+        return False
+    return bool(_COUNTING_EN_RE.search(text) or _COUNTING_ZH_RE.search(text))
+
+
+# ── Procedural / troubleshooting intent detection ─────────────────────
+
+_PROCEDURAL_EN_RE = re.compile(
+    r"\bhow\s+(?:to|do\s+(?:i|we|you)|can\s+(?:i|we))\b"
+    r"|\b(?:steps?\s+to|procedure|runbook|playbook|workflow|troubleshoot(?:ing)?|"
+    r"debug(?:ging)?|workaround|fix(?:ing)?|resolve|resolution|error|exception|"
+    r"traceback|gotcha|pitfall)\b",
+    re.IGNORECASE,
+)
+
+_PROCEDURAL_ZH_RE = re.compile(
+    r"怎么(?:办|做|解决|排查|修复|部署|配置|回滚)"
+    r"|如何(?:解决|排查|修复|部署|配置|回滚|处理)"
+    r"|步骤|流程|排查|报错|异常|故障|绕过|规避|踩坑|指南"
+)
+
+
+def is_procedural_query(text: str) -> bool:
+    """Return True when *text* asks how to perform, debug, or resolve something."""
+    if not text or not text.strip():
+        return False
+    return bool(_PROCEDURAL_EN_RE.search(text) or _PROCEDURAL_ZH_RE.search(text))
+
+
+# ── Preference / recommendation intent detection ─────────────────────
+
+_PREFERENCE_QUERY_EN_RE = re.compile(
+    r"\b(?:suggest(?:ions?)?|recommend(?:ation)?s?|prefer(?:ence|red|s)?|"
+    r"favou?rite|complement\s+my|suitable\s+for\s+me|might\s+(?:i\s+)?find\s+interesting|"
+    r"good\s+(?:fit|match)\s+for\s+me|tailored\s+to\s+me)\b",
+    re.IGNORECASE,
+)
+
+_PREFERENCE_QUERY_ZH_RE = re.compile(
+    r"推荐|建议|偏好|喜欢|最爱|适合我|符合我"
+)
+
+
+def is_preference_query(text: str) -> bool:
+    """Return True when *text* asks for personalized recommendations or preferences."""
+    if not text or not text.strip():
+        return False
+    return bool(_PREFERENCE_QUERY_EN_RE.search(text) or _PREFERENCE_QUERY_ZH_RE.search(text))

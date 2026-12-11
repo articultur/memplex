@@ -120,6 +120,39 @@ def load_managed_identity(
     )
 
 
+def _validate_managed_identity_paths(
+    value: dict[str, Any], expected_host_root: str | Path
+) -> None:
+    for field in ("project_path", "python", "source_root", "host_root"):
+        if not Path(value[field]).is_absolute():
+            raise _invalid(f"{field} must be an absolute path")
+
+    interpreter = Path(value["python"])
+    if not interpreter.is_file() or not os.access(interpreter, os.X_OK):
+        raise _invalid("recorded Python interpreter is unavailable or not executable")
+    for field in ("source_root", "host_root"):
+        if not Path(value[field]).is_dir():
+            raise _invalid(f"{field} directory is unavailable")
+
+    recorded_host_root = Path(value["host_root"])
+    try:
+        canonical_recorded_root = recorded_host_root.resolve(strict=True)
+        requested_expected_root = Path(expected_host_root).expanduser()
+        if not requested_expected_root.is_absolute():
+            raise _invalid("expected host_root must be absolute")
+        canonical_expected_root = requested_expected_root.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise _invalid("host_root binding cannot be resolved") from exc
+    if str(recorded_host_root) != str(canonical_recorded_root):
+        raise _invalid("host_root must be a canonical path")
+    try:
+        same_host = os.path.samefile(canonical_recorded_root, canonical_expected_root)
+    except OSError as exc:
+        raise _invalid("host_root binding cannot be compared") from exc
+    if not same_host:
+        raise _invalid("host_root does not match the actual installation root")
+
+
 def validate_managed_identity(
     value: Any,
     *,
@@ -161,33 +194,5 @@ def validate_managed_identity(
     if type(managed.get("schema_version")) is not int or managed["schema_version"] != 1:
         raise _invalid("managed schema_version must be integer 1")
 
-    for field in ("project_path", "python", "source_root", "host_root"):
-        if not Path(value[field]).is_absolute():
-            raise _invalid(f"{field} must be an absolute path")
-
-    interpreter = Path(value["python"])
-    if not interpreter.is_file() or not os.access(interpreter, os.X_OK):
-        raise _invalid("recorded Python interpreter is unavailable or not executable")
-    for field in ("source_root", "host_root"):
-        if not Path(value[field]).is_dir():
-            raise _invalid(f"{field} directory is unavailable")
-
-    recorded_host_root = Path(value["host_root"])
-    try:
-        canonical_recorded_root = recorded_host_root.resolve(strict=True)
-        requested_expected_root = Path(expected_host_root).expanduser()
-        if not requested_expected_root.is_absolute():
-            raise _invalid("expected host_root must be absolute")
-        canonical_expected_root = requested_expected_root.resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise _invalid("host_root binding cannot be resolved") from exc
-    if str(recorded_host_root) != str(canonical_recorded_root):
-        raise _invalid("host_root must be a canonical path")
-    try:
-        same_host = os.path.samefile(canonical_recorded_root, canonical_expected_root)
-    except OSError as exc:
-        raise _invalid("host_root binding cannot be compared") from exc
-    if not same_host:
-        raise _invalid("host_root does not match the actual installation root")
-
+    _validate_managed_identity_paths(value, expected_host_root)
     return dict(value)

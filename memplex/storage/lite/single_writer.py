@@ -44,7 +44,7 @@ class SingleWriterQueue:
     """One dedicated mutation thread; submit() blocks for the result."""
 
     def __init__(self) -> None:
-        self._queue: queue.Queue[_Job] = queue.Queue()
+        self._queue: queue.Queue[_Job | None] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._start_lock = threading.Lock()
         self._writer_ident: int | None = None

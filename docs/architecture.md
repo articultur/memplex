@@ -79,11 +79,16 @@ disable these guards. Existing data is not migrated or re-extracted.
 PostgreSQL cold retrieval combines Functions and Facts in its lexical search
 leg, with explicit per-table ACL predicates and forced RLS. Fact text uses
 subject, predicate and object; final assembly still re-reads committed sources
-and enforces current visibility, validity and injection filtering. The vector
-leg remains Function-only. No raw-paragraph, Observation or Preference fallback
-is added. Fact lexical vectors are computed at query time without a schema
-change: candidate/result limits do not bound the underlying database scan cost,
-and large-corpus latency has not been established by the correctness tests.
+and enforces current visibility, validity and injection filtering. The pgvector
+leg remains Function-only, while bounded BM25 helpers cover `Preference`
+(`search_preferences`) and raw paragraphs (`search_paragraphs`, plus opt-in
+`MEMPLEX_PARAGRAPH_FUSION=primary|mixed` in `vector_search`); write-side
+`MEMPLEX_TRUST_TIER2_CAP` and paragraph maintenance methods (`list_paragraphs`,
+`mark_paragraphs_consolidated`, `evict_paragraphs`) also give `consolidation.py`
+and `entity_hubs.py` PostgreSQL parity. Fact lexical vectors are computed at
+query time without a schema change: candidate/result limits do not bound the
+underlying database scan cost, and large-corpus latency has not been established
+by the correctness tests.
 
 ### Top-level quick reference
 
@@ -121,7 +126,7 @@ query_explainer.py    Product-facing retrieval trace translator
 query_pipeline.py     QueryPipeline: 6-stage read-side query path delegated from service.query
 readiness_evidence.py G003/G004 fail-closed signed deployment evidence
 release.py            Fail-closed release metadata + artifact contracts
-retrieval/            Search and ranking (embedding, multi-path, reranker, dedup)
+retrieval/            Search and ranking (bm25, session_evidence, trust_policy, embedding, multi-path, reranker, dedup)
 serialization.py      Layer-neutral dataclass→JSON serializer (leaf) ¹
 service.py            MemplexService orchestration facade
 premise_resolution.py B1 maintenance pass: LLM inference-level stale-supersession stamps ⁴
@@ -470,18 +475,21 @@ or renaming a file in this seven-file cluster requires updating **both**
 
 ## Machine-enforced gates (CI)
 
-- **Hexagonal contract** (`import-linter`, `lint-imports` in CI): the domain
-  and storage layers listed in `pyproject.toml [tool.importlinter]` may never
-  import `memplex.adapters`. `memplex.serialization.py` exists so shared
-  serializers do not force domain→adapter imports.
-- **Complexity freeze** (ruff `C901`, max 25): any function whose complexity
-  exceeds 25 fails CI. The one remaining known-debt hot spot carries an
-  inline `# noqa: C901  documented known debt` marker (the ACL access probe
-  in `storage/pool.py`); adding a new >25-complexity function — or a new
-  noqa marker without the "documented known debt" justification — fails
-  review.
-- **Typed boundary** (mypy): the file list in `[tool.mypy] files` is itself
-  pinned by `tests/test_release_workflows.py` — extend both together.
+- **Hexagonal contract** (`import-linter`, `lint-imports` in CI): 5 contracts in
+  `pyproject.toml [tool.importlinter]` ensure domain/storage/top-level leaf
+  modules never import `memplex.adapters` and PostgreSQL storage never imports
+  `memplex.storage.lite`. `memplex/serialization.py` and shared retrieval
+  helpers (`memplex/retrieval/{bm25,session_evidence,trust_policy}.py`) prevent
+  reverse layer dependencies.
+- **Complexity ratchet** (ruff `C901`, max 20): any function whose complexity
+  exceeds 20 in `memplex/` or `tests/` fails CI, with **zero `# noqa: C901`
+  suppressions**.
+- **Lint hygiene** (ruff `<0.18`): unused local variables (`F841`) are enforced
+  globally across `memplex/` and `tests/` alongside targeted style/bugbear rules.
+- **Typed boundary** (mypy): **148 / 151 non-plugin modules (98%)** are pinned
+  in `pyproject.toml [tool.mypy] files` (`disallow_untyped_defs = true`),
+  leaving only the 3 numpy-2.x Python>=3.12 stub modules outside; that file
+  list is pinned by `tests/test_release_workflows.py` — extend both together.
 
 ## Known oversized files and split roadmap
 
@@ -496,7 +504,7 @@ quoting them in a review.
 | `service.py` | ~2275 | Query path extracted to `query_pipeline.py` (6-stage `QueryPipeline`, ~440 lines); `query()` is now a thin delegate. Next slices by independence: sync lifecycle block (`sync_status`/`drain_sync`/`pull_sync`), then the health/status block (`health`/`runtime_status`/`operations_metrics_status`/`readiness_status`/`_sync_health`). |
 | `storage/lite/store.py` | ~2204 | Lite backend monolith. Candidate: split the FTS5 search-index sidecar and the COW/journal durability machinery out of the store class. |
 | `storage/postgres.py` | ~2158 | Postgres business store. Candidate: split the request-scoped ACL facade from the pool-backed CRUD core. |
-| `storage/pool.py` | ~1896 | Connection pools + readiness seal; holds the last `noqa: C901` (`_probe_application_access`). Candidate: move the readiness probe/ACL matrix verification into its own module reading `_constants._APPLICATION_ACL`. |
+| `storage/pool.py` | ~1950 | Connection pools + readiness seal (`_probe_application_access` decomposed to `C901 <= 20`, zero `# noqa: C901`). Future candidate: extract readiness probe/ACL matrix verification into its own module reading `_constants._APPLICATION_ACL`. |
 
 Split priority: `cli.py` and `service.py` first (both sit on the
 user-facing orchestration path and accrete per-feature methods fastest),
@@ -530,7 +538,7 @@ and signature equality against the `SyncRepository` Protocol in CI.
 ## Testing topology
 
 - `tests/` (lite suite): CI matrix ubuntu/macos × py3.11–3.13, coverage
-  gate ≥68% (actual ~80%).
+  gate ≥75% (actual ~80%).
 - Real-PostgreSQL suites (`test_postgres_integration.py`,
   `test_postgres_backup_integration.py`, `test_sync_postgres_integration.py`)
   run against a real database: locally via the self-contained `pgserver`

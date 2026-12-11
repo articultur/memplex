@@ -106,7 +106,7 @@ def main() -> int:
                         if b.get("type") == "text"
                     )
                     break
-                except Exception:
+                except (httpx.HTTPError, ValueError, OSError):
                     time.sleep(min(60, 5 * 2**attempt))
             match = _re.search(r"\b(D1|D2|D3|S)\b", text)
             code = match.group(1) if match else ""
@@ -130,7 +130,7 @@ def main() -> int:
 
     from collections import Counter, defaultdict
 
-    rows = [json.loads(l) for l in out_path.read_text().splitlines() if l.strip()]
+    rows = [json.loads(line) for line in out_path.read_text().splitlines() if line.strip()]
     final = {r["question_id"]: r for r in rows}
     counts = Counter(r["code"] for r in final.values())
     by_type: dict[str, Counter] = defaultdict(Counter)

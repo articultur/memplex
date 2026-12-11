@@ -454,8 +454,9 @@ class LiteFeedbackStore:
             for fb in self._records
             if fb.memory_id == memory_id and self._visible(fb, context)
         ]
+        # Naive sentinel only orders non-datetime fallbacks relative to each other.
         matching.sort(
-            key=lambda fb: fb.timestamp if isinstance(fb.timestamp, datetime) else datetime.min,  # noqa: DTZ901 - naive sentinel only orders non-datetime fallbacks
+            key=lambda fb: fb.timestamp if isinstance(fb.timestamp, datetime) else datetime.min,
             reverse=True,
         )
         return matching[:limit]

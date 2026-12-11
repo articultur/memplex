@@ -246,6 +246,8 @@ def build_release_artifacts(
         raw.mkdir()
         cache = workspace / "npm-cache"
         env = os.environ.copy()
+        env.pop("UV_DEFAULT_INDEX", None)
+        env.pop("UV_INDEX_URL", None)
         env.update(
             {
                 "LANG": "C",
@@ -253,6 +255,7 @@ def build_release_artifacts(
                 "PYTHONHASHSEED": "0",
                 "SOURCE_DATE_EPOCH": str(source_date_epoch),
                 "TZ": "UTC",
+                "UV_NO_CONFIG": "1",
                 "UV_OFFLINE": "1",
                 "npm_config_cache": str(cache),
                 "npm_config_ignore_scripts": "true",
@@ -263,6 +266,7 @@ def build_release_artifacts(
             "uv",
             "build",
             "--offline",
+            "--no-config",
             "--quiet",
             "--no-progress",
             "--no-create-gitignore",

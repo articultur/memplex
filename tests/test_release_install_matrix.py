@@ -216,7 +216,9 @@ def test_npm_tgz_fresh_install_reinstall_dry_run_and_uninstall_are_isolated(
 ) -> None:
     env = _isolated_env(tmp_path)
     node_major = int(_run(["node", "--version"], cwd=tmp_path, env=env).stdout.split(".")[0][1:])
-    assert node_major in {22, 24}
+    # CI matrix pins Node 22 and 24 (enforced in test_release_workflows.py);
+    # local developer hosts may run newer LTS lines such as Node 26+.
+    assert node_major >= 22
     prefix = tmp_path / "npm-prefix"
     package = release_bundle / "memplex-3.4.0.tgz"
     install = [

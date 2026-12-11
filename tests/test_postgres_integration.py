@@ -9906,3 +9906,153 @@ def test_function_role_update_disabled_writer_clears_vector_for_enabled_reader(p
         if disabled_resources is not None:
             disabled_resources.close()
         vector_resources.close()
+
+
+def test_real_pg_natural_language_fallback_and_superseded_forwarding(pg_function_dsn, monkeypatch):
+    """Real PG (vector_dim=0): natural-language stopword questions like
+    'Where do I live?' must recall live facts/functions AND forward
+    premise_superseded chains on Functions, Facts, Preferences, and Paragraphs,
+    while failing closed across ACL boundaries."""
+    from memplex.models import Fact, Paragraph, Preference
+    from memplex.models.paragraph import persisted_paragraph_id
+
+    resources = _ready_resources(pg_function_dsn, 0)
+    try:
+        store = PostgresMemoryStore(dsn=pg_function_dsn, ready_pool=resources.ready_pool)
+        alice = _authorization(tenant="nl-pg-team", subject="alice", workspace="ws-1", session="s1")
+        bob = _authorization(tenant="nl-pg-team", subject="bob", workspace="ws-2", session="s2")
+        alice_store = store.authorized(alice)
+        bob_store = store.authorized(bob)
+
+        # 1. Natural-language lexical fallback on Function + Fact without pgvector.
+        old_fn = _func(
+            "nl-fn-old",
+            "I live in Berlin with my two cats",
+            trigger=[_fv("I live in Berlin with my two cats")],
+        )
+        old_fn.namespace = {
+            "premise_superseded": "2026-04-01T00:00:00+00:00",
+            "superseded_by": "nl-fn-new",
+        }
+        new_fn = _func(
+            "nl-fn-new",
+            "The moving boxes arrived at our new flat in Vienna",
+            trigger=[_fv("The moving boxes arrived at our new flat in Vienna")],
+        )
+        alice_store.add(old_fn, SRC)
+        alice_store.add(new_fn, SRC)
+
+        # Natural-language question has stopwords ("Where", "do", "I") that plainto_tsquery fails on.
+        hits = alice_store.vector_search("Where do I live?", top_k=5)
+        assert [h.func_id for h in hits] == ["nl-fn-new"]
+        assert "Vienna" in hits[0].summary
+        assert "Berlin" not in hits[0].summary
+
+        # 2. Preference and Paragraph superseded_by forwarding + cross-scope ACL fail-closed.
+        bob_secret = _func(
+            "nl-bob-secret",
+            "Bob private headquarters Zurich",
+            trigger=[_fv("Bob private headquarters Zurich")],
+        )
+        bob_store.add(bob_secret, SRC)
+
+        live_pref = Preference(
+            id="nl-pref-new",
+            name="Editor",
+            aspect="editor",
+            preference="Switched to Zed editor",
+            trust_tier=4,
+        )
+        old_pref = Preference(
+            id="nl-pref-old",
+            name="Editor",
+            aspect="editor",
+            preference="I use Neovim for everything",
+            trust_tier=4,
+            namespace={
+                "premise_superseded": "2026-04-01T00:00:00+00:00",
+                "superseded_by": "nl-pref-new",
+            },
+        )
+        cross_scope_pref = Preference(
+            id="nl-pref-cross",
+            name="Editor",
+            aspect="editor",
+            preference="I use Neovim secret cross-tenant anchor",
+            trust_tier=4,
+            namespace={
+                "premise_superseded": "2026-04-01T00:00:00+00:00",
+                "superseded_by": "nl-bob-secret",
+            },
+        )
+        alice_store.add_preference(live_pref)
+        alice_store.add_preference(old_pref)
+        alice_store.add_preference(cross_scope_pref)
+
+        pref_hits = alice_store.search_preferences("Neovim", top_k=5)
+        assert [h.func_id for h in pref_hits] == ["nl-pref-new"]
+        assert "Zed" in pref_hits[0].summary
+        assert "Zurich" not in "\n".join(h.summary for h in pref_hits)
+
+        para_text = "I live in Berlin apartment legacy verbatim"
+        alice_store.persist_paragraphs(
+            [Paragraph(id="p-old", source="chat#1", section="", raw_text=para_text)],
+            trust_tier=4,
+            source_hint="chat",
+        )
+        para_id = persisted_paragraph_id("chat", "p-old", para_text)
+        assert (
+            alice_store.mark_paragraphs_superseded(
+                [para_id], "2026-04-01T00:00:00+00:00", superseded_by="nl-fn-new"
+            )
+            == 1
+        )
+        para_hits = alice_store.search_paragraphs("I live in Berlin apartment", top_k=5)
+        assert [h.func_id for h in para_hits] == ["nl-fn-new"]
+        assert "Berlin" not in para_hits[0].summary
+
+        # Historical source paragraphs (whose Fact was invalidated) must never surface
+        # directly from search_paragraphs (matching Lite _search_paragraphs parity).
+        hist_text = "I live in Munich invalidated source paragraph"
+        alice_store.persist_paragraphs(
+            [Paragraph(id="p-hist", source="chat#2", section="", raw_text=hist_text)],
+            trust_tier=4,
+            source_hint="chat",
+        )
+        hist_pid = persisted_paragraph_id("chat", "p-hist", hist_text)
+        alice_store.add_fact(
+            Fact(
+                id="nl-fact-hist",
+                name="old city",
+                subject="Alice",
+                predicate="lived_in",
+                object_="Munich",
+                invalid_at="2026-04-02T00:00:00+00:00",
+                source_paragraphs=[hist_pid],
+                trust_tier=4,
+            )
+        )
+        hist_hits = alice_store.search_paragraphs("Munich", top_k=5)
+        assert hist_hits == []
+        assert hist_pid not in [h.func_id for h in alice_store.search_paragraphs("Munich invalidated", top_k=5)]
+
+        # 3. Opt-in PG preference fusion + cached typed dense leg.
+        monkeypatch.setenv("MEMPLEX_PG_PREFERENCE_FUSION", "1")
+        monkeypatch.setenv("MEMPLEX_PG_TYPED_DENSE", "1")
+        alice_store.add_fact(
+            Fact(
+                id="nl-fact-dense",
+                name="pet",
+                subject="Alice",
+                predicate="keeps",
+                object_="cobalt parrot Kiwi",
+                trust_tier=4,
+            )
+        )
+        store.set_embedder(_BagOfWordsEmbedder(32))
+        pref_fused = alice_store.vector_search("Zed editor", top_k=5)
+        assert "nl-pref-new" in [h.func_id for h in pref_fused]
+        dense_fused = alice_store.vector_search("cobalt parrot", top_k=5)
+        assert "nl-fact-dense" in [h.func_id for h in dense_fused]
+    finally:
+        resources.close()

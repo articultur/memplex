@@ -141,6 +141,61 @@ def _is_unquoted_identifier_continuation(character: str) -> bool:
     )
 
 
+def _scan_block_comment(sql: str, index: int) -> int:
+    length = len(sql)
+    depth = 1
+    index += 2
+    while index < length and depth:
+        if sql.startswith("/*", index):
+            depth += 1
+            index += 2
+        elif sql.startswith("*/", index):
+            depth -= 1
+            index += 2
+        else:
+            index += 1
+    if depth:
+        raise MigrationIntegrityError("unterminated block comment in migration SQL")
+    return index
+
+
+def _scan_quoted_literal(sql: str, index: int) -> int:
+    length = len(sql)
+    quote = sql[index]
+    escape_string = (
+        quote == "'"
+        and index > 0
+        and sql[index - 1] in {"E", "e"}
+        and (index == 1 or not _is_unquoted_identifier_continuation(sql[index - 2]))
+    )
+    end = index + 1
+    while end < length:
+        if escape_string and sql[end] == "\\":
+            end += 2
+            continue
+        if sql[end] == quote:
+            if end + 1 < length and sql[end + 1] == quote:
+                end += 2
+                continue
+            return end + 1
+        end += 1
+    kind = "escape string" if escape_string else "quoted SQL literal"
+    raise MigrationIntegrityError(f"unterminated {kind} in migration SQL")
+
+
+def _scan_dollar_quoted(sql: str, index: int) -> int | None:
+    if index > 0 and _is_unquoted_identifier_continuation(sql[index - 1]):
+        return None
+    tag = re.match(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$", sql[index:])
+    if tag is None:
+        return None
+    delimiter = tag.group(0)
+    end = sql.find(delimiter, index + len(delimiter))
+    if end == -1:
+        raise MigrationIntegrityError("unterminated dollar-quoted string in migration SQL")
+    return end + len(delimiter)
+
+
 def _masked_sql(sql: str) -> str:
     """Mask PostgreSQL comments and quoted content while preserving offsets."""
     chars = list(sql)
@@ -161,64 +216,20 @@ def _masked_sql(sql: str) -> str:
             mask(index, end)
             index = end
         elif sql.startswith("/*", index):
-            start = index
-            depth = 1
-            index += 2
-            while index < length and depth:
-                if sql.startswith("/*", index):
-                    depth += 1
-                    index += 2
-                elif sql.startswith("*/", index):
-                    depth -= 1
-                    index += 2
-                else:
-                    index += 1
-            if depth:
-                raise MigrationIntegrityError("unterminated block comment in migration SQL")
-            mask(start, index)
-        elif sql[index] in ("'", '"'):
-            quote = sql[index]
-            escape_string = (
-                quote == "'"
-                and index > 0
-                and sql[index - 1] in {"E", "e"}
-                and (index == 1 or not _is_unquoted_identifier_continuation(sql[index - 2]))
-            )
-            start = index
-            end = index + 1
-            closed = False
-            while end < length:
-                if escape_string and sql[end] == "\\":
-                    end += 2
-                    continue
-                if sql[end] == quote:
-                    if end + 1 < length and sql[end + 1] == quote:
-                        end += 2
-                        continue
-                    end += 1
-                    closed = True
-                    break
-                end += 1
-            if not closed:
-                kind = "escape string" if escape_string else "quoted SQL literal"
-                raise MigrationIntegrityError(f"unterminated {kind} in migration SQL")
-            mask(start, end)
-            index = end
-        elif sql[index] == "$":
-            if index > 0 and _is_unquoted_identifier_continuation(sql[index - 1]):
-                index += 1
-                continue
-            tag = re.match(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$", sql[index:])
-            if tag is None:
-                index += 1
-                continue
-            delimiter = tag.group(0)
-            end = sql.find(delimiter, index + len(delimiter))
-            if end == -1:
-                raise MigrationIntegrityError("unterminated dollar-quoted string in migration SQL")
-            end += len(delimiter)
+            end = _scan_block_comment(sql, index)
             mask(index, end)
             index = end
+        elif sql[index] in ("'", '"'):
+            end = _scan_quoted_literal(sql, index)
+            mask(index, end)
+            index = end
+        elif sql[index] == "$":
+            dollar_end = _scan_dollar_quoted(sql, index)
+            if dollar_end is None:
+                index += 1
+                continue
+            mask(index, dollar_end)
+            index = dollar_end
         else:
             index += 1
     return "".join(chars)

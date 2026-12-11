@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from datetime import UTC, datetime, timezone
 
 
@@ -51,14 +52,61 @@ def _recency_timestamp(value: datetime | str | None) -> float:
         return 0.0
 
 
-from typing import TYPE_CHECKING, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Optional
 
+from memplex.intent import is_preference_query, is_procedural_query
 from memplex.models import SearchResult, SourceType
 from memplex.retrieval.embedding import EmbeddingService, Vector
+from memplex.retrieval.session_evidence import asks_about_user, starts_with_user_turn
 
 if TYPE_CHECKING:
     from memplex.models import Function
     from memplex.storage.base import MemoryStore
+
+_PROCEDURAL_CONTENT_RE = re.compile(
+    r"(?:^|\n)\s*1[.)][^\n]*(?:\n[^\n]*){0,2}\n\s*2[.)]"
+    r"|`[^`\n]{2,80}`"
+    r"|\b(?:workaround|root cause|steps?:|fix(?:ed)? by|runbook)\b"
+    r"|解决方案|排查步骤|修复方法|绕过方案",
+    re.IGNORECASE,
+)
+
+
+_PREFERENCE_CONTENT_RE = re.compile(
+    r"\b(?:prefer(?:s|red)?|favou?rite|love[sd]?|enjoy(?:s|ed)?|i\s+(?:always|usually|like\s+to)|"
+    r"my\s+(?:current|go-to|setup))\b"
+    r"|偏好|喜欢|最爱|常用|习惯",
+    re.IGNORECASE,
+)
+
+
+def _preference_boost(result: SearchResult, node: Any) -> float:
+    """Return a relevance-scaled boost for preference evidence on recommendation queries."""
+    if result.relevance_score < 0.35:
+        return 0.0
+    scale = min(1.0, result.relevance_score)
+    if node is not None and type(node).__name__ == "Preference":
+        return 0.06 * scale
+    if result.summary and _PREFERENCE_CONTENT_RE.search(result.summary):
+        return 0.03 * scale
+    return 0.0
+
+
+def _procedural_boost(result: SearchResult, node: Any) -> float:
+    """Return a bounded relevance boost for procedural or troubleshooting evidence."""
+    if result.relevance_score <= 0.0 or type(node).__name__ == "Preference":
+        return 0.0
+    if node is not None:
+        actions = getattr(node, "action", None)
+        if isinstance(actions, (list, tuple)) and actions:
+            return 0.08
+        if getattr(node, "obs_type", None) == "bugfix":
+            return 0.08
+    if result.source_type in {SourceType.CODE, SourceType.REQUIREMENT}:
+        return 0.08
+    if result.summary and _PROCEDURAL_CONTENT_RE.search(result.summary):
+        return 0.08
+    return 0.0
 
 logger = logging.getLogger(__name__)
 
@@ -154,33 +202,17 @@ class Reranker:
 
         # All time-dependent scores in this invocation share one reference.
         reference_time = datetime.now(UTC)
+        procedural_query = is_procedural_query(query)
+        preference_query = is_preference_query(query)
+        user_query = asks_about_user(query)
 
         if query_vector is None:
             query_vector = self._embed_query_text(query)
 
-        # Pre-load all Function nodes in one batch (or per-id fallback),
-        # avoiding a per-result storage round-trip that compounds on
-        # backends with O(N) reads (2026-08 review).
-        node_map: dict[str, Function] = {}
-        if self.storage is not None:
-            unique_ids = list({r.func_id for r in results})
-            get_many = getattr(self.storage, "get_many", None)
-            if callable(get_many):
-                try:
-                    node_map = {k: v for k, v in get_many(unique_ids).items() if v is not None}
-                except Exception as exc:  # noqa: BLE001 - logged degradation path
-                    logger.debug("rerank: batch get_many failed (%s); falling back", exc)
-                    node_map = {}
-            for missing_id in unique_ids:
-                if missing_id not in node_map:
-                    try:
-                        node = self.storage.get(missing_id)
-                        if node is not None:
-                            node_map[missing_id] = node
-                    except Exception as exc:  # noqa: BLE001 - logged degradation path
-                        logger.debug("rerank: storage.get failed for %s: %s", missing_id, exc)
+        # Pre-load all candidate nodes in one batch (avoiding N+1 storage calls).
+        node_map: dict[str, Any] = self._hydrate_nodes(results)
 
-        scored: list[tuple[float, SearchResult]] = []
+        scored: list[tuple[float, float, SearchResult]] = []
 
         for r in results:
             # 1. Raw relevance from the retrieval path
@@ -193,14 +225,22 @@ class Reranker:
                 result_vector = self._embed_query_text(r.summary)
             semantic_score = cosine_similarity(query_vector, result_vector)
 
+            # Resolve hydrated node early so recency can fall back to node.updated_at
+            # when SearchResult projection omits timestamps (e.g. PG RRF hits).
+            func = node_map.get(r.func_id)
+            effective_updated_at = (
+                r.updated_at
+                if r.updated_at is not None
+                else (getattr(func, "updated_at", None) if func is not None else None)
+            )
+
             # 3. Recency decay
-            recency_score = self._recency_decay(r.updated_at, reference_time)
+            recency_score = self._recency_decay(effective_updated_at, reference_time)
 
             # 4. Source authority
             source_weight = self._source_weight(r.source_type)
 
             # 5. Frequency (access count * recency of last access)
-            func = node_map.get(r.func_id)
             frequency_score = self._frequency_score(func, reference_time) if func else 0.5
 
             # 6. Confidence: extraction-quality score persisted on the node
@@ -216,11 +256,52 @@ class Reranker:
                 + frequency_score * self.weights["frequency"]
                 + confidence_score * self.weights.get("confidence", 0.0)
             )
+            if procedural_query:
+                final_score += _procedural_boost(r, func)
+            if preference_query:
+                final_score += _preference_boost(r, func)
+            if user_query and r.relevance_score >= 0.35 and starts_with_user_turn(r.summary or ""):
+                final_score += 0.03 * min(1.0, r.relevance_score)
 
-            scored.append((final_score, r))
+            scored.append((final_score, _recency_timestamp(effective_updated_at), r))
 
-        scored.sort(key=lambda x: (x[0], _recency_timestamp(x[1].updated_at)), reverse=True)
-        return [r for _, r in scored[:top_k]]
+        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return [r for _, _, r in scored[:top_k]]
+
+    def _hydrate_nodes(self, results: list[SearchResult]) -> dict[str, Any]:
+        """Batch-load candidate nodes across Functions and typed/raw collections."""
+        if self.storage is None:
+            return {}
+        unique_ids = list(dict.fromkeys(r.func_id for r in results))
+        node_map: dict[str, Any] = {}
+        read_nodes = getattr(self.storage, "read_context_nodes", None)
+        if (
+            callable(read_nodes)
+            and getattr(self.storage, "_commit_defer_depth", 0) == 0
+            and "get" not in getattr(self.storage, "__dict__", {})
+        ):
+            try:
+                loaded = read_nodes(unique_ids)
+                if isinstance(loaded, dict):
+                    return {k: v for k, v in loaded.items() if v is not None and not isinstance(v, dict)}
+            except Exception as exc:  # noqa: BLE001 - logged degradation path
+                logger.debug("rerank: batch read_context_nodes failed (%s); falling back", exc)
+        get_many = getattr(self.storage, "get_many", None)
+        if callable(get_many):
+            try:
+                node_map = {k: v for k, v in get_many(unique_ids).items() if v is not None}
+            except Exception as exc:  # noqa: BLE001 - logged degradation path
+                logger.debug("rerank: batch get_many failed (%s); falling back", exc)
+                node_map = {}
+        for missing_id in unique_ids:
+            if missing_id not in node_map:
+                try:
+                    node = self.storage.get(missing_id)
+                    if node is not None:
+                        node_map[missing_id] = node
+                except Exception as exc:  # noqa: BLE001 - logged degradation path
+                    logger.debug("rerank: storage.get failed for %s: %s", missing_id, exc)
+        return node_map
 
     # ── Dimension scorers ───────────────────────────────────────────
 

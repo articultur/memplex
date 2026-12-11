@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any, NoReturn, cast
 
 _SCHEMA_VERSION = 1
 _MAX_EVIDENCE_BYTES = 128 * 1024
@@ -89,7 +90,7 @@ class CapacityChaosEvidenceError(RuntimeError):
         super().__init__(code)
 
 
-def _fail(code: str = "capacity_chaos_evidence_invalid") -> None:
+def _fail(code: str = "capacity_chaos_evidence_invalid") -> NoReturn:
     raise CapacityChaosEvidenceError(code)
 
 
@@ -109,9 +110,10 @@ def _canonical_json(value: object) -> bytes:
 def _exact_text(value: object) -> str:
     if type(value) is not str or not value or value != value.strip() or "\x00" in value:
         _fail()
-    if any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+    text = cast(str, value)
+    if any(0xD800 <= ord(char) <= 0xDFFF for char in text):
         _fail()
-    return value
+    return text
 
 
 def _timestamp(value: object) -> datetime:
@@ -130,13 +132,13 @@ def _timestamp(value: object) -> datetime:
 def _exact_int(value: object, *, minimum: int = 0) -> int:
     if type(value) is not int or value < minimum:
         _fail()
-    return value
+    return cast(int, value)
 
 
 def _finite_float(value: object, *, minimum: float = 0.0) -> float:
     if type(value) is not float or not math.isfinite(value) or value < minimum:
         _fail()
-    return value
+    return cast(float, value)
 
 
 def _sha256(value: object) -> str:
@@ -153,7 +155,7 @@ def _sha256(value: object) -> str:
 def _signing_key(value: object) -> bytes:
     if type(value) is not bytes or len(value) < 32:
         _fail()
-    return value
+    return cast(bytes, value)
 
 
 def capacity_chaos_contract_sha256() -> str:
@@ -200,12 +202,13 @@ class WorkloadMetrics:
     def from_dict(cls, raw: object) -> WorkloadMetrics:
         if type(raw) is not dict or set(raw) != _METRIC_KEYS:
             _fail()
+        raw_dict = cast(dict[str, object], raw)
         return cls(
-            _exact_int(raw["samples"]),
-            _exact_int(raw["errors"]),
-            _finite_float(raw["p50_ms"]),
-            _finite_float(raw["p95_ms"]),
-            _finite_float(raw["p99_ms"]),
+            _exact_int(raw_dict["samples"]),
+            _exact_int(raw_dict["errors"]),
+            _finite_float(raw_dict["p50_ms"]),
+            _finite_float(raw_dict["p95_ms"]),
+            _finite_float(raw_dict["p99_ms"]),
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -218,7 +221,7 @@ class WorkloadMetrics:
         }
 
 
-def _industrial_gate(values: Mapping[str, object]) -> bool:
+def _industrial_gate(values: Mapping[str, Any]) -> bool:
     read = values["read"]
     write = values["write"]
     sync = values["sync"]
@@ -324,63 +327,66 @@ class CapacityChaosEvidence:
         try:
             if type(raw) is not dict or set(raw) != _REPORT_KEYS:
                 _fail()
-            if type(raw["schema_version"]) is not int or raw["schema_version"] != _SCHEMA_VERSION:
+            raw_dict = cast(dict[str, Any], raw)
+            if type(raw_dict["schema_version"]) is not int or raw_dict["schema_version"] != _SCHEMA_VERSION:
                 _fail()
-            report_id = _exact_text(raw["report_id"])
+            report_id = _exact_text(raw_dict["report_id"])
             if str(uuid.UUID(report_id)) != report_id:
                 _fail()
-            generated = _timestamp(raw["generated_at"])
-            started = _timestamp(raw["window_started_at"])
-            ended = _timestamp(raw["window_ended_at"])
+            generated = _timestamp(raw_dict["generated_at"])
+            started = _timestamp(raw_dict["window_started_at"])
+            ended = _timestamp(raw_dict["window_ended_at"])
             if ended <= started or generated < ended:
                 _fail()
-            chaos_raw = raw["chaos"]
+            chaos_raw = raw_dict["chaos"]
             if type(chaos_raw) is not dict or set(chaos_raw) != _CHAOS_KEYS:
                 _fail()
+            chaos_dict = cast(dict[str, object], chaos_raw)
             chaos: dict[str, str] = {}
             for key in sorted(_CHAOS_KEYS):
-                status = _exact_text(chaos_raw[key])
+                status = _exact_text(chaos_dict[key])
                 if status not in {"passed", "failed", "not_applicable"}:
                     _fail()
                 chaos[key] = status
+            gate_flag = raw_dict["industrial_gate_closing"]
+            if type(gate_flag) is not bool:
+                _fail()
             report = cls(
                 _SCHEMA_VERSION,
                 report_id,
                 generated.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                 started.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                 ended.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-                _exact_text(raw["memplex_version"]),
-                _exact_text(raw["python_version"]),
-                _exact_text(raw["postgres_version"]),
-                _exact_text(raw["platform"]),
-                _exact_text(raw["machine_arch"]),
-                _exact_int(raw["cpu_count"], minimum=1),
-                _exact_int(raw["memory_bytes"], minimum=1),
-                _exact_int(raw["function_count"]),
-                _exact_int(raw["edge_count"]),
-                _finite_float(raw["soak_seconds"]),
-                _exact_int(raw["operations_count"]),
-                _finite_float(raw["throughput_ops_per_second"]),
-                WorkloadMetrics.from_dict(raw["read"]),
-                WorkloadMetrics.from_dict(raw["write"]),
-                WorkloadMetrics.from_dict(raw["sync"]),
-                _finite_float(raw["error_rate"]),
-                _exact_int(raw["rss_peak_bytes"]),
-                _exact_int(raw["queue_depth_end"]),
-                _finite_float(raw["outbox_max_age_seconds"]),
-                _exact_int(raw["rpo_lost_events"]),
-                _finite_float(raw["rto_seconds"]),
-                _sha256(raw["data_digest_before"]),
-                _sha256(raw["data_digest_after"]),
+                _exact_text(raw_dict["memplex_version"]),
+                _exact_text(raw_dict["python_version"]),
+                _exact_text(raw_dict["postgres_version"]),
+                _exact_text(raw_dict["platform"]),
+                _exact_text(raw_dict["machine_arch"]),
+                _exact_int(raw_dict["cpu_count"], minimum=1),
+                _exact_int(raw_dict["memory_bytes"], minimum=1),
+                _exact_int(raw_dict["function_count"]),
+                _exact_int(raw_dict["edge_count"]),
+                _finite_float(raw_dict["soak_seconds"]),
+                _exact_int(raw_dict["operations_count"]),
+                _finite_float(raw_dict["throughput_ops_per_second"]),
+                WorkloadMetrics.from_dict(raw_dict["read"]),
+                WorkloadMetrics.from_dict(raw_dict["write"]),
+                WorkloadMetrics.from_dict(raw_dict["sync"]),
+                _finite_float(raw_dict["error_rate"]),
+                _exact_int(raw_dict["rss_peak_bytes"]),
+                _exact_int(raw_dict["queue_depth_end"]),
+                _finite_float(raw_dict["outbox_max_age_seconds"]),
+                _exact_int(raw_dict["rpo_lost_events"]),
+                _finite_float(raw_dict["rto_seconds"]),
+                _sha256(raw_dict["data_digest_before"]),
+                _sha256(raw_dict["data_digest_after"]),
                 MappingProxyType(chaos),
-                _exact_text(raw["redis_reason"]),
-                _sha256(raw["contract_sha256"]),
-                raw["industrial_gate_closing"],
-                _exact_text(raw["key_id"]),
-                _sha256(raw["signature"]),
+                _exact_text(raw_dict["redis_reason"]),
+                _sha256(raw_dict["contract_sha256"]),
+                cast(bool, gate_flag),
+                _exact_text(raw_dict["key_id"]),
+                _sha256(raw_dict["signature"]),
             )
-            if type(report.industrial_gate_closing) is not bool:
-                _fail()
             total_samples = report.read.samples + report.write.samples + report.sync.samples
             total_errors = report.read.errors + report.write.errors + report.sync.errors
             if report.operations_count != total_samples:
@@ -583,6 +589,6 @@ def load_capacity_chaos_signing_key() -> bytes:
     if type(raw) is not str or len(raw) != 64:
         _fail()
     try:
-        return _signing_key(bytes.fromhex(raw))
+        return _signing_key(bytes.fromhex(cast(str, raw)))
     except ValueError as exc:
         raise CapacityChaosEvidenceError() from exc

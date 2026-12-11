@@ -75,6 +75,8 @@ def load_distractors(
 
     Each returned document: ``{"id": "distractor_NNNN", "text": "question object"}``.
     """
+    if limit <= 0:
+        return []
     fact_texts = [f["text"].lower() for f in facts]
     fact_subjects = [f["subject"].lower() for f in facts]
 

@@ -1234,111 +1234,96 @@ class LiteSyncRepository(AbstractSyncRepository):
             raise ValueError("edge created_at is not canonical")
         return float(weight), evidence, parsed
 
-    def _apply_business_event(
-        self,
-        event: SyncEvent,
-        *,
-        applied_edge_tombstones: set[str],
+    def _apply_edge_event(
+        self, event: SyncEvent, *, applied_edge_tombstones: set[str]
     ) -> None:
-        from memplex.models import Fact, Function, GraphEdge, Observation, Preference
+        from memplex.models import GraphEdge, validate_belongs_to_edges
 
-        if event.node_type is SyncNodeType.EDGE:
-            parts = event.entity_key.edge_parts
-            if parts is None:
-                raise ValueError("edge event requires edge entity key")
-            source, target, edge_type = parts
-            if event.operation is SyncOperation.TOMBSTONE:
-                self._store._edges = [
-                    edge
-                    for edge in self._store._edges
-                    if (edge.source, edge.target, edge.edge_type) != parts
-                ]
-                self._store._rebuild_edge_index()
-                applied_edge_tombstones.add(str(event.entity_key))
-                return
-            weight, evidence, created_at = self._edge_payload(event)
-            if source not in self._store._functions:
-                raise ValueError("edge source must exist")
+        parts = event.entity_key.edge_parts
+        if parts is None:
+            raise ValueError("edge event requires edge entity key")
+        source, target, edge_type = parts
+        if event.operation is SyncOperation.TOMBSTONE:
             self._store._edges = [
                 edge
                 for edge in self._store._edges
                 if (edge.source, edge.target, edge.edge_type) != parts
             ]
-            edge = GraphEdge(source, target, edge_type, weight, evidence, created_at)
-            from memplex.models import validate_belongs_to_edges
-
-            if target not in self._store._functions and edge_type != "BELONGS_TO":
-                raise ValueError("edge target must exist")
-            validate_belongs_to_edges(self._store._functions.values(), [edge])
-            self._store._edges.append(edge)
             self._store._rebuild_edge_index()
+            applied_edge_tombstones.add(str(event.entity_key))
             return
+        weight, evidence, created_at = self._edge_payload(event)
+        if source not in self._store._functions:
+            raise ValueError("edge source must exist")
+        self._store._edges = [
+            edge
+            for edge in self._store._edges
+            if (edge.source, edge.target, edge.edge_type) != parts
+        ]
+        edge = GraphEdge(source, target, edge_type, weight, evidence, created_at)
+        if target not in self._store._functions and edge_type != "BELONGS_TO":
+            raise ValueError("edge target must exist")
+        validate_belongs_to_edges(self._store._functions.values(), [edge])
+        self._store._edges.append(edge)
+        self._store._rebuild_edge_index()
 
-        node_id = event.entity_key.node_id
-        if node_id is None:
-            raise ValueError("node event requires node entity key")
-
-        # ADR-013 Stage 3: raw-paragraph rows are dict-native; validate via
-        # the row validator and stamp the authenticated scope identity,
-        # mirroring the typed-node apply contract.
-        if event.node_type is SyncNodeType.PARAGRAPH:
-            from memplex.storage.lite.store import _validate_raw_paragraph
-
-            if event.operation is SyncOperation.TOMBSTONE:
-                self._store._paragraphs.pop(node_id, None)
-                return
-            payload = event.to_dict()["payload"]
-            if type(payload) is not dict or payload.get("id") != node_id:
-                raise ValueError("node payload identity mismatch")
-            row = _validate_raw_paragraph(dict(payload))
-            row["tenant_id"] = event.scope.tenant_id
-            row["owner_subject_id"] = event.scope.owner_subject_id
-            row["workspace_id"] = event.scope.workspace_id
-            row["visibility"] = event.scope.visibility
-            namespace = dict(row.get("namespace") or {})
-            namespace["memplex_tenant_id"] = event.scope.tenant_id
-            namespace["memplex_subject_id"] = event.scope.owner_subject_id
-            if event.scope.workspace_id:
-                namespace["memplex_workspace_id"] = event.scope.workspace_id
-            namespace["memplex_visibility"] = event.scope.visibility
-            if event.scope.agent_id:
-                namespace["memplex_source_agent"] = event.scope.agent_id
-            row["namespace"] = namespace
-            self._store._paragraphs[node_id] = row
-            return
-
-        collection: Any
-        if event.node_type is SyncNodeType.FUNCTION:
-            collection = self._store._functions
-        elif event.node_type is SyncNodeType.FACT:
-            collection = self._store._facts
-        elif event.node_type is SyncNodeType.PREFERENCE:
-            collection = self._store._preferences
-        else:
-            collection = self._store._observations
+    def _apply_paragraph_event(self, event: SyncEvent, node_id: str) -> None:
+        from memplex.storage.lite.store import _validate_raw_paragraph
 
         if event.operation is SyncOperation.TOMBSTONE:
-            if event.node_type is SyncNodeType.FUNCTION:
-                for edge in self._store._edges:
-                    if edge.source == node_id or edge.target == node_id:
-                        key = str(SyncEntityKey.edge(edge.source, edge.target, edge.edge_type))
-                        if key not in applied_edge_tombstones:
-                            raise ValueError(
-                                "function tombstone requires explicit edge tombstones"
-                            )
-                collection.pop(node_id, None)
-                self._store._name_index = {
-                    name: identifier
-                    for name, identifier in self._store._name_index.items()
-                    if identifier != node_id
-                }
-            elif event.node_type is SyncNodeType.OBSERVATION:
-                self._store._observations = [
-                    item for item in self._store._observations if item.id != node_id
-                ]
-            else:
-                collection.pop(node_id, None)
+            self._store._paragraphs.pop(node_id, None)
             return
+        payload = event.to_dict()["payload"]
+        if type(payload) is not dict or payload.get("id") != node_id:
+            raise ValueError("node payload identity mismatch")
+        row = _validate_raw_paragraph(dict(payload))
+        row["tenant_id"] = event.scope.tenant_id
+        row["owner_subject_id"] = event.scope.owner_subject_id
+        row["workspace_id"] = event.scope.workspace_id
+        row["visibility"] = event.scope.visibility
+        namespace = dict(row.get("namespace") or {})
+        namespace["memplex_tenant_id"] = event.scope.tenant_id
+        namespace["memplex_subject_id"] = event.scope.owner_subject_id
+        if event.scope.workspace_id:
+            namespace["memplex_workspace_id"] = event.scope.workspace_id
+        namespace["memplex_visibility"] = event.scope.visibility
+        if event.scope.agent_id:
+            namespace["memplex_source_agent"] = event.scope.agent_id
+        row["namespace"] = namespace
+        self._store._paragraphs[node_id] = row
+
+    def _apply_typed_node_tombstone(
+        self,
+        event: SyncEvent,
+        node_id: str,
+        collection: Any,
+        *,
+        applied_edge_tombstones: set[str],
+    ) -> None:
+        if event.node_type is SyncNodeType.FUNCTION:
+            for edge in self._store._edges:
+                if edge.source == node_id or edge.target == node_id:
+                    key = str(SyncEntityKey.edge(edge.source, edge.target, edge.edge_type))
+                    if key not in applied_edge_tombstones:
+                        raise ValueError("function tombstone requires explicit edge tombstones")
+            collection.pop(node_id, None)
+            self._store._name_index = {
+                name: identifier
+                for name, identifier in self._store._name_index.items()
+                if identifier != node_id
+            }
+            return
+        if event.node_type is SyncNodeType.OBSERVATION:
+            self._store._observations = [
+                item for item in self._store._observations if item.id != node_id
+            ]
+            return
+        collection.pop(node_id, None)
+
+    def _apply_typed_node_upsert(
+        self, event: SyncEvent, node_id: str, collection: Any
+    ) -> None:
+        from memplex.models import Fact, Function, Observation, Preference
 
         payload = event.to_dict()["payload"]
         if type(payload) is not dict or payload.get("id") != node_id:
@@ -1379,17 +1364,52 @@ class LiteSyncRepository(AbstractSyncRepository):
             ]
             # node_class was selected from event.node_type above.
             self._store._observations.append(cast(Observation, node))
-        else:
-            collection[node_id] = node
-            if event.node_type is SyncNodeType.FUNCTION:
-                self._store._name_index = {
-                    name: identifier
-                    for name, identifier in self._store._name_index.items()
-                    if identifier != node_id
-                }
-                function_node = cast(Function, node)
-                normalized = function_node.name_normalized or function_node.name
-                self._store._name_index[normalized.strip().lower()] = node_id
+            return
+        collection[node_id] = node
+        if event.node_type is SyncNodeType.FUNCTION:
+            self._store._name_index = {
+                name: identifier
+                for name, identifier in self._store._name_index.items()
+                if identifier != node_id
+            }
+            function_node = cast(Function, node)
+            normalized = function_node.name_normalized or function_node.name
+            self._store._name_index[normalized.strip().lower()] = node_id
+
+    def _apply_business_event(
+        self,
+        event: SyncEvent,
+        *,
+        applied_edge_tombstones: set[str],
+    ) -> None:
+        if event.node_type is SyncNodeType.EDGE:
+            self._apply_edge_event(event, applied_edge_tombstones=applied_edge_tombstones)
+            return
+
+        node_id = event.entity_key.node_id
+        if node_id is None:
+            raise ValueError("node event requires node entity key")
+
+        # ADR-013 Stage 3: raw-paragraph rows are dict-native; validate via
+        # the row validator and stamp the authenticated scope identity,
+        # mirroring the typed-node apply contract.
+        if event.node_type is SyncNodeType.PARAGRAPH:
+            self._apply_paragraph_event(event, node_id)
+            return
+
+        collections = {
+            SyncNodeType.FUNCTION: self._store._functions,
+            SyncNodeType.FACT: self._store._facts,
+            SyncNodeType.PREFERENCE: self._store._preferences,
+        }
+        collection: Any = collections.get(event.node_type, self._store._observations)
+
+        if event.operation is SyncOperation.TOMBSTONE:
+            self._apply_typed_node_tombstone(
+                event, node_id, collection, applied_edge_tombstones=applied_edge_tombstones
+            )
+            return
+        self._apply_typed_node_upsert(event, node_id, collection)
 
     def _apply_events(self, events: tuple[SyncEvent, ...]) -> tuple[list[SyncReceipt], int, int, int]:
         receipts: list[SyncReceipt] = []

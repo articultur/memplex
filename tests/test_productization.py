@@ -538,3 +538,40 @@ def test_apply_profile_unknown_or_missing_name_raises():
         apply_profile(MemplexConfig(), "nope")
     with pytest.raises(ValueError, match="requires a profile name"):
         apply_profile(MemplexConfig(), None)
+
+
+def test_mcp_memory_get_batch_respects_token_budget_and_single_read(tmp_path):
+    """memory_get(memory_ids=...) batches reads and enforces max_tokens."""
+    server = MCPServer(config=_mcp_offline_cfg(tmp_path))
+    try:
+        server._ensure_service()
+        first = server._tool_memory_add({"content": "mcp-batch-canary-one: alpha details."})
+        second = server._tool_memory_add({"content": "mcp-batch-canary-two: beta details."})
+        id1 = first["function_ids"][0]
+        id2 = second["function_ids"][0]
+
+        resolve_calls = []
+        original_resolve = server._service.resolve_context_nodes
+
+        def _counting_resolve(ids, *, authorization):
+            resolve_calls.append(list(ids))
+            return original_resolve(ids, authorization=authorization)
+
+        server._service.resolve_context_nodes = _counting_resolve
+
+        full = server._tool_memory_get({"memory_ids": [id1, id2, "does-not-exist", id1]})
+        assert len(resolve_calls) == 1
+        assert [m["id"] for m in full["memories"]] == [id1, id2]
+        assert full["missing"] == ["does-not-exist"]
+        assert full["truncated"] is False
+        assert full["tokens_used"] == sum(m["est_tokens"] for m in full["memories"])
+
+        one_cost = full["memories"][0]["est_tokens"]
+        tight = server._tool_memory_get({"memory_ids": [id1, id2], "max_tokens": one_cost})
+        assert [m["id"] for m in tight["memories"]] == [id1]
+        assert tight["tokens_used"] == one_cost
+        assert tight["truncated"] is True
+        assert tight["missing"] == []
+    finally:
+        if server._service is not None:
+            server._service.stop()

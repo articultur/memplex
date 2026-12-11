@@ -11,9 +11,9 @@ logger = logging.getLogger(__name__)
 class PDFExtractor:
     """Extracts text and images from PDF files."""
 
-    def __init__(self):
-        self._available = None
-        self._pymupdf_available = None
+    def __init__(self) -> None:
+        self._available: bool | None = None
+        self._pymupdf_available: bool | None = None
 
     def is_available(self) -> bool:
         """Check if PDF extraction is available."""
@@ -102,7 +102,7 @@ class PDFExtractor:
             images_per_page = []
             with pdfplumber.open(pdf_path) as pdf:
                 for page in pdf.pages:
-                    page_images = []
+                    page_images: list[dict[str, Any]] = []
                     for img in page.images:
                         page_images.append(
                             {

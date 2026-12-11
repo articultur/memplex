@@ -986,6 +986,83 @@ class PostgresPoolManager:
                     self._business_lease_high_watermark = previous_high_watermark
             raise
 
+    def _claim_lease_for_release(
+        self,
+        token: object,
+        fallback_connection: Any | None,
+    ) -> tuple[Any, _LeaseState | None] | None:
+        record = self._lease_records.get(token)
+        if record is None or record.state is _LeaseState.RETURNED:
+            return None
+        if fallback_connection is not None:
+            if record.connection is None:
+                # ``getconn`` has returned, but a traced interruption
+                # may happen before the normal attach.  Make this
+                # authoritative record own the local connection before
+                # deciding which release path returns it.
+                record.connection = fallback_connection
+            elif record.connection is not fallback_connection:
+                mismatch = RuntimeError("PostgreSQL pool reservation connection mismatch")
+                self._mark_fault(mismatch)
+                raise mismatch
+        prior_state = self._dequeue_lease_for_release_locked(token, record)
+        if prior_state is _LeaseState.RETURNING:
+            return None
+        if prior_state is None and record.state not in {
+            _LeaseState.CHECKED_OUT,
+            _LeaseState.PUBLISHED,
+        }:
+            return None
+        if prior_state is None:
+            prior_state = record.state
+        connection = record.connection
+        if connection is None:
+            record.state = _LeaseState.RETURNED
+            self._lease_records.pop(token, None)
+            self._notify_locked(suppress=True)
+            return None
+        record.state = _LeaseState.RETURNING
+        return connection, prior_state
+
+    def _dequeue_lease_for_release_locked(
+        self, token: object, record: Any
+    ) -> _LeaseState | None:
+        if record.state is _LeaseState.QUEUED:
+            try:
+                self._borrow_queue.remove(token)
+            except ValueError as exc:
+                logger.debug("suppressed ValueError in cleanup/degradation path: %s", exc)
+            return _LeaseState.CHECKED_OUT if record.connection is not None else _LeaseState.RETURNING
+        if record.state is _LeaseState.RESERVED:
+            self._waiting_borrowers -= 1
+            return _LeaseState.CHECKED_OUT
+        if record.state is _LeaseState.RETURNING:
+            return _LeaseState.RETURNING
+        return None
+
+    def _finalize_released_connection(
+        self,
+        token: object,
+        connection: Any,
+        prior_state: _LeaseState | None,
+        *,
+        put_attempted: bool,
+    ) -> None:
+        with self._condition:
+            record = self._lease_records.get(token)
+            if record is not None:
+                if put_attempted:
+                    self._business_leases.discard(id(connection))
+                    self._checked_out.discard(id(connection))
+                    record.state = _LeaseState.RETURNED
+                    self._lease_records.pop(token, None)
+                elif prior_state is not None:
+                    # A trace/cancellation interruption happened
+                    # before putconn completed; permit a later close
+                    # to claim the same token and finish exactly once.
+                    record.state = prior_state
+            self._notify_locked(suppress=True)
+
     def release(
         self,
         token: object,
@@ -999,60 +1076,10 @@ class PostgresPoolManager:
         put_attempted = False
         try:
             with self._condition:
-                record = self._lease_records.get(token)
-                if record is None or record.state is _LeaseState.RETURNED:
+                claimed = self._claim_lease_for_release(token, fallback_connection)
+                if claimed is None:
                     return
-                if fallback_connection is not None:
-                    if record.connection is None:
-                        # ``getconn`` has returned, but a traced interruption
-                        # may happen before the normal attach.  Make this
-                        # authoritative record own the local connection before
-                        # deciding which release path returns it.
-                        record.connection = fallback_connection
-                    elif record.connection is not fallback_connection:
-                        mismatch = RuntimeError(
-                            "PostgreSQL pool reservation connection mismatch"
-                        )
-                        self._mark_fault(mismatch)
-                        raise mismatch
-                if record.state is _LeaseState.QUEUED:
-                    try:
-                        self._borrow_queue.remove(token)
-                    except ValueError as exc:
-                        logger.debug("suppressed ValueError in cleanup/degradation path: %s", exc)
-                    if record.connection is None:
-                        record.state = _LeaseState.RETURNED
-                        self._notify_locked(suppress=True)
-                        self._lease_records.pop(token, None)
-                        return
-                    prior_state = _LeaseState.CHECKED_OUT
-                if record.state is _LeaseState.RESERVED:
-                    self._waiting_borrowers -= 1
-                    prior_state = _LeaseState.CHECKED_OUT
-                elif record.state is _LeaseState.RETURNING:
-                    # Another release owns the driver call.  If it is
-                    # interrupted, its finally restores a claimable state.
-                    return
-                elif record.state is _LeaseState.QUEUED:
-                    # A local driver connection can only be attached to this
-                    # branch by an exceptional pre-reservation hand-off.
-                    # It still needs a physical return, but never counted as a
-                    # checked-out business lease.
-                    pass
-                elif record.state not in {
-                    _LeaseState.CHECKED_OUT,
-                    _LeaseState.PUBLISHED,
-                }:
-                    return
-                elif prior_state is None:
-                    prior_state = record.state
-                connection = record.connection
-                if connection is None:
-                    record.state = _LeaseState.RETURNED
-                    self._lease_records.pop(token, None)
-                    self._notify_locked(suppress=True)
-                    return
-                record.state = _LeaseState.RETURNING
+                connection, prior_state = claimed
             if rollback:
                 try:
                     connection.rollback()
@@ -1068,20 +1095,9 @@ class PostgresPoolManager:
             raise
         finally:
             if connection is not None:
-                with self._condition:
-                    record = self._lease_records.get(token)
-                    if record is not None:
-                        if put_attempted:
-                            self._business_leases.discard(id(connection))
-                            self._checked_out.discard(id(connection))
-                            record.state = _LeaseState.RETURNED
-                            self._lease_records.pop(token, None)
-                        elif prior_state is not None:
-                            # A trace/cancellation interruption happened
-                            # before putconn completed; permit a later close
-                            # to claim the same token and finish exactly once.
-                            record.state = prior_state
-                    self._notify_locked(suppress=True)
+                self._finalize_released_connection(
+                    token, connection, prior_state, put_attempted=put_attempted
+                )
             # Callbacks may request non-waiting close while this token is
             # RETURNING.  Once the finally block clears that accounting, this
             # is the only reliable place to converge to physical close.  The
@@ -1357,24 +1373,9 @@ class PostgresPoolManager:
             raise RuntimeError("PostgreSQL application access probe cleanup failed") from None
 
     @staticmethod
-    def _probe_application_access(  # noqa: C901  documented known debt
-        cursor: Any,
-        target: PostgresTargetIdentity,
-        profile: str,
-        vector_dim: int,
+    def _probe_verify_catalog_privileges(
+        cursor: Any, schema: str, profile: str, tables: tuple[str, ...]
     ) -> None:
-        """Run catalog and rollback-only business checks on one cursor."""
-        schema = target.schema
-        tables = (
-            "memplex_functions",
-            "memplex_edges",
-            "memplex_observations",
-            "memplex_facts",
-            "memplex_preferences",
-            "memplex_paragraphs",
-            "memplex_changelog",
-            "feedback",
-        )
         cursor.execute(
             """
             SELECT has_schema_privilege(current_user, %s, 'USAGE'),
@@ -1410,11 +1411,6 @@ class PostgresPoolManager:
         sequence_row = cursor.fetchone()
         if sequence_row is None or sequence_row[0] is not True:
             raise PermissionError("required changelog sequence privilege is absent")
-        # The probe matrix derives from the runner's application ACL (the
-        # single source of truth) so readiness can never drift from the
-        # granted least-privilege set.  The core/feedback tables are already
-        # probed above; empty-ACL tables (runner-owned principal state) are
-        # covered by the negative probes below instead.
         probed_tables = frozenset(tables)
         sync_privileges = tuple(
             (table, ",".join(sorted(_APPLICATION_ACL[table])))
@@ -1433,6 +1429,12 @@ class PostgresPoolManager:
         )
         if tuple(cursor.fetchall()) != tuple(sorted((name, True) for name, _rights in sync_privileges)):
             raise PermissionError("required durable-sync table privilege is absent")
+        PostgresPoolManager._probe_verify_sync_routines_and_denials(cursor, schema, profile)
+
+    @staticmethod
+    def _probe_verify_sync_routines_and_denials(
+        cursor: Any, schema: str, profile: str
+    ) -> None:
         cursor.execute(
             "SELECT has_sequence_privilege(current_user, %s::regclass, 'USAGE')",
             (f'"{schema}".memplex_sync_outbox_stream_seq_seq',),
@@ -1453,8 +1455,6 @@ class PostgresPoolManager:
             if cursor.fetchone() != (True,):
                 raise PermissionError("required durable-sync function privilege is absent")
         if profile == "production":
-            # Empty-ACL tables are runner-owned principal state: the
-            # application role must hold no table privilege on them at all.
             for denied_table in (
                 table for table in _APPLICATION_ACL_TABLES if not _APPLICATION_ACL[table]
             ):
@@ -1470,38 +1470,17 @@ class PostgresPoolManager:
             )
             if cursor.fetchone() != (False,):
                 raise PermissionError("application role can configure local sync identity")
-        PostgresPoolManager._probe_verify_production_principal(
-            cursor, profile, schema, tables,
-        )
-        PostgresPoolManager._probe_verify_vector_capability(
-            cursor, profile, schema, vector_dim,
-        )
 
-        token = uuid4().hex
-        tenant = "memplex-readiness-" + token
-        subject = "subject-" + token
-        workspace = "workspace-" + token
-        agent = "agent-" + token
-        session = "session-" + token
+    @staticmethod
+    def _probe_verify_function_and_edge_crud(
+        cursor: Any,
+        profile: str,
+        tenant: str,
+        metadata: tuple[str, ...],
+        token: str,
+    ) -> tuple[str, str]:
         function_a = "readiness-a-" + token
         function_b = "readiness-b-" + token
-        cursor.execute("SELECT set_config('memplex.tenant_id', %s, true)", (tenant,))
-        cursor.execute("SELECT set_config('memplex.subject_id', %s, true)", (subject,))
-        cursor.execute("SELECT set_config('memplex.workspace_id', %s, true)", (workspace,))
-        cursor.execute("SELECT set_config('memplex.agent_id', %s, true)", (agent,))
-        cursor.execute("SELECT set_config('memplex.session_id', %s, true)", (session,))
-        PostgresPoolManager._probe_verify_background_task_crud(cursor, token)
-        remote = "remote-" + token
-        consumer = "consumer-" + token
-        cursor.execute("SELECT set_config('memplex.verified_remote_node_id', %s, true)", (remote,))
-        cursor.execute("SELECT set_config('memplex.consumer_id', %s, true)", (consumer,))
-        cursor.execute("SELECT memplex_sync_assert_delivery_quota(%s, 0)", (tenant,))
-        cursor.execute("SAVEPOINT memplex_probe_sync_v5")
-        event_id = PostgresPoolManager._probe_publish_sync_event(
-            cursor, profile, tenant, subject, workspace, agent, session,
-            token, remote, consumer,
-        )
-        metadata = (tenant, subject, workspace, "workspace", agent, session)
         payload = '{"id":"readiness","name":"readiness"}'
         payload_b = '{"id":"readiness-b","name":"readiness-b"}'
         insert_function = """
@@ -1535,19 +1514,33 @@ class PostgresPoolManager:
         )
         if cursor.fetchone() != (function_a,):
             raise PermissionError("edge select was not visible")
-        cursor.execute("UPDATE memplex_edges SET weight=2 WHERE tenant_id=%s AND source=%s AND target=%s AND edge_type='RELATED_TO' RETURNING source", (tenant, function_a, function_b))
+        cursor.execute(
+            "UPDATE memplex_edges SET weight=2 WHERE tenant_id=%s AND source=%s AND target=%s AND edge_type='RELATED_TO' RETURNING source",
+            (tenant, function_a, function_b),
+        )
         if cursor.fetchone() != (function_a,):
             raise PermissionError("edge update was not visible")
-        cursor.execute("DELETE FROM memplex_edges WHERE tenant_id=%s AND source=%s AND target=%s AND edge_type='RELATED_TO' RETURNING source", (tenant, function_a, function_b))
+        cursor.execute(
+            "DELETE FROM memplex_edges WHERE tenant_id=%s AND source=%s AND target=%s AND edge_type='RELATED_TO' RETURNING source",
+            (tenant, function_a, function_b),
+        )
         if cursor.fetchone() != (function_a,):
             raise PermissionError("edge delete was not visible")
-        # A development superuser is permitted as a convenience and bypasses
-        # RLS by PostgreSQL design.  Production rejected it above, so only
-        # production uses this as isolation evidence.
-        rejected = PostgresPoolManager._probe_verify_function_rls(
+        PostgresPoolManager._probe_verify_function_rls(
             cursor, profile, tenant, function_a, insert_function, metadata, payload,
         )
-        for table, stamp in (("memplex_observations", "created_at"), ("memplex_facts", "updated_at"), ("memplex_preferences", "updated_at")):
+        return function_a, function_b
+
+    @staticmethod
+    def _probe_verify_typed_tables_crud(
+        cursor: Any, tenant: str, metadata: tuple[str, ...], token: str
+    ) -> None:
+        payload = '{"id":"readiness","name":"readiness"}'
+        for table, stamp in (
+            ("memplex_observations", "created_at"),
+            ("memplex_facts", "updated_at"),
+            ("memplex_preferences", "updated_at"),
+        ):
             record_id = table + "-" + token
             cursor.execute(
                 f"INSERT INTO {table} (tenant_id,id,data,{stamp},owner_subject,workspace,visibility,source_agent,source_session) VALUES (%s,%s,%s::jsonb,now(),%s,%s,%s,%s,%s) RETURNING id",
@@ -1558,12 +1551,29 @@ class PostgresPoolManager:
             cursor.execute(f"SELECT id FROM {table} WHERE tenant_id=%s AND id=%s", (tenant, record_id))
             if cursor.fetchone() != (record_id,):
                 raise PermissionError(f"{table} select was not visible")
-            cursor.execute(f"UPDATE {table} SET {stamp}=now() WHERE tenant_id=%s AND id=%s RETURNING id", (tenant, record_id))
+            cursor.execute(
+                f"UPDATE {table} SET {stamp}=now() WHERE tenant_id=%s AND id=%s RETURNING id",
+                (tenant, record_id),
+            )
             if cursor.fetchone() != (record_id,):
                 raise PermissionError(f"{table} update was not visible")
-            cursor.execute(f"DELETE FROM {table} WHERE tenant_id=%s AND id=%s RETURNING id", (tenant, record_id))
+            cursor.execute(
+                f"DELETE FROM {table} WHERE tenant_id=%s AND id=%s RETURNING id",
+                (tenant, record_id),
+            )
             if cursor.fetchone() != (record_id,):
                 raise PermissionError(f"{table} delete was not visible")
+
+    @staticmethod
+    def _probe_verify_changelog_and_feedback_crud(
+        cursor: Any,
+        profile: str,
+        metadata: tuple[str, ...],
+        token: str,
+        function_a: str,
+        function_b: str,
+    ) -> None:
+        tenant, subject, workspace, _vis, agent, session = metadata
         changelog_id = -int(token[:12], 16)
         cursor.execute(
             "INSERT INTO memplex_changelog (tenant_id,id,func_id,ts,event_type,description,source,actor,owner_subject,workspace,visibility,source_agent,source_session) VALUES (%s,%s,%s,now(),'readiness','readiness','readiness','readiness',%s,%s,%s,%s,%s) RETURNING id",
@@ -1590,7 +1600,7 @@ class PostgresPoolManager:
         cursor.execute("UPDATE feedback SET reason='readiness' WHERE tenant_id=%s AND memory_id=%s RETURNING memory_id", (tenant, feedback_id))
         if cursor.fetchone() != (feedback_id,):
             raise PermissionError("feedback update was not visible")
-        rejected = PostgresPoolManager._probe_verify_feedback_rls(
+        PostgresPoolManager._probe_verify_feedback_rls(
             cursor, profile, tenant, subject, agent, session, workspace, feedback_id,
         )
         cursor.execute("DELETE FROM feedback WHERE tenant_id=%s AND memory_id=%s RETURNING memory_id", (tenant, feedback_id))
@@ -1599,6 +1609,60 @@ class PostgresPoolManager:
         cursor.execute("DELETE FROM memplex_functions WHERE tenant_id=%s AND id IN (%s,%s) RETURNING id", (tenant, function_a, function_b))
         if len(cursor.fetchall()) != 2:
             raise PermissionError("function delete was not visible")
+
+    @staticmethod
+    def _probe_application_access(
+        cursor: Any,
+        target: PostgresTargetIdentity,
+        profile: str,
+        vector_dim: int,
+    ) -> None:
+        """Run catalog and rollback-only business checks on one cursor."""
+        schema = target.schema
+        tables = (
+            "memplex_functions",
+            "memplex_edges",
+            "memplex_observations",
+            "memplex_facts",
+            "memplex_preferences",
+            "memplex_paragraphs",
+            "memplex_changelog",
+            "feedback",
+        )
+        PostgresPoolManager._probe_verify_catalog_privileges(cursor, schema, profile, tables)
+        PostgresPoolManager._probe_verify_production_principal(cursor, profile, schema, tables)
+        PostgresPoolManager._probe_verify_vector_capability(cursor, profile, schema, vector_dim)
+
+        token = uuid4().hex
+        tenant = "memplex-readiness-" + token
+        subject = "subject-" + token
+        workspace = "workspace-" + token
+        agent = "agent-" + token
+        session = "session-" + token
+        cursor.execute("SELECT set_config('memplex.tenant_id', %s, true)", (tenant,))
+        cursor.execute("SELECT set_config('memplex.subject_id', %s, true)", (subject,))
+        cursor.execute("SELECT set_config('memplex.workspace_id', %s, true)", (workspace,))
+        cursor.execute("SELECT set_config('memplex.agent_id', %s, true)", (agent,))
+        cursor.execute("SELECT set_config('memplex.session_id', %s, true)", (session,))
+        PostgresPoolManager._probe_verify_background_task_crud(cursor, token)
+        remote = "remote-" + token
+        consumer = "consumer-" + token
+        cursor.execute("SELECT set_config('memplex.verified_remote_node_id', %s, true)", (remote,))
+        cursor.execute("SELECT set_config('memplex.consumer_id', %s, true)", (consumer,))
+        cursor.execute("SELECT memplex_sync_assert_delivery_quota(%s, 0)", (tenant,))
+        cursor.execute("SAVEPOINT memplex_probe_sync_v5")
+        PostgresPoolManager._probe_publish_sync_event(
+            cursor, profile, tenant, subject, workspace, agent, session,
+            token, remote, consumer,
+        )
+        metadata = (tenant, subject, workspace, "workspace", agent, session)
+        function_a, function_b = PostgresPoolManager._probe_verify_function_and_edge_crud(
+            cursor, profile, tenant, metadata, token
+        )
+        PostgresPoolManager._probe_verify_typed_tables_crud(cursor, tenant, metadata, token)
+        PostgresPoolManager._probe_verify_changelog_and_feedback_crud(
+            cursor, profile, metadata, token, function_a, function_b
+        )
 
     @staticmethod
     def _probe_verify_production_principal(
