@@ -52,7 +52,7 @@ PyPI = "https://pypi.org/project/memplex/"
 
 [project.optional-dependencies]
 embedding = [
-    "sentence-transformers>=2.0,<6",
+    "sentence-transformers>=2.0,<7",
 ]
 extractors = [
     "pdfplumber>=0.9.0,<1",
@@ -83,8 +83,8 @@ http = [
     "uvicorn>=0.23.0,<1",
 ]
 llm = [
-    "anthropic>=0.30.0,<1",
-    "openai>=1.0.0,<3",
+    "anthropic>=0.30.0,<3",
+    "openai>=1.0.0,<4",
 ]
 postgres = [
     "psycopg2-binary>=2.9,<3",
@@ -113,7 +113,7 @@ dev = [
     # locked development environment rather than arriving from ambient tools.
     "setuptools>=84.1,<85",  # clears PYSEC-2026-3447 & GHSA-xmj3-9gf7-h52w
     "wheel>=0.48,<1",
-    "mypy>=1.13,<2",
+    "mypy>=1.13,<3",
     # PyYAML stubs: unblock yaml-importing modules (config, wiki/compiler,
     # adapters/yaml_edit, core/dictionaries) for the mypy gate.
     "types-PyYAML>=6.0,<7",
