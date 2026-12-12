@@ -477,12 +477,16 @@ def test_ci_type_postgres_and_supply_chain_gates_cover_real_release_boundaries()
         "memplex/processing/__init__.py",
         "memplex/processing/function_builder.py",
         "memplex/processing/graph_builder.py",
+        "memplex/processing/multimodal.py",
+        "memplex/processing/openie.py",
+        "memplex/processing/runbook_reflection.py",
         "memplex/processing/trajectory_extractor.py",
         "memplex/processing/merger/__init__.py",
         "memplex/processing/merger/confidence_calculator.py",
         "memplex/processing/merger/conflict_resolver.py",
         "memplex/retrieval/__init__.py",
         "memplex/retrieval/bm25.py",
+        "memplex/retrieval/onnx_bootstrap.py",
         "memplex/retrieval/session_evidence.py",
         "memplex/retrieval/trust_policy.py",
         "memplex/storage/__init__.py",
@@ -551,6 +555,8 @@ def test_ci_type_postgres_and_supply_chain_gates_cover_real_release_boundaries()
     )
     assert postgres_job["env"]["MEMPLEX_TEST_POSTGRES_DSN"].startswith("postgresql://")
     assert postgres_job["env"]["MEMPLEX_REQUIRE_PGVECTOR"] == "1"
+    assert postgres_job["env"]["MEMPLEX_REQUIRE_PGVECTOR_HALFVEC"] == "1"
+    assert postgres_job["env"]["MEMPLEX_REQUIRE_PG_TRGM"] == "1"
     postgres_steps = json_steps(postgres_job)
     for required_test in (
         "tests/test_ci_postgres_contract.py",

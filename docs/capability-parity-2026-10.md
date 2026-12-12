@@ -8,7 +8,7 @@
 ## 口径
 
 - **v3.3.2** = git tag `v3.3.2`（2026-09-05 发布）。
-- **当前代码基线** = v3.4.0（`main` `cbb531d` 演进工作树）：已完成 P0–P3 演进优化——本地 ONNX 稠密向量真批量推理/CLS 池化/查询前缀与自适应 orchestrated 路由 + Entity Hubs 产品入口（P0）；长轨迹切分与三模态 `Procedure`/`Error-Gotcha`/`Env State` 抽取及向量近邻 + 状态槽感知的 B1 `premise_resolution`（P1）；PostgreSQL Migration `0008`（`memplex_facts`/`memplex_preferences` 原生 pgvector 列 + HNSW 索引、默认开启 Preference 融合、多关键词 OR + CJK 二元分词词法回退、Phase-B 段落本地同步触发器与快照发射）（P2）；以及 ADR-012 Phase C 双模式耐久测试参数化、同目录兄弟库 SQLite 隔离、全提交语义/NaN 校验、真实 `SIGKILL` 崩溃矩阵与多进程争抢 soak 验证（P3）。
+- **当前代码基线** = v3.4.1+（`main` `d1beae7` 演进工作树）：已完成 P0–P3、SOTA Wave 1–4 与 4 大硬差距收口——本地 ONNX 引导（`onnx_bootstrap.py`、`memplex embedding status|setup`、`manifest.json` 自动继承、`MEMPLEX_EMBEDDING_AUTO_BOOTSTRAP=1` 与预缓存 `fastembed` 自动发现）、Entity Hubs 跨会话分组修复与确定性回退、会话证据稠密 RRF 与 reranker hub 加权（Gap 1 / Wave 1）；长轨迹全树无损分块蒸馏（`distill_observation_chunks` 消除 25KB+ 页面 `LME2_A11Y_CAP=6000` 截断）、原生截图头/OCR/Vision 写时索引与 `SearchResult.visual_refs` 多模态附件解析（`multimodal.py`）、AgentRunbook 跨轨迹失败-成功复盘与动态环境漂移对账（`runbook_reflection.py`，`MEMPLEX_RUNBOOK_REFLECTION=1`）（Gap 2 / Wave 2）；OpenIE 实体关系三元组抽取与多跳实体桥接图构建（`openie.py`，配合 3-hop 有界 PPR）与全局优先队列 + 批量 LLM 槽位归一化 + 替换槽位继承的 B1 残余 OOV 收口（Gap 3 / Wave 3）；PostgreSQL Migrations `0009`/`0010`（三表落盘 `search_tsv` GIN、可选 `pg_trgm` GIN、全三表低维 `D<=2000` HNSW 与 pgvector >= 0.7 `halfvec` 高维 HNSW、CI `pgvector:0.8.6-pg16` + `pg_trgm` 强制契约测试）及 Lite SQLite `rw` 并发/延迟遥测、WAL 软水位自动被动 checkpoint 与 `scripts/lite_rw_soak.py` 压测工具（Gap 4 / Wave 4）。
 - 状态词：**在**（代码存在且默认路径可达）/ **默认开** / **默认关**（需显式开关）/
   **实验**（有代码与测试，无产品接线）/ **不在**。
 - `pyproject.toml` 的 `version` 为 `3.4.0`。
@@ -46,7 +46,7 @@
 | paragraph 检索 | 在：BM25 段落腿 + 四档融合（`MEMPLEX_PARAGRAPH_FUSION` 默认 fallback、primary 为基准配方）+ 会话证据检索 | 在：`search_session_evidence` 通过作用域 SQL + `rank_session_passages` 检索原文段落；`search_paragraphs` 支持 BM25 段落检索，`MEMPLEX_PARAGRAPH_FUSION` 默认 `fallback`（空命中回落段落）并支持 `primary`/`mixed`/`off` | **parity**（四档融合与会话证据检索全对齐） |
 | paragraph 同步 | 在：写/更新/删除本地捕获发射 + 快照物化 + 入站 apply | 在（Migration `0008` Phase-B）：`memplex_sync_paragraphs_before/after` 触发器本地捕获发射、`memplex_paragraphs` 快照 `UNION ALL`、便携 payload（`id` + `provenance.source_document_id`）与入站 `memplex_sync_apply_inbound` 全链路打通 | **parity**（PG↔Lite 双向段落同步与快照 wire 对齐） |
 | trust 惩罚 / 配额 / cap | 读侧 `MEMPLEX_TRUST_PENALTY`（默认 0.5）+ `MEMPLEX_TRUST_QUOTA`；写侧 `MEMPLEX_TRUST_TIER2_CAP` | 读侧经 `memplex/retrieval/trust_policy.py` 与 Lite 一致；写侧 `MEMPLEX_TRUST_TIER2_CAP` 通过 `_enforce_tier2_paragraph_cap` 在事务内淘汰超限旧段落 | **parity**（读写双侧对齐） |
-| vector_search 覆盖节点类型 | Function（FTS5 BM25+trigram 与向量腿融合）+ Fact/Preference（BM25 + 向量腿）+ Paragraph；可选 `MEMPLEX_SPARSE_LEG=1` | 词法腿覆盖 Function + Fact + 默认开启的 Preference（`MEMPLEX_PG_PREFERENCE_FUSION=1`，支持 `=0` 关闭），具备多关键词 OR 放宽与 ACL 作用域 CJK 二元分词回退；Migration `0008` 为 `memplex_facts`/`memplex_preferences` 原生配备 `embedding vector(D)` 与 HNSW 余弦索引（`D<=2000`），三表共用原生 pgvector ANN + RRF（过滤 `<=0` 正交伪命中） | **parity**（Function/Fact/Preference 词法、CJK/OR 回退、原生向量索引与默认融合全对齐） |
+| vector_search 覆盖节点类型 | Function（FTS5 BM25+trigram 与向量腿融合）+ Fact/Preference（BM25 + 向量腿）+ Paragraph；可选 `MEMPLEX_SPARSE_LEG=1`；支持 `memplex embedding setup`、`fastembed` 预缓存及 `~/.cache/memplex/onnx`（含 `manifest.json`）自动稠密发现 | 词法腿覆盖 Function + Fact + 默认开启的 Preference（`MEMPLEX_PG_PREFERENCE_FUSION=1`，支持 `=0` 关闭），三表均走落盘 `search_tsv` GIN 索引（Migrations `0001`/`0009`），具备多关键词 OR 放宽与对齐可选 `pg_trgm` GIN 的 ACL 作用域 CJK 二元分词回退；Migrations `0008`/`0009`/`0010` 为三表提供 `embedding vector(D)`、全三表 HNSW（`D<=2000`）及 pgvector >= 0.7 `halfvec` HNSW（`2000<D<=4000`），并支持入站同步 `embedding IS NULL` 后台无回声补齐 | **parity**（Function/Fact/Preference 词法 GIN、CJK/OR 回退、全三表原生/高维向量索引与默认融合全对齐） |
 | compaction（5 阶段管线） | 在（经 `MemoryStore` ABC，作用于抽取节点） | 在（同左，后端无关） | **parity**；语义注记：raw paragraph 不参与 prune（治理衰减审计：约束经 compaction 后在库与检索面均存活） |
 | consolidation（F3 晋级/遗忘） | 在（默认关；需要 `store._paragraphs`） | 在（默认关；通过 `list_paragraphs` / `mark_paragraphs_consolidated` / `evict_paragraphs` 持久落盘） | **parity** |
 | entity hubs 维护通道 | 在（默认关；需要段落层推断会话） | 在（默认关；通过 `list_paragraphs` + `store.get()` 幂等物化） | **parity** |
@@ -55,4 +55,4 @@
 ### 已知差异的语义影响
 
 1. **RLS 执行点不同**：PG 在数据库层强制（绕过应用的直连读也被拦），Lite 在进程内（AuthorizationGate）。可见性四要素（tenant/user/workspace/session + source_agent）的语义合同两端一致（0007/0008 policy 与 `hot_entry_visible` 对齐），但“谁执行”不同决定了威胁模型不同。
-2. **PG 词法动态表达式成本**：`memplex_facts` 与 `memplex_preferences` 的原生 pgvector HNSW 索引已在 Migration `0008` 落地，但文本词法腿仍使用查询期 `to_tsvector` / CJK `ILIKE` 表达式；十万级以上大规模语料上的词法扫描延迟需在独立压测中验证。
+2. **PG 大规模语料压测待补**：Migration `0009` 已将 `memplex_facts`/`memplex_preferences` 的词法腿从查询期 `LATERAL to_tsvector` 升级为落盘生成列 `search_tsv` + GIN 索引，并在 `pg_trgm` 可用时挂载 trigram GIN、在 pgvector >= 0.7 且 `2000 < D <= 4000` 时挂载 `halfvec` HNSW；十万级以上大规模多租户语料上的 P95/P99 延迟仍需独立性能压测验证。

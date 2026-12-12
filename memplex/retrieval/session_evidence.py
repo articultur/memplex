@@ -1,10 +1,14 @@
 """Query intent and session coverage for evidence spanning multiple captures."""
 from __future__ import annotations
 
+import hashlib
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Hashable, Iterable, Mapping
 from datetime import date, datetime
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from memplex.auth import LOCAL_DEVELOPMENT_SUBJECT_ID
 from memplex.models import SearchResult, SourceType
@@ -237,33 +241,134 @@ def _source_group(row: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
-def rank_session_passages(
-    text: str,
-    rows: Iterable[dict[str, Any]],
+_SESSION_VEC_CACHE_LOCK = threading.Lock()
+_SESSION_VEC_CACHE: WeakKeyDictionary[Any, OrderedDict[str, list[float]]] = WeakKeyDictionary()
+_SESSION_VEC_CACHE_MAX = 1024
+
+
+def _coerce_float_vec(raw: Any) -> list[float]:
+    if raw is None:
+        return []
+    return [float(x) for x in raw]
+
+
+def _embed_session_docs_cached(embedder: Any, doc_texts: list[str]) -> list[list[float]]:
+    """Embed session/passage texts with a bounded per-embedder LRU cache."""
+    digests = [hashlib.sha256(t.encode("utf-8")).hexdigest() for t in doc_texts]
+    cache: OrderedDict[str, list[float]] | None = None
+    with _SESSION_VEC_CACHE_LOCK:
+        try:
+            cache = _SESSION_VEC_CACHE.get(embedder)
+            if cache is None:
+                cache = OrderedDict()
+                _SESSION_VEC_CACHE[embedder] = cache
+            cached: dict[int, list[float]] = {}
+            for idx, dig in enumerate(digests):
+                vec = cache.get(dig)
+                if vec is not None:
+                    cache.move_to_end(dig)
+                    cached[idx] = vec
+        except TypeError:
+            cache = None
+            cached = {}
+
+    missing_indices = [idx for idx in range(len(doc_texts)) if idx not in cached]
+    if missing_indices:
+        missing_texts = [doc_texts[idx] for idx in missing_indices]
+        embed_docs = getattr(embedder, "embed_documents", None) or getattr(embedder, "embed_batch", None)
+        if callable(embed_docs):
+            fresh = [_coerce_float_vec(v) for v in embed_docs(missing_texts)]
+        else:
+            embed_doc = getattr(embedder, "embed_document", None) or embedder.embed
+            fresh = [_coerce_float_vec(embed_doc(t)) for t in missing_texts]
+        for idx, vec in zip(missing_indices, fresh, strict=False):
+            cached[idx] = vec
+        if cache is not None:
+            with _SESSION_VEC_CACHE_LOCK:
+                for idx, vec in zip(missing_indices, fresh, strict=False):
+                    dig = digests[idx]
+                    cache[dig] = vec
+                    cache.move_to_end(dig)
+                while len(cache) > _SESSION_VEC_CACHE_MAX:
+                    cache.popitem(last=False)
+    return [cached.get(idx, []) for idx in range(len(doc_texts))]
+
+
+def _dense_cosine(vec_a: list[float], vec_b: list[float]) -> float:
+    if not vec_a or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = sum(a * a for a in vec_a) ** 0.5
+    norm_b = sum(b * b for b in vec_b) ** 0.5
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def _dense_rank_items(
+    query: str,
+    items: list[tuple[Any, str]],
+    embedder: Any,
+    *,
+    min_cosine: float = 0.20,
+    max_items: int = 128,
+) -> list[tuple[Any, str, float]]:
+    """Compute bounded dense semantic ranking when a neural embedder is active."""
+    if embedder is None or not items or not getattr(embedder, "is_dense", False):
+        return []
+    bounded = items[:max_items]
+    try:
+        embed_query = getattr(embedder, "embed_query", None)
+        qvec = _coerce_float_vec(embed_query(query) if callable(embed_query) else embedder.embed(query))
+        if not qvec:
+            return []
+        doc_texts = [body[:2000] for _, body in bounded]
+        dvecs = _embed_session_docs_cached(embedder, doc_texts)
+    except Exception:  # noqa: BLE001 - dense session fusion degrades cleanly to BM25
+        return []
+    scored: list[tuple[Any, str, float]] = []
+    for (item, body), dvec in zip(bounded, dvecs, strict=False):
+        sim = _dense_cosine(qvec, dvec)
+        if sim >= min_cosine:
+            scored.append((item, body, sim))
+    scored.sort(key=lambda entry: entry[2], reverse=True)
+    return scored
+
+
+def _group_recency_key(group: dict[str, dict[str, Any]]) -> str:
+    return max((str(row.get("created_at") or "") for row in group.values()), default="")
+
+
+def _fuse_session_legs(
+    bm25_ranked: list[tuple[dict[str, dict[str, Any]], str, float]],
+    dense_ranked: list[tuple[dict[str, dict[str, Any]], str, float]],
     limit: int,
     *,
-    conversations_only: bool,
-) -> list[SearchResult]:
-    """Rank committed source documents, then select evidence using corpus-wide passage weights.
+    k: int = 60,
+) -> list[tuple[dict[str, dict[str, Any]], str, float]]:
+    if not dense_ranked:
+        return bm25_ranked[:limit]
+    if not bm25_ranked:
+        return dense_ranked[:limit]
+    scores: dict[tuple[Any, ...], float] = {}
+    items: dict[tuple[Any, ...], tuple[dict[str, dict[str, Any]], str]] = {}
+    for leg in (bm25_ranked, dense_ranked):
+        for rank, (group, body, _raw_score) in enumerate(leg):
+            key = _source_group(next(iter(group.values())))
+            scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank + 1)
+            items.setdefault(key, (group, body))
+    ordered = sorted(scores, key=lambda key: -scores[key])
+    # Scale RRF into the same positive range expected by ``score / (score + 1)``.
+    return [(items[key][0], items[key][1], scores[key] * (k + 1)) for key in ordered[:limit]]
 
-    Identity, visibility and validity are established by the caller. A passage
-    retains its own ID and full verbatim body even when its source ranked first.
-    """
-    groups: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = {}
-    for row in rows:
-        groups.setdefault(_source_group(row), {})[row["id"]] = row
-    if len(groups) < 2 and not conversations_only:
-        return []
-    topic = collection_subject(text) or conversation_subject(text)
-    selected = local_bm25_search(
-        text=topic,
-        functions=groups,
-        top_k=limit,
-        bm25_only=True,
-        text_factory=lambda group: "\n".join(row["raw_text"] for row in group.values()),
-    )
-    if conversations_only and not any(has_dialogue(group.values()) for group, _, _ in selected):
-        return []
+
+def _select_best_passage_per_group(
+    text: str,
+    topic: str,
+    selected: list[tuple[dict[str, dict[str, Any]], str, float]],
+    *,
+    embedder: Any | None = None,
+) -> dict[tuple[Any, ...], tuple[dict[str, Any], str]]:
     candidates = {pid: row for group, _, _ in selected for pid, row in group.items()}
     ranked = local_bm25_search(
         text=topic,
@@ -272,6 +377,24 @@ def rank_session_passages(
         bm25_only=True,
         text_factory=lambda row: row["raw_text"],
     )
+    dense_passages = _dense_rank_items(
+        text,
+        [(row, row["raw_text"]) for row in candidates.values()],
+        embedder,
+        min_cosine=0.15,
+        max_items=256,
+    )
+    if dense_passages:
+        dense_by_id = {row["id"]: score for row, _body, score in dense_passages}
+        seen_ids = {row["id"] for row, _body, _score in ranked}
+        combined: list[tuple[dict[str, Any], str, float]] = [
+            (row, body, score + 2.0 * dense_by_id.get(row["id"], 0.0))
+            for row, body, score in ranked
+        ]
+        for row, body, dscore in dense_passages:
+            if row["id"] not in seen_ids:
+                combined.append((row, body, 2.0 * dscore))
+        ranked = combined
     user_question = asks_about_user(text)
     quantity = requested_quantity(text)
     if user_question or quantity is not None:
@@ -283,9 +406,56 @@ def rank_session_passages(
             return score * quantity_report_weight(body, quantity) if quantity is not None else score
 
         ranked.sort(key=passage_score, reverse=True)
+    elif dense_passages:
+        ranked.sort(key=lambda item: item[2], reverse=True)
     best: dict[tuple[Any, ...], tuple[dict[str, Any], str]] = {}
     for row, body, _ in ranked:
         best.setdefault(_source_group(row), (row, body))
+    return best
+
+
+def rank_session_passages(
+    text: str,
+    rows: Iterable[dict[str, Any]],
+    limit: int,
+    *,
+    conversations_only: bool,
+    embedder: Any | None = None,
+) -> list[SearchResult]:
+    """Rank committed source documents, then select evidence using corpus-wide passage weights.
+
+    Identity, visibility and validity are established by the caller. A passage
+    retains its own ID and full verbatim body even when its source ranked first.
+    When a dense *embedder* (``is_dense=True``) is supplied, semantic similarity
+    is RRF-fused with BM25 so low-lexical-overlap cross-session paraphrases are
+    still recalled.
+    """
+    groups: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = {}
+    for row in rows:
+        groups.setdefault(_source_group(row), {})[row["id"]] = row
+    if len(groups) < 2 and not conversations_only:
+        return []
+    topic = collection_subject(text) or conversation_subject(text)
+    bm25_selected = local_bm25_search(
+        text=topic,
+        functions=groups,
+        top_k=limit,
+        bm25_only=True,
+        text_factory=lambda group: "\n".join(row["raw_text"] for row in group.values()),
+    )
+    ordered_groups = sorted(groups.values(), key=_group_recency_key, reverse=True)
+    dense_selected = _dense_rank_items(
+        text,
+        [
+            (group, "\n".join(row["raw_text"] for row in group.values()))
+            for group in ordered_groups
+        ],
+        embedder,
+    )
+    selected = _fuse_session_legs(bm25_selected, dense_selected, limit)
+    if conversations_only and not any(has_dialogue(group.values()) for group, _, _ in selected):
+        return []
+    best = _select_best_passage_per_group(text, topic, selected, embedder=embedder)
     hits: list[SearchResult] = []
     dated_query = needs_source_dates(text)
     for group, _, score in selected:

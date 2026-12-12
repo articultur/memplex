@@ -27,7 +27,9 @@
 ## 大块遗留（需独立决策或战役，未开工）
 
 - **发版**：多个演进提交与安全修复尚未打 tag 发布；版本声明 bump + tag + push + PyPI/npm 发布需用户明确授权。
-- **ADR-012 30 分钟长时 soak 与默认切换**：真实 `SIGKILL` 崩溃矩阵、4 进程并发争抢短程 soak、兄弟库隔离、全提交语义/NaN 校验与全量双模式测试已落地；正式把 `MEMPLEX_LITE_SQLITE_AUTHORITY=rw` 设为默认权威前，仍需补齐带 CPU `bge-m3` 的 30 分钟长时 soak 观察周期（参见下方死锁绊网记录）。
+- **ADR-012 30 分钟长时 soak 与默认切换**：真实 `SIGKILL` 崩溃矩阵、4 进程并发争抢短程 soak、兄弟库隔离、全提交语义/NaN 校验、瞬态 `SQLITE_BUSY` 抖动重试 + 外部替换 inode 检测 + WAL 软水位自动被动 checkpoint + `sqlite_authority_status()` 遥测 + `scripts/lite_rw_soak.py` 压测脚本与全量双模式测试已落地；正式把 `MEMPLEX_LITE_SQLITE_AUTHORITY=rw` 设为默认权威前，仍需在生产形态宿主机完成 30 分钟长时 soak 观察周期（参见下方死锁绊网记录）。
+- **默认零模型开销环境的稠密检索依赖外部权重**：现已提供 `memplex embedding status|setup` 引导命令（支持 `bge-small-en`/`bge-small-zh`/`minilm`/`e5-small` 预设与 SHA-256 `manifest.json` 持久化）、`MEMPLEX_EMBEDDING_AUTO_BOOTSTRAP=1` 自动引导及预缓存 `fastembed` 自动发现；但在完全未安装 `onnxruntime`/`fastembed` 且离线无缓存的裸机默认路径上，仍按离线优先边界回落至词法 `_HashedLexicalEmbedder`；端到端 LongMemEval-S / V2 全量 SOTA 评测仍需外部模型权重或 API 预算。
+- **PostgreSQL `halfvec` / `pg_trgm` 本地 `pgserver` 覆盖边界**：CI `test-postgres` 作业已通过 `MEMPLEX_REQUIRE_PGVECTOR_HALFVEC=1` 与 `MEMPLEX_REQUIRE_PG_TRGM=1` 在 `pgvector/pgvector:0.8.6-pg16` 上强制校验 `halfvec` HNSW、`pg_trgm` GIN 与 Migration `0010` 全三表低维 HNSW；本地 `pgserver` 仍仅内建 pgvector `0.6.2`（无 `halfvec`）且不含 `pg_trgm`，在本地仅校验 `0010` 低维 HNSW 并跳过 `halfvec`/`pg_trgm` 实时 DDL 项。
 - **打分 harness（P3 协议）**：检索级基线无答案正确率维度；需 answerer/judge
   API 预算。
 - **四宿主真实安装矩阵**：受网络窗口限制未跑；MCP 2026-07-28 双时代兼容未做。

@@ -162,3 +162,49 @@ def test_apply_token_budget_query_anchors_middle_evidence_without_mutating_input
     assert hit.token_estimate == 0
     assert hit.summary == summary
     assert dropped.token_estimate == 0
+
+
+def test_excerpt_summary_for_query_preserves_head_and_densest_evidence_window():
+    """Long distilled observations place form controls/options past char 1500
+    and navigation chrome at the tail; query-anchored excerpting must preserve
+    both the opening header and the densest matching window without exceeding
+    max_chars."""
+    summary = (
+        "Procedure [traj#1]: Hardware Asset Form | url=servicenow.example/hw "
+        + ("gridcell 'routine row value' | " * 90)
+        + "tab 'Depreciation' | label 'Depreciated amount' | label 'Depreciation effective date' | "
+        + ("nav link 'Home' | nav link 'Favorites' | " * 80)
+    )
+    query = "After opening a Hardware Asset record, what fields appear under Depreciation?"
+    excerpt = QueryPipeline.excerpt_summary_for_query(summary, query, max_chars=1500)
+
+    assert len(excerpt) <= 1500
+    assert "Hardware Asset Form" in excerpt
+    assert "Depreciated amount" in excerpt
+    assert "Depreciation effective date" in excerpt
+    # When query terms do not appear beyond head, fall back to leading max_chars (not tail chrome).
+    fallback = QueryPipeline.excerpt_summary_for_query(summary, "unrelated zebra token", max_chars=1500)
+    assert fallback == summary[:1500]
+    assert QueryPipeline.excerpt_summary_for_query(summary, query, max_chars=0) == ""
+    assert QueryPipeline.excerpt_summary_for_query("short", query, max_chars=1500) == "short"
+
+
+def test_find_middle_anchor_prefers_densest_cluster_over_first_isolated_token():
+    summary = (
+        "OPENING_HEADER: session start. "
+        + ("padding text block " * 80)
+        + "isolated mention of certificate here. "
+        + ("padding text block " * 120)
+        + "CLUSTER_MATCH: tls certificate rotation policy expired edge proxy 502. "
+        + ("padding text block " * 80)
+        + "CLOSING_FOOTER: session end."
+    )
+    anchor = QueryPipeline._find_middle_anchor(
+        summary,
+        "tls certificate rotation policy expired edge proxy",
+        head_limit=200,
+        tail_start=len(summary) - 200,
+    )
+    assert anchor is not None
+    cluster_idx = summary.index("CLUSTER_MATCH")
+    assert abs(anchor - cluster_idx) < 120

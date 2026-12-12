@@ -131,7 +131,7 @@ def test_discover_migrations_from_built_wheel_contains_all_sql(tmp_path: Path) -
         "print([migration.version for migration in discover_migrations()])",
         tmp_path,
     )
-    assert result.stdout.strip() == "[1, 2, 3, 4, 5, 6, 7, 8]"
+    assert result.stdout.strip() == "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"
 
 
 @pytest.mark.parametrize(
@@ -467,7 +467,7 @@ def test_0004_pins_declarative_edge_function_integrity() -> None:
     """The new immutable resource carries only the reviewed FK/cascade design."""
     migrations = _migrations().discover_migrations()
     checksums = {migration.version: migration.checksum for migration in migrations}
-    assert [migration.version for migration in migrations] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert [migration.version for migration in migrations] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     assert {version: checksums[version] for version in range(1, 5)} == {
         1: "b4ab57dd8545c0ca1573d83fc699c806f2c889bf2d42bea656971171e0fb6373",
         2: "8e932e605e4eb36f6ec410c5a589001133a2db29ba902ff34227ae0a223e9a16",
@@ -1501,7 +1501,7 @@ def test_apply_uses_the_fixed_signed_bigint_advisory_lock(
             lambda _cur, **_kwargs: runner_module.SchemaFingerprint(
             "post_g002_current",
             "fixture",
-            "post_g002_runtime_v1_edge_integrity_current_reliable_sync_v5_background_tasks_v6_paragraph_sync_v8",
+            "post_g002_runtime_v1_edge_integrity_current_reliable_sync_v5_background_tasks_v6_paragraph_sync_v8_typed_lexical_v9",
         ),
     )
     monkeypatch.setattr(runner, "_apply_plan_in_current_transaction", lambda *_args: None)
@@ -1899,3 +1899,222 @@ def test_restore_application_principal_rejects_mismatched_expected_target() -> N
         match="target identity does not match",
     ):
         runner.inspect_restore_application_principal(expected_target=wrong)
+
+
+def test_0009_catalogue_checks_halfvec_trgm_and_adoption_baselines() -> None:
+    """Migration 0009/0010 catalogue helpers verify halfvec HNSW, pg_trgm GIN, v10 functions HNSW, and adoption baselines."""
+    checks = importlib.import_module("memplex.storage.migrations.catalogue_checks")
+    migrations = _migrations().discover_migrations()
+    assert migrations[-2].version == 9
+    assert migrations[-2].name == "typed_lexical_and_halfvec_indexes"
+    assert migrations[-1].version == 10
+    assert migrations[-1].name == "functions_hnsw_index"
+
+    # Adoption baseline normalization strips _typed_lexical_v9 with or without vector suffix.
+    v9_vec = (
+        "post_g002_runtime_v1_edge_integrity_current_reliable_sync_v5_"
+        "background_tasks_v6_paragraph_sync_v8_typed_lexical_v9_vector_3072"
+    )
+    assert checks._is_paragraph_sync_current_variant(v9_vec)
+    assert checks._is_typed_lexical_current_variant(v9_vec)
+    assert checks._allowed_adoption_baselines(v9_vec) == frozenset(
+        {
+            "post_g002_runtime_v1_vector_3072",
+            "post_g002_runtime_v1_feedback_v1_vector_3072",
+            "post_g002_runtime_v1_current_vector_3072",
+        }
+    )
+
+    # halfvec HNSW index matcher accepts valid 3072-dim expression index and rejects wrong dim/ops.
+    valid_hv_row = (
+        "memplex_functions_embedding_halfvec_hnsw_idx",
+        False,
+        "hnsw",
+        True,
+        1,
+        1,
+        ("(embedding::public.halfvec(3072))",),
+        (),
+        (
+            "CREATE INDEX memplex_functions_embedding_halfvec_hnsw_idx "
+            "ON memplex_functions USING hnsw ((embedding::public.halfvec(3072)) public.halfvec_cosine_ops)"
+        ),
+        None,
+        True,
+        True,
+        "p",
+        True,
+    )
+    assert checks._halfvec_hnsw_index_matches(
+        valid_hv_row,
+        index_name="memplex_functions_embedding_halfvec_hnsw_idx",
+        table_name="memplex_functions",
+        vector_dim=3072,
+        ext_schema="public",
+    )
+    assert not checks._halfvec_hnsw_index_matches(
+        valid_hv_row,
+        index_name="memplex_functions_embedding_halfvec_hnsw_idx",
+        table_name="memplex_functions",
+        vector_dim=1536,
+        ext_schema="public",
+    )
+
+    # pg_trgm GIN matcher accepts exact expression + opclass and rejects wrong key expression.
+    fact_key = checks._TRGM_INDEX_KEYS["memplex_facts_trgm_idx"]
+    valid_trgm_row = (
+        "memplex_facts_trgm_idx",
+        False,
+        "gin",
+        True,
+        1,
+        1,
+        (fact_key,),
+        (),
+        f"CREATE INDEX memplex_facts_trgm_idx ON memplex_facts USING gin ({fact_key} public.gin_trgm_ops)",
+        None,
+        True,
+        True,
+        "p",
+        True,
+    )
+    assert checks._trgm_index_matches(
+        valid_trgm_row,
+        index_name="memplex_facts_trgm_idx",
+        table_name="memplex_facts",
+        ext_schema="public",
+    )
+    tampered_trgm_row = (*valid_trgm_row[:6], ("(data::text)",), *valid_trgm_row[7:])
+    assert not checks._trgm_index_matches(
+        tampered_trgm_row,
+        index_name="memplex_facts_trgm_idx",
+        table_name="memplex_facts",
+        ext_schema="public",
+    )
+
+    # halfvec presence check: 0 indexes (post pgvector 0.6->0.8 upgrade) -> False (allowed),
+    # all 3 indexes -> True, partial (1..2) -> None (fail closed).
+    empty_tables = {
+        "memplex_functions": {"indexes": ()},
+        "memplex_facts": {"indexes": ()},
+        "memplex_preferences": {"indexes": ()},
+    }
+    assert (
+        checks._detect_halfvec_hnsw_presence(
+            empty_tables,
+            has_typed_lexical=True,
+            typed_has_embedding=True,
+            vector_dim=3072,
+            vector_has_halfvec=True,
+        )
+        is False
+    )
+    full_tables = {
+        "memplex_functions": {"indexes": (("memplex_functions_embedding_halfvec_hnsw_idx",),)},
+        "memplex_facts": {"indexes": (("memplex_facts_embedding_halfvec_hnsw_idx",),)},
+        "memplex_preferences": {"indexes": (("memplex_preferences_embedding_halfvec_hnsw_idx",),)},
+    }
+    assert (
+        checks._detect_halfvec_hnsw_presence(
+            full_tables,
+            has_typed_lexical=True,
+            typed_has_embedding=True,
+            vector_dim=3072,
+            vector_has_halfvec=True,
+        )
+        is True
+    )
+    partial_tables = {
+        **empty_tables,
+        "memplex_functions": {"indexes": (("memplex_functions_embedding_halfvec_hnsw_idx",),)},
+    }
+    assert (
+        checks._detect_halfvec_hnsw_presence(
+            partial_tables,
+            has_typed_lexical=True,
+            typed_has_embedding=True,
+            vector_dim=3072,
+            vector_has_halfvec=True,
+        )
+        is None
+    )
+
+
+def test_0010_catalogue_checks_functions_hnsw_and_adoption_baselines() -> None:
+    """Migration 0010 catalogue helpers verify low-dim memplex_functions HNSW and v10 adoption baselines."""
+    checks = importlib.import_module("memplex.storage.migrations.catalogue_checks")
+    ledger_state = importlib.import_module("memplex.storage.migrations.ledger_state")
+    constants = importlib.import_module("memplex.storage.migrations._constants")
+
+    v10_vec = (
+        "post_g002_runtime_v1_edge_integrity_current_reliable_sync_v5_"
+        "background_tasks_v6_paragraph_sync_v8_typed_lexical_v9_"
+        "functions_hnsw_v10_vector_384"
+    )
+    assert checks._is_paragraph_sync_current_variant(v10_vec)
+    assert checks._is_typed_lexical_current_variant(v10_vec)
+    assert checks._is_functions_hnsw_current_variant(v10_vec)
+    assert checks._allowed_adoption_baselines(v10_vec) == frozenset(
+        {
+            "post_g002_runtime_v1_vector_384",
+            "post_g002_runtime_v1_feedback_v1_vector_384",
+            "post_g002_runtime_v1_current_vector_384",
+        }
+    )
+
+    present_tables = {
+        "memplex_functions": {"indexes": (("memplex_functions_embedding_hnsw_idx",),)},
+    }
+    absent_tables = {"memplex_functions": {"indexes": ()}}
+    assert (
+        checks._detect_functions_hnsw_presence(
+            absent_tables,
+            has_typed_lexical=True,
+            typed_has_embedding=True,
+            vector_dim=384,
+        )
+        is False
+    )
+    assert (
+        checks._detect_functions_hnsw_presence(
+            present_tables,
+            has_typed_lexical=True,
+            typed_has_embedding=True,
+            vector_dim=384,
+        )
+        is True
+    )
+    assert (
+        checks._detect_functions_hnsw_presence(
+            present_tables,
+            has_typed_lexical=True,
+            typed_has_embedding=True,
+            vector_dim=3072,
+        )
+        is None
+    )
+
+    # Ledger version-shape validation fails closed if v10 low-dim schema misses functions HNSW.
+    missing_hnsw_fp = constants.SchemaFingerprint(
+        kind="post_g002_current",
+        digest="d",
+        variant=(
+            "post_g002_migration_v2_edge_integrity_current_reliable_sync_v5_"
+            "background_tasks_v6_paragraph_sync_v8_typed_lexical_v9_vector_384"
+        ),
+        features=constants.SchemaVariantFeatures(
+            layout="migration_v2",
+            current=True,
+            has_edge_integrity=True,
+            has_reliable_sync=True,
+            has_background_tasks=True,
+            has_paragraph_sync=True,
+            has_typed_lexical=True,
+            has_functions_hnsw=False,
+            vector_dim=384,
+        ),
+    )
+    with pytest.raises(constants.MigrationIntegrityError, match="does not match"):
+        ledger_state._validate_ledger_version_shape(10, missing_hnsw_fp)
+    # Ledger at v9 with missing functions HNSW is valid (pre-0010).
+    ledger_state._validate_ledger_version_shape(9, missing_hnsw_fp)

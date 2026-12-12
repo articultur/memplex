@@ -861,3 +861,31 @@ def test_stale_worker_generation_exits_without_claiming_after_restart(tmp_path):
     assert claim_calls == 1
     with worker._state_lock:
         worker._running = False
+
+
+def test_handle_refresh_vector_backfill_missing_delegates_to_store(tmp_path):
+    """REFRESH_VECTOR with backfill_missing=True invokes store.backfill_missing_embeddings."""
+    calls: list[int] = []
+
+    class _BackfillStore:
+        def backfill_missing_embeddings(self, limit: int = 100) -> dict[str, int]:
+            calls.append(limit)
+            return {"scanned": 3, "updated": 3, "functions": 1, "facts": 1, "preferences": 1, "failed": 0}
+
+    worker = BackgroundWorker(
+        storage_path=tmp_path / "tasks.json",
+        store=_BackfillStore(),
+    )
+    res = worker._handle_refresh_vector({"backfill_missing": True, "limit": 25})
+    assert calls == [25]
+    assert res == {
+        "status": "completed",
+        "backfilled": {
+            "scanned": 3,
+            "updated": 3,
+            "functions": 1,
+            "facts": 1,
+            "preferences": 1,
+            "failed": 0,
+        },
+    }

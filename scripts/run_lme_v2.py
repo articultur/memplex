@@ -34,19 +34,21 @@ _PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-os.environ.setdefault("MEMPLEX_STORAGE_BACKEND", "lite")
-os.environ.setdefault("MEMPLEX_LLM_QUERY_ENHANCEMENT", "false")
-os.environ.setdefault("MEMPLEX_EMBEDDING_MODEL", "bge-m3")
-os.environ.setdefault("MEMPLEX_EMBEDDING_DIMENSION", "1024")
-os.environ.setdefault("MEMPLEX_EMBEDDING_DEVICE", "mps")
-# 100-trajectory haystacks overflow the default MPS watermark in the
-# smoke; ratio 0 lets the allocator use the shared pool fully.
-os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.0")
-
 import httpx
 
 from memplex.config import load_config
 from memplex.service import MemplexService
+
+
+def _apply_runtime_env_defaults() -> None:
+    os.environ.setdefault("MEMPLEX_STORAGE_BACKEND", "lite")
+    os.environ.setdefault("MEMPLEX_LLM_QUERY_ENHANCEMENT", "false")
+    os.environ.setdefault("MEMPLEX_EMBEDDING_MODEL", "bge-m3")
+    os.environ.setdefault("MEMPLEX_EMBEDDING_DIMENSION", "1024")
+    os.environ.setdefault("MEMPLEX_EMBEDDING_DEVICE", "mps")
+    # 100-trajectory haystacks overflow the default MPS watermark in the
+    # smoke; ratio 0 lets the allocator use the shared pool fully.
+    os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.0")
 
 DATA_ROOT = _PROJECT_ROOT / ".memplex/benchmarks/data/longmemeval-v2"
 _PROXY: object = None  # set in main(); judges must not run before it
@@ -79,29 +81,57 @@ def load_trajectories() -> dict[str, dict]:
 def trajectory_to_texts(traj: dict) -> list[str]:
     """State-level text projection (matches the official slice granularity).
 
-    One memory per state keeps documents small (embedding-friendly, no
-    truncation cliff) and lets retrieval surface the exact state whose
-    a11y tree carries the answer; each state carries compact trajectory
-    environment context so the tri-modal trajectory extractor can emit
-    scoped Procedure, Error/Gotcha, and Env State memories alongside the
-    raw paragraph slice.
+    Distills the full accessibility tree into lossless sequential chunks
+    (``LME2_A11Y_CAP`` per chunk, up to ``LME2_A11Y_MAX_CHUNKS``) so 25KB+
+    ServiceNow/WebArena pages never silently drop controls, form fields,
+    table rows, modals, or tail alerts; resolves opaque browser action bids
+    against the raw tree before stripping bid tags.
     """
+    from memplex.processing.trajectory_extractor import (
+        distill_observation_chunks,
+        enrich_action_with_bids,
+    )
+
     env = traj.get("environment", "")
+    outcome = traj.get("outcome", "")
     header = (
         f"[trajectory {traj['id']} env={env}] "
-        f"Goal: {traj.get('goal', '')} Outcome: {traj.get('outcome', '')}"
+        f"Goal: {traj.get('goal', '')} Outcome: {outcome}"
     )
     texts = [header]
     a11y_cap = int(os.environ.get("LME2_A11Y_CAP", "6000"))
-    for state in traj.get("states", []):
+    a11y_max_chunks = max(1, int(os.environ.get("LME2_A11Y_MAX_CHUNKS", "6")))
+    states = traj.get("states", [])
+    prev_a11y = ""
+    for idx, state in enumerate(states):
         url = state.get("url", "")
-        action = state.get("action") or ""
-        thought = state.get("thought") or ""
-        a11y = (state.get("accessibility_tree") or "")[:a11y_cap]
-        env_prefix = f"[trajectory {traj['id']} env={env}]\n" if env else ""
-        texts.append(
-            f"{env_prefix}[{traj['id']} @ {url}] action={action} thought={thought} obs={a11y}"
+        raw_a11y = state.get("accessibility_tree") or ""
+        action = enrich_action_with_bids(
+            state.get("action") or "",
+            prev_a11y or raw_a11y,
+            fallback_obs=raw_a11y if prev_a11y else "",
         )
+        prev_a11y = raw_a11y
+        thought = state.get("thought") or ""
+        a11y_chunks = distill_observation_chunks(
+            raw_a11y, chunk_chars=a11y_cap, max_chunks=a11y_max_chunks
+        )
+        shot = state.get("screenshot") or ""
+        env_prefix = f"[trajectory {traj['id']} env={env}]"
+        if outcome and idx == len(states) - 1:
+            env_prefix += f" Outcome: {outcome}"
+        shot_part = f" screenshot={shot}" if shot else ""
+        for chunk_idx, a11y in enumerate(a11y_chunks):
+            if chunk_idx == 0:
+                texts.append(
+                    f"{env_prefix}\n[{traj['id']} @ {url}]{shot_part} "
+                    f"action={action} thought={thought} obs={a11y}"
+                )
+            else:
+                texts.append(
+                    f"{env_prefix}\n[{traj['id']} @ {url}]{shot_part} "
+                    f"action={action} obs={a11y}"
+                )
     return texts
 
 
@@ -251,6 +281,7 @@ def score_answer(question: dict, answer: str) -> bool:
 
 
 def main() -> int:
+    _apply_runtime_env_defaults()
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--domain", default="web")
@@ -344,10 +375,21 @@ def main() -> int:
                         svc.write_text(text, source_type="text")
             print(f"seeded {len(needed)} trajectories for domain {question['domain']}", flush=True)
 
+        from memplex.query_pipeline import QueryPipeline
+
         t0 = time.time()
-        retrieved = svc.query(question["question"], top_k=TOP_K, orchestrated=True, explain=False)
+        retrieved = svc.query(
+            question["question"],
+            top_k=TOP_K,
+            max_tokens=0,
+            orchestrated=True,
+            explain=False,
+        )
         latency = time.time() - t0
-        context = "\n".join(f"- {r.summary[:1500]}" for r in retrieved.results[:TOP_K])
+        context = "\n".join(
+            f"- {QueryPipeline.excerpt_summary_for_query(r.summary, question['question'], max_chars=1500)}"
+            for r in retrieved.results[:TOP_K]
+        )
 
         try:
             answer = proxy.complete_answer(

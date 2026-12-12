@@ -498,3 +498,418 @@ def test_local_onnx_uses_tokenizer_pad_id_and_keeps_documents_unprefixed(monkeyp
     assert "query: where do I live" in seen_texts
     assert "flat in Vienna" in seen_texts
     assert "query: flat in Vienna" not in seen_texts
+
+
+def test_fastembed_backend_asymmetric_query_vs_passage_and_fail_closed(monkeypatch):
+    import pytest
+
+    calls: list[tuple[str, list[str]]] = []
+
+    class _FakeTextEmbedding:
+        def __init__(self, model_name: str, cache_dir: str | None = None) -> None:
+            self.model_name = model_name
+            self.cache_dir = cache_dir
+
+        def passage_embed(self, texts, batch_size: int = 32):
+            calls.append(("passage", list(texts)))
+            return [[3.0, 4.0, 0.0] for _ in texts]
+
+        def query_embed(self, texts, batch_size: int = 32):
+            calls.append(("query", list(texts)))
+            return [[0.0, 3.0, 4.0] for _ in texts]
+
+        def embed(self, texts, batch_size: int = 32):
+            calls.append(("embed", list(texts)))
+            return [[1.0, 0.0, 0.0] for _ in texts]
+
+    fake_fe = types.ModuleType("fastembed")
+    fake_fe.TextEmbedding = _FakeTextEmbedding
+    monkeypatch.setitem(sys.modules, "fastembed", fake_fe)
+
+    svc = EmbeddingService(model="fastembed:e5-small", dimension=4)
+    assert svc.backend_kind == "fastembed"
+    assert svc.is_dense is True
+    assert svc._embedder.model_name == "intfloat/multilingual-e5-small"
+
+    doc_vec = svc.embed_document("lived in Vienna")
+    q_vec = svc.embed_query("where do I live")
+    assert len(doc_vec) == 4 and doc_vec[-1] == 0.0
+    assert abs(doc_vec[0] - 0.6) < 1e-6 and abs(q_vec[2] - 0.8) < 1e-6
+    assert calls[0][0] == "passage"
+    assert calls[1][0] == "query"
+
+    # Missing fastembed fails closed (never silently degrades to lexical).
+    monkeypatch.setitem(sys.modules, "fastembed", None)
+    with pytest.raises(RuntimeError, match="fastembed is required"):
+        EmbeddingService(model="fastembed", dimension=4)
+
+
+def test_default_auto_discovers_cached_onnx_dir_and_honors_disable(monkeypatch, tmp_path):
+    cache_dir = tmp_path / "onnx_cache"
+    cache_dir.mkdir()
+    (cache_dir / "model_int8.onnx").write_bytes(b"fake")
+    (cache_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    monkeypatch.delenv("MEMPLEX_LOCAL_ONNX_MODEL", raising=False)
+    monkeypatch.delenv("MEMPLEX_LOCAL_ONNX_DIR", raising=False)
+    monkeypatch.setattr(EmbeddingService, "_DEFAULT_LOCAL_ONNX_CACHE_DIR", cache_dir)
+    _install_fake_onnx_runtime(monkeypatch)
+
+    svc = EmbeddingService(model="default", dimension=4)
+    assert svc.backend_kind == "local_onnx"
+    assert svc.is_dense is True
+
+    monkeypatch.setenv("MEMPLEX_LOCAL_ONNX_DISABLE", "1")
+    disabled = EmbeddingService(model="default", dimension=4)
+    assert disabled.backend_kind == "hashed_lexical"
+    assert disabled.is_dense is False
+
+
+def test_onnx_bootstrap_atomic_download_manifest_inheritance_and_idempotency(
+    monkeypatch, tmp_path
+):
+    """Gap 1: bootstrap_local_onnx_model downloads atomically with SHA-256 manifest,
+    falls back from model_quantized.onnx (404) to model.onnx, stays idempotent on
+    re-run, and _LocalONNXEmbedder automatically inherits manifest pooling & query_prefix."""
+    import json
+
+    import pytest
+
+    from memplex.retrieval.onnx_bootstrap import (
+        bootstrap_local_onnx_model,
+        inspect_embedding_runtime,
+    )
+
+    fetched_urls: list[str] = []
+
+    def fake_fetcher(url: str, dest, _timeout: float) -> int:
+        fetched_urls.append(url)
+        if url.endswith("model_quantized.onnx"):
+            return 404
+        if url.endswith("tokenizer.json"):
+            dest.write_text('{"version":"1.0"}', encoding="utf-8")
+            return 200
+        if url.endswith("model.onnx"):
+            dest.write_bytes(b"fake-onnx-weights-bytes")
+            return 200
+        return 404
+
+    cache_dir = tmp_path / "onnx_boot"
+    res1 = bootstrap_local_onnx_model(
+        preset="bge-small-en",
+        cache_dir=cache_dir,
+        endpoint="https://hf-mirror.example",
+        fetcher=fake_fetcher,
+    )
+    assert res1["status"] == "downloaded"
+    assert res1["preset"] == "bge-small-en"
+    assert res1["repo_id"] == "BAAI/bge-small-en-v1.5"
+    assert (cache_dir / "model.onnx").is_file()
+    assert (cache_dir / "tokenizer.json").is_file()
+    manifest = json.loads((cache_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["pooling"] == "cls"
+    assert manifest["query_prefix"].startswith("Represent this sentence")
+    assert manifest["max_length"] == 512
+    assert len(manifest["sha256"]["model.onnx"]) == 64
+    assert any(u.endswith("onnx/model_quantized.onnx") for u in fetched_urls)
+    assert any(u.endswith("onnx/model.onnx") for u in fetched_urls)
+
+    # Second call with same preset is idempotent (zero network fetches).
+    count_before = len(fetched_urls)
+    res2 = bootstrap_local_onnx_model(
+        preset="bge-small-en",
+        cache_dir=cache_dir,
+        endpoint="https://hf-mirror.example",
+        fetcher=fake_fetcher,
+    )
+    assert res2["status"] == "already_cached"
+    assert len(fetched_urls) == count_before
+
+    # Non-HTTPS non-loopback endpoint fails closed.
+    with pytest.raises(ValueError, match="HTTPS"):
+        bootstrap_local_onnx_model(
+            preset="bge-small-en",
+            cache_dir=cache_dir,
+            endpoint="http://insecure.example",
+            force=True,
+            fetcher=fake_fetcher,
+        )
+
+    # _LocalONNXEmbedder automatically inherits manifest pooling/query_prefix/max_length!
+    monkeypatch.delenv("MEMPLEX_LOCAL_ONNX_POOLING", raising=False)
+    monkeypatch.delenv("MEMPLEX_LOCAL_ONNX_QUERY_PREFIX", raising=False)
+    monkeypatch.delenv("MEMPLEX_LOCAL_ONNX_MAX_LENGTH", raising=False)
+    monkeypatch.delenv("MEMPLEX_LOCAL_ONNX_MODEL", raising=False)
+    monkeypatch.setenv("MEMPLEX_LOCAL_ONNX_DIR", str(cache_dir))
+    captured = _install_fake_onnx_runtime(monkeypatch)
+
+    svc = EmbeddingService(model="default", dimension=4)
+    assert svc.backend_kind == "local_onnx"
+    assert svc._embedder.pooling == "cls"
+    assert svc._embedder.max_length == 512
+    assert svc._embedder.query_prefix.startswith("Represent this sentence")
+    svc.embed_query("how do I deploy?")
+    assert str(captured["encoded_text"]).startswith("Represent this sentence")
+
+    status = inspect_embedding_runtime(cache_dir=cache_dir)
+    assert status["local_onnx_cached"] is True
+    assert status["cached_onnx_manifest"]["repo_id"] == "BAAI/bge-small-en-v1.5"
+
+
+def test_default_auto_bootstrap_and_cached_fastembed_auto_discovery(monkeypatch, tmp_path):
+    """Gap 1: model='default' activates dense retrieval via opt-in auto-bootstrap
+    OR pre-cached fastembed, and degrades fail-soft when offline."""
+    from memplex.retrieval import onnx_bootstrap
+
+    # 1. Opt-in MEMPLEX_EMBEDDING_AUTO_BOOTSTRAP=1 downloads into cache dir and activates ONNX.
+    cache_dir = tmp_path / "auto_boot"
+    monkeypatch.delenv("MEMPLEX_LOCAL_ONNX_MODEL", raising=False)
+    monkeypatch.delenv("MEMPLEX_LOCAL_ONNX_DISABLE", raising=False)
+    monkeypatch.setenv("MEMPLEX_LOCAL_ONNX_DIR", str(cache_dir))
+    monkeypatch.setenv("MEMPLEX_EMBEDDING_AUTO_BOOTSTRAP", "1")
+    _install_fake_onnx_runtime(monkeypatch)
+
+    def _stub_boot(*, preset: str, cache_dir: str | None = None, **_kwargs):
+        root = tmp_path / "auto_boot"
+        root.mkdir(parents=True, exist_ok=True)
+        model_p = root / "model_quantized.onnx"
+        model_p.write_bytes(b"fake")
+        (root / "tokenizer.json").write_text("{}", encoding="utf-8")
+        return {"status": "downloaded", "model_path": str(model_p)}
+
+    monkeypatch.setattr(onnx_bootstrap, "bootstrap_local_onnx_model", _stub_boot)
+    svc = EmbeddingService(model="default", dimension=4)
+    assert svc.backend_kind == "local_onnx"
+    assert svc.is_dense is True
+
+    # 2. Pre-cached fastembed is auto-discovered by model='default' without network calls.
+    fe_cache = tmp_path / "fe_cache"
+    (fe_cache / "bge").mkdir(parents=True)
+    (fe_cache / "bge" / "model.onnx").write_bytes(b"cached")
+    monkeypatch.delenv("MEMPLEX_EMBEDDING_AUTO_BOOTSTRAP", raising=False)
+    monkeypatch.setenv("MEMPLEX_LOCAL_ONNX_DIR", str(tmp_path / "empty_onnx"))
+    monkeypatch.setattr(EmbeddingService, "_DEFAULT_LOCAL_ONNX_CACHE_DIR", tmp_path / "empty_onnx")
+    monkeypatch.setenv("MEMPLEX_FASTEMBED_CACHE_DIR", str(fe_cache))
+
+    class _FakeTextEmbedding:
+        def __init__(self, model_name: str, cache_dir: str | None = None) -> None:
+            self.model_name = model_name
+            self.cache_dir = cache_dir
+
+        def embed(self, texts, batch_size: int = 32):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+    fake_fe = types.ModuleType("fastembed")
+    fake_fe.TextEmbedding = _FakeTextEmbedding
+    monkeypatch.setitem(sys.modules, "fastembed", fake_fe)
+
+    fe_svc = EmbeddingService(model="default", dimension=4)
+    assert fe_svc.backend_kind == "fastembed"
+    assert fe_svc.is_dense is True
+
+
+def test_cli_embedding_status_and_setup_plus_end_to_end_dense_paraphrase_recall(
+    monkeypatch, tmp_path, capsys
+):
+    """Gap 1 end-to-end: CLI `embedding status` / `embedding setup` work cleanly,
+    and dense embeddings recover zero-lexical-overlap paraphrase queries at rank 1."""
+    import json
+
+    from memplex.adapters.cli import main as cli_main
+    from memplex.config import MemplexConfig
+    from memplex.retrieval import onnx_bootstrap
+    from memplex.service import MemplexService
+
+    cache_dir = tmp_path / "cli_onnx"
+    rc = cli_main(["--output", "json", "embedding", "status", "--cache-dir", str(cache_dir)])
+    assert rc == 0
+    status_payload = json.loads(capsys.readouterr().out)
+    assert status_payload["local_onnx_cached"] is False
+    assert "bge-small-en" in status_payload["available_presets"]
+
+    def _stub_bootstrap(**kwargs):
+        return {
+            "status": "downloaded",
+            "backend": "local_onnx",
+            "preset": kwargs["preset"],
+            "cache_dir": str(cache_dir),
+            "runtime_ready": True,
+        }
+
+    monkeypatch.setattr(onnx_bootstrap, "bootstrap_dense_embedding", _stub_bootstrap)
+    rc2 = cli_main(
+        [
+            "--output",
+            "json",
+            "embedding",
+            "setup",
+            "--preset",
+            "e5-small",
+            "--cache-dir",
+            str(cache_dir),
+        ]
+    )
+    assert rc2 == 0
+    setup_payload = json.loads(capsys.readouterr().out)
+    assert setup_payload["status"] == "downloaded"
+    assert setup_payload["preset"] == "e5-small"
+
+    # End-to-end dense semantic paraphrase recall: zero lexical overlap between
+    # stored memory ("feline companions") and query ("pet cats") succeeds at rank 1!
+    class _SemanticConceptEmbedder:
+        is_dense = True
+
+        def __init__(self, model_name: str, dimension: int) -> None:
+            self.model_name = model_name
+            self.dimension = dimension
+
+        def _vec(self, text: str) -> list[float]:
+            low = text.lower()
+            if any(w in low for w in ("feline", "cat", "cats", "whiskers", "pet")):
+                return [1.0, 0.0, 0.0, 0.0]
+            if any(w in low for w in ("database", "postgres", "sql", "schema")):
+                return [0.0, 1.0, 0.0, 0.0]
+            return [0.0, 0.0, 1.0, 0.0]
+
+        def encode(self, text: str) -> list[float]:
+            return self._vec(text)
+
+        def encode_query(self, text: str) -> list[float]:
+            return self._vec(text)
+
+        def encode_batch(self, texts: list[str], batch_size: int = 32) -> list[list[float]]:
+            return [self._vec(t) for t in texts]
+
+        def encode_query_batch(self, texts: list[str]) -> list[list[float]]:
+            return [self._vec(t) for t in texts]
+
+    monkeypatch.setattr(embedding, "_SentenceTransformerEmbedder", _SemanticConceptEmbedder)
+    cfg = MemplexConfig()
+    cfg.storage.backend = "lite"
+    cfg.storage.path = str(tmp_path / "dense_e2e")
+    cfg.embedding.model = "bge-small"
+    cfg.embedding.dimension = 4
+    cfg.llm.query_enhancement = False
+    svc = MemplexService(config=cfg)
+    try:
+        assert svc._embedding_service.is_dense is True
+        svc.write_text("Our household keeps two affectionate feline companions named Mochi and Yuzu.")
+        svc.write_text("The PostgreSQL schema runs nightly vacuum maintenance on every table.")
+        res = svc.query("What pet cats do we own?", top_k=2, explain=False)
+        assert res.results
+        assert "feline" in res.results[0].summary.lower() or "mochi" in res.results[0].summary.lower()
+    finally:
+        svc.stop()
+
+
+def test_onnx_bootstrap_preset_switch_cleans_stale_weights_and_verifies_sha256(tmp_path, monkeypatch):
+    """Switching presets removes stale ONNX siblings, honors manifest model_file,
+    re-downloads on SHA-256 corruption, rejects injected repo_ids, and honors
+    MEMPLEX_LOCAL_ONNX_DIR / MEMPLEX_AUTO_DENSE_DISABLE / fastembed fallback."""
+    import json
+    from pathlib import Path
+
+    import pytest
+
+    from memplex.retrieval.onnx_bootstrap import (
+        bootstrap_local_onnx_model,
+        discover_onnx_model_file,
+        inspect_embedding_runtime,
+        resolve_onnx_preset,
+    )
+
+    for bad_repo in ("foo/bar?token=1#frag", "//evil.com/repo", "/etc/passwd", "a/b/c", "a/../b"):
+        with pytest.raises(ValueError):
+            resolve_onnx_preset(bad_repo)
+
+    cache_dir = tmp_path / "onnx_switch"
+    bootstrap_local_onnx_model(
+        preset="bge-small-en",
+        cache_dir=cache_dir,
+        fetcher=lambda _u, dst, _t: (dst.write_bytes(b"old-quantized-weights"), 200)[1],
+    )
+    assert (cache_dir / "model_quantized.onnx").is_file()
+
+    # Switch to a preset where only onnx/model.onnx exists (404 on quantized):
+    # stale model_quantized.onnx must be cleaned up and discover must pick model.onnx.
+    def _model_only_fetch(url: str, dst: Path, _timeout: float) -> int:
+        if "model_quantized.onnx" in url:
+            return 404
+        dst.write_bytes(b"new-minilm-weights")
+        return 200
+
+    res2 = bootstrap_local_onnx_model(
+        preset="minilm", cache_dir=cache_dir, force=True, fetcher=_model_only_fetch
+    )
+    assert Path(res2["model_path"]).name == "model.onnx"
+    assert not (cache_dir / "model_quantized.onnx").exists()
+    assert discover_onnx_model_file(cache_dir) == cache_dir / "model.onnx"
+    assert EmbeddingService._discover_onnx_model_in_dir(str(cache_dir)) == str(
+        cache_dir / "model.onnx"
+    )
+
+    # Corrupting cached weights breaks SHA-256 -> force=False must re-download instead of skipping.
+    (cache_dir / "model.onnx").write_bytes(b"corrupted-partial-bytes")
+    repaired = bootstrap_local_onnx_model(
+        preset="minilm", cache_dir=cache_dir, force=False, fetcher=_model_only_fetch
+    )
+    assert repaired["status"] == "downloaded"
+    assert (cache_dir / "model.onnx").read_bytes() == b"new-minilm-weights"
+
+    # MEMPLEX_LOCAL_ONNX_DIR is respected by inspect_embedding_runtime when cache_dir=None.
+    monkeypatch.setenv("MEMPLEX_LOCAL_ONNX_DIR", str(cache_dir))
+    diag = inspect_embedding_runtime()
+    assert diag["local_onnx_cached"] is True
+    assert Path(diag["cached_onnx_model"]).name == "model.onnx"
+    monkeypatch.delenv("MEMPLEX_LOCAL_ONNX_DIR")
+
+    # Boolean max_length in manifest must NOT become max_length=1.
+    manifest_path = cache_dir / "manifest.json"
+    bad_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    bad_manifest["max_length"] = True
+    manifest_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
+    captured: dict[str, object] = {}
+
+    class _CaptureONNX:
+        is_dense = True
+
+        def __init__(self, **kwargs) -> None:
+            captured.update(kwargs)
+
+        def encode(self, _text: str) -> list[float]:
+            return [1.0, 0.0]
+
+    monkeypatch.setattr(embedding, "_LocalONNXEmbedder", _CaptureONNX)
+    svc_cap = EmbeddingService(model=f"local-onnx:{cache_dir}", dimension=2)
+    assert svc_cap.is_dense is True
+    assert captured["max_length"] == 256
+
+    # MEMPLEX_AUTO_DENSE_DISABLE=1 suppresses default cached ONNX auto-discovery.
+    monkeypatch.setattr(EmbeddingService, "_DEFAULT_LOCAL_ONNX_CACHE_DIR", cache_dir)
+    monkeypatch.setenv("MEMPLEX_AUTO_DENSE_DISABLE", "1")
+    resolved, _explicit = EmbeddingService._resolve_local_onnx_model_path("default", "default")
+    assert resolved == ""
+    monkeypatch.delenv("MEMPLEX_AUTO_DENSE_DISABLE")
+
+    # When implicit cached ONNX fails to load, model='default' must fall through to cached fastembed.
+    def _broken_onnx(**_kwargs):
+        raise ImportError("onnxruntime missing")
+
+    class _FakeFastEmbed:
+        is_dense = True
+
+        def __init__(self, model_name: str, dimension: int, cache_dir: str | None = None) -> None:
+            self.model_name = model_name
+            self.dimension = dimension
+
+        def encode(self, _text: str) -> list[float]:
+            return [0.5, 0.5]
+
+    fe_cache = tmp_path / "fe_cache"
+    fe_cache.mkdir()
+    (fe_cache / "model.onnx").write_bytes(b"fe")
+    monkeypatch.setenv("MEMPLEX_FASTEMBED_CACHE_DIR", str(fe_cache))
+    monkeypatch.setattr(embedding, "_LocalONNXEmbedder", _broken_onnx)
+    monkeypatch.setattr(embedding, "_FastEmbedEmbedder", _FakeFastEmbed)
+    fallback_svc = EmbeddingService(model="default", dimension=2)
+    assert isinstance(fallback_svc._embedder, _FakeFastEmbed)
+    assert fallback_svc.is_dense is True

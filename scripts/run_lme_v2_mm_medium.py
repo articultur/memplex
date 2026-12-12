@@ -255,20 +255,51 @@ def score_answer(question: dict, answer: str) -> bool | None:
 
 
 def trajectory_to_texts(traj: dict) -> list[str]:
+    from memplex.processing.trajectory_extractor import (
+        distill_observation_chunks,
+        enrich_action_with_bids,
+    )
+
+    env = traj.get("environment", "")
+    outcome = traj.get("outcome", "")
     header = (
-        f"[trajectory {traj['id']} env={traj.get('environment', '')}] "
-        f"Goal: {traj.get('goal', '')} Outcome: {traj.get('outcome', '')}"
+        f"[trajectory {traj['id']} env={env}] "
+        f"Goal: {traj.get('goal', '')} Outcome: {outcome}"
     )
     texts = [header]
-    for state in traj.get("states", []):
+    a11y_cap = int(os.environ.get("LME2_A11Y_CAP", "6000"))
+    a11y_max_chunks = max(1, int(os.environ.get("LME2_A11Y_MAX_CHUNKS", "6")))
+    states = traj.get("states", [])
+    prev_a11y = ""
+    for idx, state in enumerate(states):
         url = state.get("url", "")
-        action = state.get("action") or ""
-        thought = state.get("thought") or ""
-        a11y_cap = int(os.environ.get("LME2_A11Y_CAP", "6000"))
-        a11y = (state.get("accessibility_tree") or "")[:a11y_cap]
-        texts.append(
-            f"[{traj['id']} @ {url}] action={action} thought={thought} obs={a11y}"
+        raw_a11y = state.get("accessibility_tree") or ""
+        action = enrich_action_with_bids(
+            state.get("action") or "",
+            prev_a11y or raw_a11y,
+            fallback_obs=raw_a11y if prev_a11y else "",
         )
+        prev_a11y = raw_a11y
+        thought = state.get("thought") or ""
+        a11y_chunks = distill_observation_chunks(
+            raw_a11y, chunk_chars=a11y_cap, max_chunks=a11y_max_chunks
+        )
+        shot = state.get("screenshot") or ""
+        env_prefix = f"[trajectory {traj['id']} env={env}]"
+        if outcome and idx == len(states) - 1:
+            env_prefix += f" Outcome: {outcome}"
+        shot_part = f" screenshot={shot}" if shot else ""
+        for chunk_idx, a11y in enumerate(a11y_chunks):
+            if chunk_idx == 0:
+                texts.append(
+                    f"{env_prefix}\n[{traj['id']} @ {url}]{shot_part} "
+                    f"action={action} thought={thought} obs={a11y}"
+                )
+            else:
+                texts.append(
+                    f"{env_prefix}\n[{traj['id']} @ {url}]{shot_part} "
+                    f"action={action} obs={a11y}"
+                )
     return texts
 
 
@@ -321,8 +352,15 @@ def load_image_b64(screenshot_field: str, *, root: pathlib.Path = WEB_SCREENS):
         return ("image/png", base64.b64encode(raw).decode())
 
 
-def context_from_summaries(summaries: list[str]) -> str:
-    return "\n".join(f"- {s[:1500]}" for s in summaries[:TOP_K])
+def context_from_summaries(summaries: list[str], *, query: str = "") -> str:
+    if not query:
+        return "\n".join(f"- {s[:1500]}" for s in summaries[:TOP_K])
+    from memplex.query_pipeline import QueryPipeline
+
+    return "\n".join(
+        f"- {QueryPipeline.excerpt_summary_for_query(s, query, max_chars=1500)}"
+        for s in summaries[:TOP_K]
+    )
 
 
 def images_for_summaries(
@@ -331,10 +369,21 @@ def images_for_summaries(
     max_images: int,
     *,
     root: pathlib.Path = WEB_SCREENS,
+    visual_refs_per_hit: list[list[str]] | None = None,
 ) -> list[tuple[str, str]]:
     images: list[tuple[str, str]] = []
-    for s in summaries[:TOP_K]:
-        for field in screenshot_fields_for_summary(s, trajs):
+    seen_fields: set[str] = set()
+    for idx, s in enumerate(summaries[:TOP_K]):
+        native_refs = (
+            visual_refs_per_hit[idx]
+            if visual_refs_per_hit is not None and idx < len(visual_refs_per_hit)
+            else []
+        )
+        candidates = [*native_refs, *screenshot_fields_for_summary(s, trajs)]
+        for field in candidates:
+            if field in seen_fields:
+                continue
+            seen_fields.add(field)
             packed = load_image_b64(field, root=root)
             if packed is not None:
                 images.append(packed)
@@ -386,6 +435,7 @@ def _union_fingerprint(union_ids: list[str]) -> str:
         {
             "tier": TIER,
             "a11y_cap": os.environ.get("LME2_A11Y_CAP", "6000"),
+            "a11y_max_chunks": os.environ.get("LME2_A11Y_MAX_CHUNKS", "6"),
             "ids": union_ids,
         },
         sort_keys=True,
@@ -476,12 +526,20 @@ def process_question(
     with retrieve_lock:
         t0 = time.time()
         retrieved = svc.query(
-            question["question"], top_k=TOP_K, orchestrated=orchestrated, explain=False
+            question["question"],
+            top_k=TOP_K,
+            max_tokens=0,
+            orchestrated=orchestrated,
+            explain=False,
         )
         latency = time.time() - t0
-    summaries = [r.summary for r in retrieved.results[:TOP_K]]
-    context = context_from_summaries(summaries)
-    images = images_for_summaries(summaries, trajs, max_images)
+    top_hits = retrieved.results[:TOP_K]
+    summaries = [r.summary for r in top_hits]
+    visual_refs_per_hit = [list(getattr(r, "visual_refs", None) or ()) for r in top_hits]
+    context = context_from_summaries(summaries, query=question["question"])
+    images = images_for_summaries(
+        summaries, trajs, max_images, visual_refs_per_hit=visual_refs_per_hit
+    )
     record = {
         "id": question["id"],
         "question_type": question["question_type"],
@@ -618,7 +676,9 @@ def _png_1x1() -> bytes:
 class _StubJudge:
     """Stand-in judge for the llm_* scoring branch: no external API."""
 
-    def complete(self, prompt: str, *, model: str, max_tokens: int) -> str:
+    def complete(
+        self, prompt: str, *, model: str, max_tokens: int, disable_thinking: bool = False
+    ) -> str:
         return "YES"
 
 
@@ -725,10 +785,9 @@ def _self_check() -> int:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(_png_1x1())
         images = images_for_summaries(summaries, trajs, max_images=6, root=root)
-        # 2 summaries x (first+last state shots): cross-summary dedupe is
-        # deliberately NOT done - same behavior as the archived mm
-        # runner's _images_for_results (per-summary dedupe only).
-        assert len(images) == 4, [m for m, _ in images]
+        # Cross-summary deduplication avoids repeating identical screenshots when
+        # multi-chunk state summaries share the same screenshot reference.
+        assert len(images) == 2, [m for m, _ in images]
         assert all(media in {"image/jpeg", "image/png"} for media, _ in images)
         assert all(len(b64) > 0 for _, b64 in images)
         print(f"[inject] {len(images)} blocks: " + ", ".join(f"{m}:{len(b)}B" for m, b in images))

@@ -550,13 +550,18 @@ def _read_capabilities(cur: Any, tables: dict[str, Any]) -> tuple[tuple[str, str
         capabilities = tuple((str(name), str(digest)) for name, digest in cur.fetchall())
     return capabilities
 
-def _read_extensions(cur: Any) -> tuple[tuple, Any]:
-    """Read installed extensions and the pgvector extension row if present."""
+def _read_extensions(cur: Any) -> tuple[tuple, Any, bool, str | None]:
+    """Read installed extensions, pgvector metadata (incl. halfvec), and pg_trgm schema."""
     cur.execute("SELECT extname FROM pg_catalog.pg_extension ORDER BY extname")
     extensions = tuple(row[0] for row in cur.fetchall())
     cur.execute(
         """
-        SELECT namespace.nspname, typ.oid
+        SELECT namespace.nspname, typ.oid,
+               EXISTS (
+                   SELECT 1 FROM pg_catalog.pg_type AS half_typ
+                   WHERE half_typ.typnamespace = extension.extnamespace
+                     AND half_typ.typname = 'halfvec'
+               )
         FROM pg_catalog.pg_extension AS extension
         JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = extension.extnamespace
         JOIN pg_catalog.pg_type AS typ
@@ -564,8 +569,20 @@ def _read_extensions(cur: Any) -> tuple[tuple, Any]:
         WHERE extension.extname = 'vector'
         """
     )
-    vector_extension = cur.fetchone()
-    return extensions, vector_extension
+    vec_row = cur.fetchone()
+    vector_extension = None if vec_row is None else (vec_row[0], vec_row[1])
+    vector_has_halfvec = bool(vec_row and vec_row[2])
+    cur.execute(
+        """
+        SELECT namespace.nspname
+        FROM pg_catalog.pg_extension AS extension
+        JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = extension.extnamespace
+        WHERE extension.extname = 'pg_trgm'
+        """
+    )
+    trgm_row = cur.fetchone()
+    trgm_extension = str(trgm_row[0]) if trgm_row is not None else None
+    return extensions, vector_extension, vector_has_halfvec, trgm_extension
 
 def _read_changelog_sequence(cur: Any) -> tuple[Any, tuple]:
     """Read the changelog BIGSERIAL sequence identity and its dependencies."""
@@ -659,7 +676,7 @@ def _catalog_snapshot(cur: Any) -> dict[str, Any]:
     schema_name, schema_path, relations = _read_schema_and_relations(cur)
     tables, unexpected = _snapshot_tables(cur, relations)
     capabilities = _read_capabilities(cur, tables)
-    extensions, vector_extension = _read_extensions(cur)
+    extensions, vector_extension, vector_has_halfvec, trgm_extension = _read_extensions(cur)
     sequence, sequence_dependencies = _read_changelog_sequence(cur)
     sync_functions = _read_sync_functions(cur)
     return {
@@ -672,6 +689,8 @@ def _catalog_snapshot(cur: Any) -> dict[str, Any]:
         "vector_extension": None
         if vector_extension is None
         else (str(vector_extension[0]), int(vector_extension[1])),
+        "vector_has_halfvec": vector_has_halfvec,
+        "trgm_extension": trgm_extension,
         "changelog_sequence_oid": None if sequence is None else int(sequence[0]),
         "changelog_sequence": None
         if sequence is None

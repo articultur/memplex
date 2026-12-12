@@ -20,6 +20,7 @@ from memplex.models import domain_node_id
 # dependency-free shared module for this migration cluster).
 from memplex.storage.migrations._constants import (
     _LEDGER_TABLE,
+    _MAX_HNSW_VECTOR_DIM,
     Migration,
     MigrationIntegrityError,
     MigrationPlan,
@@ -32,8 +33,10 @@ from memplex.storage.migrations.catalogue_checks import (
     _allowed_adoption_baselines,
     _is_background_tasks_current_variant,
     _is_edge_integrity_current_variant,
+    _is_functions_hnsw_current_variant,
     _is_paragraph_sync_current_variant,
     _is_reliable_sync_current_variant,
+    _is_typed_lexical_current_variant,
     _variant_digest,
 )
 
@@ -251,6 +254,39 @@ def _validate_ledger(
         raise MigrationIntegrityError("migration ledger integrity check failed")
 
 
+def _validate_ledger_version_shape(current: int, fingerprint: SchemaFingerprint) -> None:
+    variant = fingerprint.variant
+    if current <= 1 and fingerprint.kind != "pre_g002_3_2_7":
+        raise MigrationIntegrityError("migration ledger does not match the schema")
+    if current >= 2 and fingerprint.kind != "post_g002_current":
+        raise MigrationIntegrityError("migration ledger does not match the schema")
+    version_gates = (
+        (4, 2, _is_edge_integrity_current_variant(variant)),
+        (5, 4, _is_reliable_sync_current_variant(variant)),
+        (6, 5, _is_background_tasks_current_variant(variant)),
+        (8, 6, _is_paragraph_sync_current_variant(variant)),
+        (9, 8, _is_typed_lexical_current_variant(variant)),
+    )
+    for required_ver, lower_ver, present in version_gates:
+        if current >= required_ver and not present:
+            raise MigrationIntegrityError("migration ledger does not match the schema")
+        if lower_ver <= current < required_ver and present:
+            raise MigrationIntegrityError("migration ledger does not match the schema")
+    features = fingerprint.features
+    has_fn_hnsw = _is_functions_hnsw_current_variant(variant) or bool(
+        features is not None and features.has_functions_hnsw
+    )
+    is_low_dim_vec = (
+        features is not None
+        and features.vector_dim is not None
+        and 0 < features.vector_dim <= _MAX_HNSW_VECTOR_DIM
+    )
+    if current >= 10 and is_low_dim_vec and not has_fn_hnsw:
+        raise MigrationIntegrityError("migration ledger does not match the schema")
+    if current < 10 and has_fn_hnsw:
+        raise MigrationIntegrityError("migration ledger does not match the schema")
+
+
 def _plan_from_observed_state(
     entries: tuple[_LedgerEntry, ...], fingerprint: SchemaFingerprint, migrations: tuple[Migration, ...]
 ) -> MigrationPlan:
@@ -259,26 +295,7 @@ def _plan_from_observed_state(
     _validate_ledger(entries, migrations, fingerprint)
     current = len(entries)
     if entries:
-        if current <= 1 and fingerprint.kind != "pre_g002_3_2_7":
-            raise MigrationIntegrityError("migration ledger does not match the schema")
-        if current >= 2 and fingerprint.kind != "post_g002_current":
-            raise MigrationIntegrityError("migration ledger does not match the schema")
-        if current >= 4 and not _is_edge_integrity_current_variant(fingerprint.variant):
-            raise MigrationIntegrityError("migration ledger does not match the schema")
-        if current >= 5 and not _is_reliable_sync_current_variant(fingerprint.variant):
-            raise MigrationIntegrityError("migration ledger does not match the schema")
-        if current >= 6 and not _is_background_tasks_current_variant(fingerprint.variant):
-            raise MigrationIntegrityError("migration ledger does not match the schema")
-        if current >= 8 and not _is_paragraph_sync_current_variant(fingerprint.variant):
-            raise MigrationIntegrityError("migration ledger does not match the schema")
-        if 2 <= current < 4 and _is_edge_integrity_current_variant(fingerprint.variant):
-            raise MigrationIntegrityError("migration ledger does not match the schema")
-        if 4 <= current < 5 and _is_reliable_sync_current_variant(fingerprint.variant):
-            raise MigrationIntegrityError("migration ledger does not match the schema")
-        if 5 <= current < 6 and _is_background_tasks_current_variant(fingerprint.variant):
-            raise MigrationIntegrityError("migration ledger does not match the schema")
-        if 6 <= current < 8 and _is_paragraph_sync_current_variant(fingerprint.variant):
-            raise MigrationIntegrityError("migration ledger does not match the schema")
+        _validate_ledger_version_shape(current, fingerprint)
     elif fingerprint.kind not in {"empty", "pre_g002_3_2_7", "post_g002_current"}:
         raise MigrationIntegrityError("unrecognised legacy schema")
     elif fingerprint.kind == "post_g002_current":

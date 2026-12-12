@@ -21,11 +21,14 @@ from memplex.storage.migrations._constants import (
     _CAPABILITIES_TABLE,
     _CORE_POLICY_DIGESTS,
     _CORE_TABLES,
+    _FACTS_SEARCH_TSV_GENERATION_DIGEST,
     _FEEDBACK_CURRENT_POLICY_DIGESTS,
     _FEEDBACK_RUNTIME_V1_POLICY_DIGESTS,
     _LEDGER_TABLE,
     _LEGACY_CORE_TABLES,
+    _MAX_HNSW_VECTOR_DIM,
     _MAX_VECTOR_DIM,
+    _PREFS_SEARCH_TSV_GENERATION_DIGEST,
     _SEARCH_TSV_GENERATION_DIGEST,
     _SYNC_FUNCTIONS,
     _SYNC_TABLES,
@@ -82,6 +85,23 @@ def _search_tsv_matches(table: dict[str, Any]) -> bool:
     return column is not None and column[5] == "s" and _expression_digest(column[4]) == _SEARCH_TSV_GENERATION_DIGEST
 
 
+def _typed_search_tsv_matches(
+    table_name: str, table: dict[str, Any], *, has_typed_lexical: bool
+) -> bool:
+    if table_name == "memplex_functions":
+        return _search_tsv_matches(table)
+    if not has_typed_lexical:
+        return True
+    expected_digest = {
+        "memplex_facts": _FACTS_SEARCH_TSV_GENERATION_DIGEST,
+        "memplex_preferences": _PREFS_SEARCH_TSV_GENERATION_DIGEST,
+    }.get(table_name)
+    if expected_digest is None:
+        return True
+    column = next((item for item in table["columns"] if item[0] == "search_tsv"), None)
+    return column is not None and column[5] == "s" and _expression_digest(column[4]) == expected_digest
+
+
 def _index_signature(
     *,
     unique: bool,
@@ -109,6 +129,18 @@ _INDEX_SIGNATURES: Final[dict[str, tuple[bool, str, bool, tuple[str, ...], tuple
         method="gin",
         keys=("search_tsv",),
         definition="CREATE INDEX fts_functions_idx ON memplex_functions USING gin (search_tsv)",
+    ),
+    "fts_facts_idx": _index_signature(
+        unique=False,
+        method="gin",
+        keys=("search_tsv",),
+        definition="CREATE INDEX fts_facts_idx ON memplex_facts USING gin (search_tsv)",
+    ),
+    "fts_preferences_idx": _index_signature(
+        unique=False,
+        method="gin",
+        keys=("search_tsv",),
+        definition="CREATE INDEX fts_preferences_idx ON memplex_preferences USING gin (search_tsv)",
     ),
     "memplex_functions_tenant_updated_idx": _index_signature(
         unique=False,
@@ -299,7 +331,40 @@ def _index_matches(
     )
 
 
-_MAX_HNSW_VECTOR_DIM: Final[int] = 2000
+_MAX_HALFVEC_HNSW_DIM: Final[int] = 4000
+_VECTOR_HNSW_INDEX_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "memplex_functions_embedding_hnsw_idx",
+        "memplex_facts_embedding_hnsw_idx",
+        "memplex_preferences_embedding_hnsw_idx",
+    }
+)
+_HALFVEC_HNSW_INDEX_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "memplex_functions_embedding_halfvec_hnsw_idx",
+        "memplex_facts_embedding_halfvec_hnsw_idx",
+        "memplex_preferences_embedding_halfvec_hnsw_idx",
+    }
+)
+_TRGM_INDEX_KEYS: Final[dict[str, str]] = {
+    "memplex_functions_trgm_idx": (
+        "((((((COALESCE(data ->> 'name'::text, ''::text) || ' '::text) "
+        "|| COALESCE(data ->> 'domain'::text, ''::text)) || ' '::text) "
+        "|| COALESCE(data ->> 'trigger_text'::text, ''::text)) || ' '::text) "
+        "|| COALESCE(data ->> 'action_text'::text, ''::text))"
+    ),
+    "memplex_facts_trgm_idx": (
+        "((((((COALESCE(data ->> 'subject'::text, ''::text) || ' '::text) "
+        "|| COALESCE(data ->> 'predicate'::text, ''::text)) || ' '::text) "
+        "|| COALESCE(data ->> 'object'::text, data ->> 'object_'::text, ''::text)) || ' '::text) "
+        "|| COALESCE(data ->> 'name'::text, ''::text))"
+    ),
+    "memplex_preferences_trgm_idx": (
+        "((((COALESCE(data ->> 'name'::text, ''::text) || ' '::text) "
+        "|| COALESCE(data ->> 'aspect'::text, ''::text)) || ' '::text) "
+        "|| COALESCE(data ->> 'preference'::text, ''::text))"
+    ),
+}
 
 
 def _hnsw_vector_index_matches(
@@ -363,12 +428,133 @@ def _hnsw_vector_index_matches(
     return norm_def in allowed_defs
 
 
+def _halfvec_hnsw_index_matches(
+    row: tuple[Any, ...],
+    *,
+    index_name: str,
+    table_name: str,
+    vector_dim: int | None,
+    ext_schema: str | None,
+) -> bool:
+    """Verify one pgvector >= 0.7 halfvec HNSW cosine expression index."""
+    if vector_dim is None or not (_MAX_HNSW_VECTOR_DIM < vector_dim <= _MAX_HALFVEC_HNSW_DIM):
+        return False
+    (
+        name,
+        unique,
+        method,
+        valid,
+        key_count,
+        total_count,
+        keys,
+        included,
+        definition,
+        predicate,
+        owner_is_current_user,
+        acl_is_default,
+        persistence,
+        is_not_partition,
+    ) = row
+    if (
+        name != index_name
+        or unique
+        or method != "hnsw"
+        or not valid
+        or key_count != 1
+        or total_count != 1
+        or included
+        or predicate is not None
+        or not owner_is_current_user
+        or not acl_is_default
+        or persistence != "p"
+        or not is_not_partition
+    ):
+        return False
+    schema_prefixes = [""]
+    if ext_schema:
+        quoted = '"' + ext_schema.replace('"', '""') + '"'
+        schema_prefixes.extend([f"{ext_schema}.", f"{quoted}."])
+    allowed_keys = {
+        _normalise_sql(f"(embedding::{prefix}halfvec({vector_dim}))")
+        for prefix in schema_prefixes
+    }
+    norm_keys = tuple(_normalise_sql(k) for k in keys)
+    if len(norm_keys) != 1 or norm_keys[0] not in allowed_keys:
+        return False
+    norm_def = _normalise_sql(definition)
+    allowed_defs = {
+        _normalise_sql(
+            f"CREATE INDEX {index_name} ON {table_name} USING hnsw "
+            f"({key_expr} {op_prefix}halfvec_cosine_ops)"
+        )
+        for key_expr in allowed_keys
+        for op_prefix in schema_prefixes
+    }
+    return norm_def in allowed_defs
+
+
+def _trgm_index_matches(
+    row: tuple[Any, ...],
+    *,
+    index_name: str,
+    table_name: str,
+    ext_schema: str | None,
+) -> bool:
+    """Verify one optional pg_trgm GIN expression index."""
+    expected_key = _TRGM_INDEX_KEYS.get(index_name)
+    if expected_key is None or ext_schema is None:
+        return False
+    (
+        name,
+        unique,
+        method,
+        valid,
+        key_count,
+        total_count,
+        keys,
+        included,
+        definition,
+        predicate,
+        owner_is_current_user,
+        acl_is_default,
+        persistence,
+        is_not_partition,
+    ) = row
+    norm_expected_key = _normalise_sql(expected_key)
+    if (
+        name != index_name
+        or unique
+        or method != "gin"
+        or not valid
+        or key_count != 1
+        or total_count != 1
+        or tuple(_normalise_sql(k) for k in keys) != (norm_expected_key,)
+        or included
+        or predicate is not None
+        or not owner_is_current_user
+        or not acl_is_default
+        or persistence != "p"
+        or not is_not_partition
+    ):
+        return False
+    quoted = '"' + ext_schema.replace('"', '""') + '"'
+    allowed_defs = {
+        _normalise_sql(
+            f"CREATE INDEX {index_name} ON {table_name} USING gin ({expected_key} {opclass})"
+        )
+        for opclass in ("gin_trgm_ops", f"{ext_schema}.gin_trgm_ops", f"{quoted}.gin_trgm_ops")
+    }
+    return _normalise_sql(definition) in allowed_defs
+
+
 def _has_exact_indexes(
     table: dict[str, Any],
     expected_names: set[str],
     *,
     table_name: str = "",
     vector_ext_schema: str | None = None,
+    vector_dim: int | None = None,
+    trgm_ext_schema: str | None = None,
 ) -> bool:
     indexes = {row[0]: row for row in table["indexes"]}
     if set(indexes) != expected_names:
@@ -377,12 +563,29 @@ def _has_exact_indexes(
         if name in _INDEX_SIGNATURES:
             if not _index_matches(indexes[name], _INDEX_SIGNATURES[name]):
                 return False
-        elif name in {"memplex_facts_embedding_hnsw_idx", "memplex_preferences_embedding_hnsw_idx"}:
+        elif name in _VECTOR_HNSW_INDEX_NAMES:
             if not _hnsw_vector_index_matches(
                 indexes[name],
                 index_name=name,
                 table_name=table_name,
                 ext_schema=vector_ext_schema,
+            ):
+                return False
+        elif name in _HALFVEC_HNSW_INDEX_NAMES:
+            if not _halfvec_hnsw_index_matches(
+                indexes[name],
+                index_name=name,
+                table_name=table_name,
+                vector_dim=vector_dim,
+                ext_schema=vector_ext_schema,
+            ):
+                return False
+        elif name in _TRGM_INDEX_KEYS:
+            if not _trgm_index_matches(
+                indexes[name],
+                index_name=name,
+                table_name=table_name,
+                ext_schema=trgm_ext_schema,
             ):
                 return False
         else:
@@ -488,6 +691,10 @@ def _required_core_indexes(
     *,
     include_edge_integrity: bool = False,
     include_typed_hnsw_indexes: bool = False,
+    include_functions_hnsw_index: bool = False,
+    include_typed_lexical_indexes: bool = False,
+    include_trgm_indexes: bool = False,
+    include_halfvec_hnsw_indexes: bool = False,
 ) -> dict[str, set[str]]:
     indexes = {
         "memplex_functions": {
@@ -517,6 +724,19 @@ def _required_core_indexes(
     if include_typed_hnsw_indexes:
         indexes["memplex_facts"].add("memplex_facts_embedding_hnsw_idx")
         indexes["memplex_preferences"].add("memplex_preferences_embedding_hnsw_idx")
+    if include_functions_hnsw_index:
+        indexes["memplex_functions"].add("memplex_functions_embedding_hnsw_idx")
+    if include_typed_lexical_indexes:
+        indexes["memplex_facts"].add("fts_facts_idx")
+        indexes["memplex_preferences"].add("fts_preferences_idx")
+    if include_trgm_indexes:
+        indexes["memplex_functions"].add("memplex_functions_trgm_idx")
+        indexes["memplex_facts"].add("memplex_facts_trgm_idx")
+        indexes["memplex_preferences"].add("memplex_preferences_trgm_idx")
+    if include_halfvec_hnsw_indexes:
+        indexes["memplex_functions"].add("memplex_functions_embedding_halfvec_hnsw_idx")
+        indexes["memplex_facts"].add("memplex_facts_embedding_halfvec_hnsw_idx")
+        indexes["memplex_preferences"].add("memplex_preferences_embedding_halfvec_hnsw_idx")
     return indexes
 
 
@@ -550,6 +770,8 @@ def _post_core_columns(
     has_embedding: bool,
     changelog_bigint: bool,
     has_edge_integrity: bool,
+    has_typed_lexical: bool = False,
+    typed_lexical_before_embedding: bool = True,
 ) -> tuple[tuple[str, str, bool, str], ...]:
     base = _legacy_base_columns(table_name, changelog_bigint=changelog_bigint)
     acl = tuple((column, "text", True, "") for column in _ACL_COLUMNS)
@@ -559,11 +781,59 @@ def _post_core_columns(
         columns = (acl[0], *base[:-1], *acl[1:], base[-1])
     else:
         columns = (acl[0], *base, *acl[1:])
-    if table_name in {"memplex_functions", "memplex_facts", "memplex_preferences"} and has_embedding:
+    if table_name in {"memplex_facts", "memplex_preferences"} and has_typed_lexical:
+        if has_embedding:
+            tail = (
+                (("search_tsv", "tsvector", False, "s"), ("embedding", "__vector__", False, ""))
+                if typed_lexical_before_embedding
+                else (("embedding", "__vector__", False, ""), ("search_tsv", "tsvector", False, "s"))
+            )
+            columns = (*columns, *tail)
+        else:
+            columns = (*columns, ("search_tsv", "tsvector", False, "s"))
+    elif table_name in {"memplex_functions", "memplex_facts", "memplex_preferences"} and has_embedding:
         columns = (*columns, ("embedding", "__vector__", False, ""))
     if table_name == "memplex_edges" and has_edge_integrity:
         columns = (*columns, ("target_function", "text", False, "s"))
     return columns
+
+
+def _post_core_columns_match(
+    table_name: str,
+    table: dict[str, Any],
+    *,
+    layout: Literal["migration_v2", "runtime_v1"],
+    has_embedding: bool,
+    changelog_bigint: bool,
+    has_edge_integrity: bool,
+    has_typed_lexical: bool,
+) -> bool:
+    actual = _post_column_shape(table)
+    if (
+        table_name in {"memplex_facts", "memplex_preferences"}
+        and has_typed_lexical
+        and has_embedding
+    ):
+        return actual in {
+            _post_core_columns(
+                table_name,
+                layout=layout,
+                has_embedding=True,
+                changelog_bigint=changelog_bigint,
+                has_edge_integrity=has_edge_integrity,
+                has_typed_lexical=True,
+                typed_lexical_before_embedding=order,
+            )
+            for order in (True, False)
+        }
+    return actual == _post_core_columns(
+        table_name,
+        layout=layout,
+        has_embedding=has_embedding,
+        changelog_bigint=changelog_bigint,
+        has_edge_integrity=has_edge_integrity,
+        has_typed_lexical=has_typed_lexical,
+    )
 
 
 def _changelog_serial_default_matches(
@@ -794,12 +1064,109 @@ def _validate_vector_column(
     return int(match.group(1))
 
 
+def _detect_typed_lexical_presence(
+    tables: dict[str, Any], *, require_typed_vectors: bool
+) -> bool | None:
+    """Return True/False for v9 typed search_tsv presence, or None if malformed."""
+    facts_tsv = any(col[0] == "search_tsv" for col in tables["memplex_facts"]["columns"])
+    prefs_tsv = any(col[0] == "search_tsv" for col in tables["memplex_preferences"]["columns"])
+    if facts_tsv != prefs_tsv:
+        return None
+    if facts_tsv and not require_typed_vectors:
+        return None
+    return facts_tsv
+
+
+def _detect_trgm_index_presence(
+    tables: dict[str, Any],
+    *,
+    has_typed_lexical: bool,
+    trgm_ext_schema: str | None,
+) -> bool | None:
+    """Return True if all 3 v9 pg_trgm indexes exist, False if none, None if partial."""
+    present = sum(
+        1
+        for table_name, index_name in (
+            ("memplex_functions", "memplex_functions_trgm_idx"),
+            ("memplex_facts", "memplex_facts_trgm_idx"),
+            ("memplex_preferences", "memplex_preferences_trgm_idx"),
+        )
+        if any(row[0] == index_name for row in tables[table_name]["indexes"])
+    )
+    if present == 0:
+        return False
+    if present == 3 and has_typed_lexical and trgm_ext_schema is not None:
+        return True
+    return None
+
+
+def _detect_halfvec_hnsw_presence(
+    tables: dict[str, Any],
+    *,
+    has_typed_lexical: bool,
+    typed_has_embedding: bool,
+    vector_dim: int | None,
+    vector_has_halfvec: bool,
+) -> bool | None:
+    """Return True if all 3 v9 halfvec HNSW indexes exist, False if none, None if partial/invalid.
+
+    Accepting 0 indexes even when ``vector_has_halfvec`` is True guarantees that
+    upgrading the pgvector extension (0.6.x -> 0.7+/0.8.x) on an existing v9
+    high-dim deployment never locks out readiness before halfvec indexes are built.
+    """
+    present = sum(
+        1
+        for table_name, index_name in (
+            ("memplex_functions", "memplex_functions_embedding_halfvec_hnsw_idx"),
+            ("memplex_facts", "memplex_facts_embedding_halfvec_hnsw_idx"),
+            ("memplex_preferences", "memplex_preferences_embedding_halfvec_hnsw_idx"),
+        )
+        if any(row[0] == index_name for row in tables[table_name]["indexes"])
+    )
+    if present == 0:
+        return False
+    if (
+        present == 3
+        and has_typed_lexical
+        and typed_has_embedding
+        and vector_dim is not None
+        and _MAX_HNSW_VECTOR_DIM < vector_dim <= _MAX_HALFVEC_HNSW_DIM
+        and vector_has_halfvec
+    ):
+        return True
+    return None
+
+
+def _detect_functions_hnsw_presence(
+    tables: dict[str, Any],
+    *,
+    has_typed_lexical: bool,
+    typed_has_embedding: bool,
+    vector_dim: int | None,
+) -> bool | None:
+    """Return True if v10 low-dim memplex_functions HNSW index exists, False if absent, None if invalid."""
+    present = any(
+        row[0] == "memplex_functions_embedding_hnsw_idx"
+        for row in tables["memplex_functions"]["indexes"]
+    )
+    if not present:
+        return False
+    if (
+        has_typed_lexical
+        and typed_has_embedding
+        and vector_dim is not None
+        and 0 < vector_dim <= _MAX_HNSW_VECTOR_DIM
+    ):
+        return True
+    return None
+
+
 def _matches_post_core(
     tables: dict[str, Any],
     snapshot: dict[str, Any],
     *,
     require_typed_vectors: bool = False,
-) -> tuple[str, bool, int | None, bool] | None:
+) -> tuple[str, bool, int | None, bool, bool, bool] | None:
     # memplex_paragraphs (0007) is optional during classification: a
     # fully-migrated v6 schema (adoption-test intermediate states, and
     # any pre-0007 deployment snapshot) must stay recognisable, while a
@@ -827,9 +1194,37 @@ def _matches_post_core(
             if any(col[0] == "embedding" for col in tables[typed_table]["columns"]):
                 return None
 
+    has_typed_lexical = _detect_typed_lexical_presence(
+        tables, require_typed_vectors=require_typed_vectors
+    )
+    if has_typed_lexical is None:
+        return None
+    trgm_ext_schema: str | None = snapshot.get("trgm_extension")
+    include_trgm_indexes = _detect_trgm_index_presence(
+        tables, has_typed_lexical=has_typed_lexical, trgm_ext_schema=trgm_ext_schema
+    )
+    if include_trgm_indexes is None:
+        return None
     include_typed_hnsw = (
         typed_has_embedding and vector_dim is not None and vector_dim <= _MAX_HNSW_VECTOR_DIM
     )
+    include_functions_hnsw = _detect_functions_hnsw_presence(
+        tables,
+        has_typed_lexical=has_typed_lexical,
+        typed_has_embedding=typed_has_embedding,
+        vector_dim=vector_dim,
+    )
+    if include_functions_hnsw is None:
+        return None
+    include_halfvec_hnsw = _detect_halfvec_hnsw_presence(
+        tables,
+        has_typed_lexical=has_typed_lexical,
+        typed_has_embedding=typed_has_embedding,
+        vector_dim=vector_dim,
+        vector_has_halfvec=bool(snapshot.get("vector_has_halfvec")),
+    )
+    if include_halfvec_hnsw is None:
+        return None
     vector_ext_schema = (
         snapshot["vector_extension"][0] if snapshot.get("vector_extension") is not None else None
     )
@@ -842,13 +1237,17 @@ def _matches_post_core(
                         include_integrity_indexes,
                         include_edge_integrity=include_edge_integrity,
                         include_typed_hnsw_indexes=include_typed_hnsw,
+                        include_functions_hnsw_index=include_functions_hnsw,
+                        include_typed_lexical_indexes=has_typed_lexical,
+                        include_trgm_indexes=include_trgm_indexes,
+                        include_halfvec_hnsw_indexes=include_halfvec_hnsw,
                     )
                     if all(
                         _has_sequential_attnums(tables[table_name])
                         and _managed_table_catalogue_matches(tables[table_name])
-                        and _post_column_shape(tables[table_name])
-                        == _post_core_columns(
+                        and _post_core_columns_match(
                             table_name,
+                            table,
                             # memplex_paragraphs is created by 0007 with the
                             # migration_v2 column order regardless of which
                             # historical layout the surrounding schema was
@@ -871,6 +1270,7 @@ def _matches_post_core(
                             ),
                             changelog_bigint=changelog_bigint,
                             has_edge_integrity=include_edge_integrity,
+                            has_typed_lexical=has_typed_lexical,
                         )
                         and table["primary_key"] == _post_primary_key(table_name)
                         and _has_expected_core_constraints(
@@ -881,6 +1281,8 @@ def _matches_post_core(
                             expected_indexes[table_name],
                             table_name=table_name,
                             vector_ext_schema=vector_ext_schema,
+                            vector_dim=vector_dim,
+                            trgm_ext_schema=trgm_ext_schema,
                         )
                         and _policy_matches_core(table_name, table)
                         and _post_core_defaults_match(
@@ -894,7 +1296,9 @@ def _matches_post_core(
                             ),
                             changelog_bigint=changelog_bigint,
                         )
-                        and (table_name != "memplex_functions" or _search_tsv_matches(table))
+                        and _typed_search_tsv_matches(
+                            table_name, table, has_typed_lexical=has_typed_lexical
+                        )
                         for table_name in validating
                         for table in (tables[table_name],)
                     ):
@@ -903,7 +1307,14 @@ def _matches_post_core(
                             if layout == "runtime_v1"
                             else ("migration_v2" if changelog_bigint else "migration_v2_legacy327")
                         )
-                        return candidate_layout, include_integrity_indexes, vector_dim, include_edge_integrity
+                        return (
+                            candidate_layout,
+                            include_integrity_indexes,
+                            vector_dim,
+                            include_edge_integrity,
+                            has_typed_lexical,
+                            include_functions_hnsw,
+                        )
     return None
 
 
@@ -1396,7 +1807,21 @@ def _is_background_tasks_current_variant(variant: str) -> bool:
 def _is_paragraph_sync_current_variant(variant: str) -> bool:
     return (
         variant.endswith("_paragraph_sync_v8")
-        or "_paragraph_sync_v8_vector_" in variant
+        or "_paragraph_sync_v8_" in variant
+    )
+
+
+def _is_typed_lexical_current_variant(variant: str) -> bool:
+    return (
+        variant.endswith("_typed_lexical_v9")
+        or "_typed_lexical_v9_" in variant
+    )
+
+
+def _is_functions_hnsw_current_variant(variant: str) -> bool:
+    return (
+        variant.endswith("_functions_hnsw_v10")
+        or "_functions_hnsw_v10_" in variant
     )
 
 
@@ -1406,6 +1831,22 @@ def _allowed_adoption_baselines(current_variant: str) -> frozenset[str]:
     A final runtime feedback layout cannot show whether feedback already existed
     before 0003, so only its two documented runtime ancestors are accepted.
     """
+    if "_functions_hnsw_v10_vector_" in current_variant:
+        return _allowed_adoption_baselines(
+            current_variant.replace("_functions_hnsw_v10_vector_", "_vector_", 1)
+        )
+    if current_variant.endswith("_functions_hnsw_v10"):
+        return _allowed_adoption_baselines(
+            current_variant.removesuffix("_functions_hnsw_v10")
+        )
+    if "_typed_lexical_v9_vector_" in current_variant:
+        return _allowed_adoption_baselines(
+            current_variant.replace("_typed_lexical_v9_vector_", "_vector_", 1)
+        )
+    if current_variant.endswith("_typed_lexical_v9"):
+        return _allowed_adoption_baselines(
+            current_variant.removesuffix("_typed_lexical_v9")
+        )
     if "_paragraph_sync_v8_vector_" in current_variant:
         return _allowed_adoption_baselines(
             current_variant.replace("_paragraph_sync_v8_vector_", "_vector_", 1)

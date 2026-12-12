@@ -1197,18 +1197,31 @@ class BackgroundWorker:
         return {"status": "completed", "pages": len(pages), "wiki_dir": str(wiki_dir)}
 
     def _handle_refresh_vector(self, payload: dict) -> dict:
-        """Handle REFRESH_VECTOR tasks via EmbeddingService.refresh*.
+        """Handle REFRESH_VECTOR tasks via EmbeddingService.refresh* or PG NULL-vector backfill.
 
-        With a ``func_id`` in the payload only that Function is
-        re-embedded; otherwise all Functions are refreshed in batches.
+        With ``backfill_missing=True`` in the payload, invokes the store's
+        ``backfill_missing_embeddings`` directly (re-embedding inbound-synced
+        rows whose ``embedding IS NULL``). With ``func_id`` only that Function
+        is re-embedded; otherwise all Functions are refreshed in batches (and
+        stores that support NULL-vector backfill also run one bounded pass).
         """
         from memplex.retrieval.embedding import EmbeddingService
         from memplex.storage.vector import InMemoryVectorStore
 
+        store = self._resolve_store()
+        backfill = getattr(store, "backfill_missing_embeddings", None)
+        if payload.get("backfill_missing"):
+            if not callable(backfill):
+                return {"status": "skipped", "reason": "no_embedding_backfill", "backfilled": {}}
+            limit = int(payload.get("limit", 100) or 100)
+            stats = dict(backfill(limit=limit))
+            logger.info("Refresh vector backfill: updated=%d scanned=%d", stats.get("updated", 0), stats.get("scanned", 0))
+            return {"status": "completed", "backfilled": stats}
+
         service = self._embedding_service
         if service is None:
             service = EmbeddingService(
-                storage=self._resolve_store(),
+                storage=store,
                 vector_store=InMemoryVectorStore(),
             )
             self._embedding_service = service
@@ -1220,7 +1233,11 @@ class BackgroundWorker:
             return {"status": "completed", "refreshed": 1}
         result = service.refresh_all()
         logger.info("Refresh vector: refreshed %d functions", result.refreshed)
-        return {"status": "completed", "refreshed": result.refreshed}
+        out: dict[str, Any] = {"status": "completed", "refreshed": result.refreshed}
+        if callable(backfill):
+            limit = int(payload.get("limit", 100) or 100)
+            out["backfilled"] = dict(backfill(limit=limit))
+        return out
 
     def _handle_compaction(self, payload: dict) -> dict | CompactionResult:
         """Handle COMPACTION tasks.

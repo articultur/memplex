@@ -320,6 +320,9 @@ class GraphConfig:
     associated_with_max_edges: int = 20
     community_detection_enabled: bool = True
     community_min_size: int = 3
+    # Optional write-time / sleep-time OpenIE entity-relation triple extraction
+    # & multi-hop bridge linking (off by default to keep plain writes zero-overhead).
+    openie_enabled: bool = False
 
 
 @dataclass
@@ -352,9 +355,9 @@ class RetrievalConfig:
     retrieval_budget_multiplier: int = 4
     max_retrieval_budget: int = 500
     # Bounded graph traversal depth for the graph retrieval path. 1 keeps
-    # the historical seed+one-hop behaviour; 2 admits two-hop neighbours
-    # under the same budget ceiling. This is a bounded expansion knob --
-    # it is not a claim of generic multi-hop reasoning.
+    # the historical seed+one-hop behaviour; 2-3 admit bounded multi-hop
+    # Personalized PageRank / bridge-convergence expansion under the same
+    # budget ceiling.
     graph_max_hops: int = 1
     # Orchestrated retrieval: decompose the query into sub-queries (LLM,
     # fail-closed) and fan each out through the multi-path retrieval before
@@ -376,8 +379,8 @@ class RetrievalConfig:
             if value <= 0:
                 raise ValueError(f"retrieval.{name} must be positive")
         hops = self.graph_max_hops
-        if type(hops) is not int or not 1 <= hops <= 2:
-            raise ValueError("retrieval.graph_max_hops must be 1 or 2")
+        if type(hops) is not int or not 1 <= hops <= 3:
+            raise ValueError("retrieval.graph_max_hops must be between 1 and 3")
         thresh = self.adaptive_confidence_threshold
         if (
             type(thresh) not in {float, int}

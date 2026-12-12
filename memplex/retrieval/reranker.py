@@ -54,7 +54,12 @@ def _recency_timestamp(value: datetime | str | None) -> float:
 
 from typing import TYPE_CHECKING, Any, ClassVar, Optional
 
-from memplex.intent import is_preference_query, is_procedural_query
+from memplex.intent import (
+    is_counting_query,
+    is_multi_session_query,
+    is_preference_query,
+    is_procedural_query,
+)
 from memplex.models import SearchResult, SourceType
 from memplex.retrieval.embedding import EmbeddingService, Vector
 from memplex.retrieval.session_evidence import asks_about_user, starts_with_user_turn
@@ -89,6 +94,18 @@ def _preference_boost(result: SearchResult, node: Any) -> float:
         return 0.06 * scale
     if result.summary and _PREFERENCE_CONTENT_RE.search(result.summary):
         return 0.03 * scale
+    return 0.0
+
+
+def _entity_hub_boost(result: SearchResult, node: Any) -> float:
+    """Return a relevance-scaled boost for synthesized cross-session entity hubs."""
+    if result.relevance_score < 0.25:
+        return 0.0
+    if result.domain == "entity-hub":
+        return 0.08 * min(1.0, result.relevance_score)
+    ns = getattr(node, "namespace", None) if node is not None else None
+    if isinstance(ns, dict) and ns.get("entity_hub"):
+        return 0.08 * min(1.0, result.relevance_score)
     return 0.0
 
 
@@ -204,6 +221,7 @@ class Reranker:
         reference_time = datetime.now(UTC)
         procedural_query = is_procedural_query(query)
         preference_query = is_preference_query(query)
+        hub_query = is_counting_query(query) or is_multi_session_query(query)
         user_query = asks_about_user(query)
 
         if query_vector is None:
@@ -260,6 +278,8 @@ class Reranker:
                 final_score += _procedural_boost(r, func)
             if preference_query:
                 final_score += _preference_boost(r, func)
+            if hub_query:
+                final_score += _entity_hub_boost(r, func)
             if user_query and r.relevance_score >= 0.35 and starts_with_user_turn(r.summary or ""):
                 final_score += 0.03 * min(1.0, r.relevance_score)
 

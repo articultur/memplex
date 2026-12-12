@@ -58,6 +58,7 @@ from memplex.processing.trajectory_extractor import (
     extract_trajectory_memories,
     is_trajectory_text,
 )
+from memplex.temporal import extract_canonical_state_slot
 
 if TYPE_CHECKING:
     from memplex.storage.base import MemoryStore
@@ -168,27 +169,8 @@ class CoreEngine:
                 source_id=source.type,
             )
 
-        # Also process extracted images from PDF
-        image_functions = []
-        for img_info in extracted_images:
-            img_path = img_info.get("path")
-            if not img_path:
-                continue
-            full = self.image_extractor.extract_full(img_path)
-            if full and full.get("vision"):
-                img_funcs = self.vision_mapper.vision_to_functions(
-                    full["vision"],
-                    source_id=f"pdf_img_{img_info.get('page', 0)}_{img_info.get('index', 0)}",
-                )
-                image_functions.extend(img_funcs)
-            # Cleanup temp file
-            if img_info.get("_tmp"):
-                try:
-                    import os
-
-                    os.unlink(img_path)
-                except OSError:
-                    pass
+        # Also process extracted images (direct image sources or PDF images)
+        image_functions = self._extract_image_functions(extracted_images, source)
 
         # Step 4: Paragraphs -> memory nodes.  Structured agent trajectories
         # route through the tri-modal trajectory extractor (Procedure /
@@ -198,7 +180,15 @@ class CoreEngine:
         preferences: list[Preference] = []
         functions: list[Function] = []
         if is_trajectory_text(text):
-            traj_extracted = extract_trajectory_memories(text, source, paragraphs.paragraphs)
+            for para in paragraphs.paragraphs:
+                para.is_trajectory = True
+            traj_extracted = extract_trajectory_memories(
+                text,
+                source,
+                paragraphs.paragraphs,
+                vision=source.vision,
+                image_extractor=self.image_extractor,
+            )
             functions.extend(traj_extracted.functions)
             facts.extend(traj_extracted.facts)
         if not functions and not facts:
@@ -213,7 +203,16 @@ class CoreEngine:
                     func_paragraphs.add(para)
             functions = _build_functions_from_paragraphs(func_paragraphs, source)
 
+        # Step 4b: Stamp write-time canonical state_slot on non-trajectory prose nodes
+        # so implicit state evolution (Stale B1) pairs updates deterministically.
+        if not is_trajectory_text(text):
+            self._stamp_state_slots(functions, facts, preferences)
+
         # Merge vision/image functions
+        if source_hint == "image" and source.source_path:
+            for fn in (*vision_functions, *image_functions, *functions):
+                if not fn.namespace.get("screenshot_refs"):
+                    fn.namespace["screenshot_refs"] = str(source.source_path)
         functions.extend(vision_functions)
         functions.extend(image_functions)
 
@@ -313,6 +312,78 @@ class CoreEngine:
     #  Internal: content acquisition
     # ════════════════════════════════════════════════════════════════
 
+    @staticmethod
+    def _stamp_state_slots(
+        functions: list[Function],
+        facts: list[Fact],
+        preferences: list[Preference],
+    ) -> None:
+        """Annotate prose nodes with a canonical single-valued ``state_slot`` when clear."""
+        for fn in functions:
+            if fn.namespace.get("state_slot") or fn.namespace.get("env_slot"):
+                continue
+            body = " ".join(
+                p
+                for p in (
+                    fn.name,
+                    *(fv.desc for fv in fn.trigger if fv.status == "active"),
+                    *(fv.desc for fv in fn.action if fv.status == "active"),
+                )
+                if p
+            )
+            slot = extract_canonical_state_slot(body)
+            if slot:
+                fn.namespace["state_slot"] = slot
+        for fact in facts:
+            if fact.namespace.get("state_slot") or fact.namespace.get("env_slot"):
+                continue
+            body = " ".join(p for p in (fact.name, fact.subject, fact.predicate, fact.object_) if p)
+            slot = extract_canonical_state_slot(body, subject=fact.subject, predicate=fact.predicate)
+            if slot:
+                fact.namespace["state_slot"] = slot
+        for pref in preferences:
+            if pref.namespace.get("state_slot") or pref.namespace.get("env_slot"):
+                continue
+            body = " ".join(p for p in (pref.name, pref.aspect, pref.preference) if p)
+            slot = extract_canonical_state_slot(body, aspect=pref.aspect)
+            if slot:
+                pref.namespace["state_slot"] = slot
+
+    def _extract_image_functions(
+        self, extracted_images: list[Any], source: SourceDocument
+    ) -> list[Function]:
+        """Map pre-extracted vision dicts or PDF image paths into Functions."""
+        image_functions: list[Function] = []
+        for img_info in extracted_images:
+            pre_vision = img_info.get("vision")
+            if isinstance(pre_vision, dict) and pre_vision:
+                image_functions.extend(
+                    self.vision_mapper.vision_to_functions(
+                        pre_vision,
+                        source_id=str(img_info.get("source_id") or source.type or "image"),
+                    )
+                )
+                continue
+            img_path = img_info.get("path")
+            if not img_path:
+                continue
+            full = self.image_extractor.extract_full(img_path)
+            if full and full.get("vision"):
+                image_functions.extend(
+                    self.vision_mapper.vision_to_functions(
+                        full["vision"],
+                        source_id=f"pdf_img_{img_info.get('page', 0)}_{img_info.get('index', 0)}",
+                    )
+                )
+            if img_info.get("_tmp"):
+                try:
+                    import os
+
+                    os.unlink(img_path)
+                except OSError:
+                    pass
+        return image_functions
+
     def _extract_pdf_content(
         self, content: str, extracted_images: list[Any]
     ) -> str:
@@ -364,7 +435,11 @@ class CoreEngine:
 
             if content_type == "image":
                 # Process image: OCR + vision
-                full = self.image_extractor.extract_full(content)
+                full = self.image_extractor.extract_full(content, vision_result=source.vision)
+                if full.get("vision") and not source.vision:
+                    extracted_images.append(
+                        {"vision": full["vision"], "source_id": "file_image"}
+                    )
                 combined_text = full.get("combined_text", "")
                 return combined_text, extracted_images, "image"
 
@@ -388,7 +463,11 @@ class CoreEngine:
             content_type, content = result
 
             if content_type == "image":
-                full = self.image_extractor.extract_full(content)
+                full = self.image_extractor.extract_full(content, vision_result=source.vision)
+                if full.get("vision") and not source.vision:
+                    extracted_images.append(
+                        {"vision": full["vision"], "source_id": "url_image"}
+                    )
                 combined_text = full.get("combined_text", "")
                 # Cleanup temp file
                 self.url_handler.cleanup_temp_file(content)

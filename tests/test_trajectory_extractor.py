@@ -564,3 +564,192 @@ def test_relation_backfill_procedure_diversity_and_session_exclusion_on_trajecto
         assert any("seven remaining stages" in r.summary for r in cnt.results)
     finally:
         svc.stop()
+
+
+def test_distill_observation_compacts_large_tables_and_hoists_tail_overlays() -> None:
+    """Large data tables must not push out tail dropdown menus or dialog checkboxes."""
+    table_lines = [
+        f"\t[r{i}] button 'Preview record: INC{i:06d}', clickable, visible\n"
+        f"\t[l{i}] link 'Open record: INC{i:06d}', clickable, visible\n"
+        f"\t[g{i}] gridcell 'Priority 3 - Moderate row {i} description text', visible"
+        for i in range(120)
+    ]
+    raw_a11y = (
+        "RootWebArea 'Incidents | ServiceNow'\n"
+        "\t[1] main ''\n"
+        + "\n".join(table_lines)
+        + "\n\t[m1] menu 'Filters', visible\n"
+        "\t\t[a807] menuitem 'Incident Mobile', visible\n"
+        "\t\t[a808] menuitem 'Incident Portal', visible\n"
+        "\t[d1] dialog 'Personalize List Columns', visible\n"
+        "\t\t[a1962] checkbox 'Compact rows', clickable, checked='false'\n"
+    )
+    assert len(raw_a11y) > 15_000
+    distilled = distill_observation(raw_a11y, max_chars=5600)
+    assert len(distilled) <= 5600
+    assert "Incident Mobile" in distilled
+    assert "Incident Portal" in distilled
+    assert "Compact rows" in distilled
+
+
+def test_bid_resolution_runbook_autopsy_and_multimodal_visual_cues() -> None:
+    """Action BID resolution, failure autopsy, backtrack-recovery, and visual cues."""
+    trace = (
+        "[trajectory t-runbook env=workarena] Goal: Offboard user and update expenses "
+        "Outcome: failure\n"
+        "[t-runbook @ https://sn.local/expenses] screenshot=screens/t-runbook/01.png "
+        "visual_cue=Red banner showing unsaved record warning "
+        "action=go_back() thought=Clicking Execute Now did not work; went back to save\n"
+        "obs=[a108] button 'Update', clickable, visible\n"
+        "[t-runbook @ https://sn.local/expenses] screenshot=screens/t-runbook/02.png "
+        "action=click('a108') thought=Click Update to persist deletion\n"
+        "obs=[a108] button 'Update', clickable, visible\n"
+        "[t-runbook @ https://sn.local/hardware] screenshot=screens/t-runbook/03.png "
+        "action=select_option('a60', 'assigned_to') thought=Switch search dropdown to Assigned to\n"
+        "obs=[a60] combobox 'Search field selector' value='for text', visible\n"
+    )
+    source = SourceDocument(
+        type="text",
+        content=trace,
+        source_type=SourceType.WIKI,
+        vision={"page_type": "list_view", "components": [{"type": "chart", "label": "SLA Chart", "data": {"p95": "14h"}}]},
+    )
+    extracted = extract_trajectory_memories(trace, source, vision=source.vision)
+    proc = next(fn for fn in extracted.functions if fn.domain == "procedure")
+    proc_body = " ".join(fv.desc for fv in proc.action)
+    assert "button 'Update'" in proc_body
+    assert "combobox 'Search field selector'" in proc_body
+    assert "Red banner showing unsaved record warning" in proc_body
+    assert "SLA Chart" in proc_body
+    assert "screens/t-runbook/01.png" in proc.namespace.get("screenshot_refs", "")
+
+    gotchas = [fn for fn in extracted.functions if fn.domain == "error-gotcha"]
+    gotcha_texts = "\n".join(fv.desc for fn in gotchas for fv in fn.action)
+    assert "Recovery/Workaround" in gotcha_texts
+    assert "button 'Update'" in gotcha_texts
+    assert "Failure Autopsy" in gotcha_texts
+    assert "combobox 'Search field selector'" in gotcha_texts
+
+
+def test_continuation_chunks_filtered_from_session_evidence_and_image_vision_mapped(tmp_path) -> None:
+    """\\n\\n-split trajectory chunks never leak into session_search; direct images map vision."""
+    from memplex.core.engine import CoreEngine
+    from memplex.processing.trajectory_extractor import is_trajectory_continuation_chunk
+
+    assert is_trajectory_continuation_chunk(
+        "[a1] button 'Submit'\n[a2] link 'Open record: INC001'\n[a3] gridcell 'Low'"
+    )
+    assert not is_trajectory_continuation_chunk(
+        "User: I moved to Vienna last week.\nAssistant: Congratulations on the new flat!"
+    )
+
+    cfg = MemplexConfig()
+    cfg.storage.backend = "lite"
+    cfg.storage.path = str(tmp_path / "traj_cont.json")
+    cfg.llm.query_enhancement = False
+    svc = MemplexService(config=cfg)
+    svc.start()
+    try:
+        # Multi-paragraph trajectory containing \\n\\n inside observation.
+        multi_para_traj = (
+            "[trajectory t-cont env=workarena] Goal: Inspect Incidents\n"
+            "[t-cont @ https://sn.local/inc] action=click('a1') thought=Open list "
+            "obs=[a1] button 'Filters'\n\n"
+            "[a2] menuitem 'Incident Mobile'\n[a3] gridcell 'Active Incident Alpha'\n\n"
+            "[a4] gridcell 'Active Incident Beta'\n[a5] link 'Open record: INC009'"
+        )
+        svc.write_text(multi_para_traj, source_type="text")
+        assert svc.store._paragraphs
+        assert all(row.get("is_trajectory") is True for row in svc.store._paragraphs.values())
+
+        # Even a legacy untagged continuation row must be excluded from session_search.
+        svc.store._paragraphs["legacy:cont:1"] = {
+            "id": "legacy:cont:1",
+            "raw_text": "[a10] button 'Filters'\n[a11] gridcell 'Active Incident Gamma'",
+            "trust_tier": 4,
+            "source": "text",
+        }
+        # Seed a second trajectory so top_k=2 has two distilled Procedures and no fallback fill.
+        svc.write_text(
+            "[trajectory t-cont-2 env=workarena] Goal: Close Active Incident\n"
+            "[t-cont-2 @ https://sn.local/inc2] action=click('a9') thought=Resolve incident "
+            "obs=[a9] button 'Resolve'\n\n[a12] gridcell 'Active Incident Delta'",
+            source_type="text",
+        )
+        res = svc.query("How many Active Incident items are there?", top_k=2, explain=True)
+        returned_ids = {r.func_id for r in res.results}
+        assert "legacy:cont:1" not in returned_ids
+        assert all(r.domain == "procedure" for r in res.results)
+        session_paths = [
+            p for p in (res.explanation or {}).get("retrieval", {}).get("paths", [])
+            if p["name"] == "session"
+        ]
+        assert all(p["candidates"] == 0 for p in session_paths)
+    finally:
+        svc.stop()
+
+    # Direct image file ingestion preserves extracted vision components as Functions.
+    img_path = tmp_path / "shot.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+    engine = CoreEngine()
+    engine.image_extractor.set_ocr_provider(lambda _p: "ServiceNow Dashboard")
+    engine.image_extractor.set_vision_provider(
+        lambda _p: {
+            "page_type": "dashboard",
+            "layout": "two-column",
+            "components": [{"type": "button", "label": "Execute Now", "function": "run_delete"}],
+        }
+    )
+    img_extracted = engine.extract(SourceDocument(type="file", source_path=str(img_path)))
+    assert any(fn.name == "Execute Now" for fn in img_extracted.functions)
+
+
+def test_pre_action_bid_resolution_report_infeasible_and_single_slice_runbook() -> None:
+    """Pre-action DOM resolves navigation BID clicks; report_infeasible & single-slice backtrack emit runbook gotchas."""
+    from memplex.processing.trajectory_extractor import (
+        _compact_table_rows,
+        enrich_action_with_bids,
+    )
+
+    prev_obs = "\t[b469] button 'Look up value for field: Assignment group', visible"
+    post_obs = "\t[c10] dialog 'Assignment Groups'"
+    # Post-action DOM alone misses b469; pre-action DOM resolves it cleanly.
+    assert "[target:" not in enrich_action_with_bids("click('b469')", post_obs)
+    enriched = enrich_action_with_bids("click('b469')", prev_obs, fallback_obs=post_obs)
+    assert "Look up value for field: Assignment group" in enriched
+
+    # Multi-step trajectory resolves step 1's click against step 0's pre-action DOM.
+    multi = (
+        "[trajectory t-bid env=workarena] Goal: Assign group\n"
+        "[t-bid @ https://sn.local/inc] action=noop() thought=Inspect form "
+        f"obs={prev_obs}\n"
+        "[t-bid @ https://sn.local/popup] action=click('b469') thought=Open group lookup "
+        f"obs={post_obs}"
+    )
+    slices = slice_trajectory_states(multi)
+    assert len(slices) == 2
+    assert "Look up value for field: Assignment group" in slices[1].action
+
+    # Single-slice backtrack thought and report_infeasible both emit Runbook / Failure Autopsy gotchas.
+    single = (
+        "[trajectory t-infeas env=workarena] Goal: Delete locked record\n"
+        "[t-infeas @ https://sn.local/rec] action=report_infeasible('No delete button available') "
+        "thought=Wrong menu opened, trying another approach instead "
+        "obs=heading 'Locked Record'"
+    )
+    extracted = extract_trajectory_memories(
+        single,
+        SourceDocument(type="text", content=single, source_type=SourceType.WIKI),
+    )
+    gotchas = [f for f in extracted.functions if f.domain == "error-gotcha"]
+    assert any("Runbook / Workaround" in g.name for g in gotchas)
+    assert any("Infeasible action=report_infeasible" in (g.action[0].desc if g.action else "") for g in gotchas)
+
+    # Large table compaction runs linearly and preserves trailing overlay after thousands of gridcells.
+    big_table = [f"gridcell 'Row {i} payload value'" for i in range(1200)] + [
+        "menuitem 'Export CSV'"
+    ]
+    compacted, overlays = _compact_table_rows(big_table, max_chars=2400)
+    assert "menuitem 'Export CSV'" in compacted
+    assert overlays == ["menuitem 'Export CSV'"]
+    assert len(compacted) < len(big_table)

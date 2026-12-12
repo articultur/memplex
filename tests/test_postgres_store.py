@@ -3780,12 +3780,9 @@ def test_vector_search_lexical_sql_scopes_and_bounds_functions_and_facts(pg_stor
     assert "ORDER BY score DESC, pref.id" in normalized
     assert "ORDER BY score DESC, id" in normalized
     assert "f.search_tsv @@" in sql
-    assert "to_tsvector('simple'," in sql
-    for key in ("subject", "predicate", "object", "object_", "name"):
-        assert f"fact.data->>'{key}'" in sql
-    for key in ("name", "aspect", "preference"):
-        assert f"pref.data->>'{key}'" in sql
-    assert "NULLIF" in sql and "btrim" in sql
+    assert "fact.search_tsv @@" in sql
+    assert "pref.search_tsv @@" in sql
+    assert "CROSS JOIN LATERAL" not in sql
     for alias in ("f", "fact", "pref"):
         assert f"{alias}.tenant_id <> '__memplex_legacy__'" in sql
         assert f"{alias}.tenant_id = current_setting('memplex.tenant_id', true)" in sql
@@ -6733,3 +6730,159 @@ def test_postgres_typed_dense_no_starvation_shadow_guard_and_dim_change():
     embedder.dim = 4
     dense2 = store._typed_dense_hits("berlin", None, top_k=1, include_preferences=False)
     assert [h.func_id for h in dense2] == ["live"]
+
+
+def test_migration_0009_lexical_uses_stored_search_tsv_and_halfvec_high_dim_sql():
+    """Migration 0009 runtime SQL:
+    1) _lexical_union_sql uses stored fact.search_tsv / pref.search_tsv (no LATERAL scans).
+    2) _vector_union_sql uses halfvec(3072) cast when halfvec_schema + 2000 < dim <= 4000."""
+    from memplex.storage.postgres import _lexical_union_sql, _vector_union_sql
+
+    lex_sql = _lexical_union_sql("plainto_tsquery", include_preferences=True)
+    assert "fact.search_tsv @@ query.terms" in lex_sql
+    assert "pref.search_tsv @@ query.terms" in lex_sql
+    assert "CROSS JOIN LATERAL" not in lex_sql
+
+    hv_sql = _vector_union_sql(
+        include_preferences=True, halfvec_schema="public", halfvec_dim=3072
+    )
+    assert '(f.embedding::"public".halfvec(3072)) OPERATOR("public".<=>) %s::"public".halfvec(3072)' in hv_sql
+    assert '(fact.embedding::"public".halfvec(3072)) OPERATOR("public".<=>) %s::"public".halfvec(3072)' in hv_sql
+    assert '(pref.embedding::"public".halfvec(3072)) OPERATOR("public".<=>) %s::"public".halfvec(3072)' in hv_sql
+
+    # Low dim or missing halfvec falls back cleanly to ::vector.
+    vec_sql = _vector_union_sql(include_preferences=True, halfvec_schema="public", halfvec_dim=1536)
+    assert "f.embedding <=> %s::vector" in vec_sql
+    assert "halfvec" not in vec_sql
+
+    # High-dim store probes pg_type for halfvec and routes native vector leg through halfvec cast.
+    class _HalfvecProbeCur(_PoolMockCursor):
+        def fetchone(self):
+            if self.executed and "halfvec" in self.executed[-1][0]:
+                return ("public",)
+            return super().fetchone()
+
+    store = PostgresMemoryStore(
+        dsn="dbname=fake", ready_pool=_test_ready_pool(dim=4), embedder=_StubEmbedder(3072)
+    )
+    store._vector_dim = 3072
+    store._pool_manager._pool.connection.cursor_instance = _HalfvecProbeCur()
+    assert store.vector_search("nebula", top_k=2) == []
+    vec_exec = next(
+        sql
+        for sql, _ in store._pool_manager._pool.connection.cursor_instance.executed
+        if "vector_matches" in sql
+    )
+    assert 'OPERATOR("public".<=>)' in vec_exec
+    assert '"public".halfvec(3072)' in vec_exec
+
+    # NumPy 2.x float32 ndarray formatting produces valid pgvector literals without np.float32(...) reprs.
+    import numpy as np
+
+    from memplex.storage.postgres import _format_pgvector_literal
+
+    lit = _format_pgvector_literal(np.array([0.25, 0.5, 0.75, 1.0], dtype=np.float32), 4)
+    assert lit == "[0.25, 0.5, 0.75, 1.0]"
+    assert _format_pgvector_literal(np.array([float("nan"), 0.0, 0.0, 0.0], dtype=np.float32), 4) is None
+    assert _format_pgvector_literal(np.array([0.5, 0.5], dtype=np.float32), 4) is None
+
+    # CJK lexical fallback retains inbound-synced Function branch (without trigger_text).
+    cjk_cur = _PoolMockCursor()
+    store._vector_dim = 0
+    store._pool_manager._pool.connection.cursor_instance = cjk_cur
+    assert store._cjk_lexical_fallback("部署数据库", 5, include_preferences=True) == []
+    cjk_sql = cjk_cur.executed[-1][0]
+    assert "NOT (f.data ? 'trigger_text')" in cjk_sql
+    assert "coalesce(f.data->>'trigger_text', '')" in cjk_sql
+
+
+def test_vector_union_sql_and_backfill_qualify_low_dim_vector_schema():
+    """Low-dim pgvector SQL qualifies OPERATOR(\"schema\".<=>) and %s::\"schema\".vector
+    when an explicit extension schema is resolved, while preserving unqualified SQL
+    when schema is unset/default."""
+    from memplex.storage.postgres import _vector_union_sql
+
+    # Default / unset vector_schema preserves pre-existing unqualified SQL.
+    default_sql = _vector_union_sql(include_preferences=True)
+    assert "f.embedding <=> %s::vector" in default_sql
+    assert "OPERATOR(" not in default_sql
+
+    # Explicit vector_schema qualifies both operator and cast across all 3 branches.
+    qualified_sql = _vector_union_sql(include_preferences=True, vector_schema="public")
+    assert 'f.embedding OPERATOR("public".<=>) %s::"public".vector' in qualified_sql
+    assert 'fact.embedding OPERATOR("public".<=>) %s::"public".vector' in qualified_sql
+    assert 'pref.embedding OPERATOR("public".<=>) %s::"public".vector' in qualified_sql
+    # Inner branches must sort by the KNN distance operator alone so PostgreSQL HNSW
+    # index scans are eligible; deterministic id tie-breaking happens on the outer UNION.
+    assert ", f.id" not in qualified_sql
+    assert ", fact.id" not in qualified_sql
+    assert ", pref.id" not in qualified_sql
+    assert "ORDER BY score DESC, id" in qualified_sql
+
+    # Identifier quoting escapes embedded double quotes safely.
+    quoted_sql = _vector_union_sql(include_preferences=False, vector_schema='ext"vec')
+    assert 'f.embedding OPERATOR("ext""vec".<=>) %s::"ext""vec".vector' in quoted_sql
+
+    # Low-dim store probes pg_extension once, caches vector_schema, and uses it in search & backfill.
+    probe_calls = 0
+
+    class _VectorSchemaProbeCur(_PoolMockCursor):
+        rowcount = 1
+
+        def fetchone(self):
+            nonlocal probe_calls
+            if self.executed and "typ.typname = 'vector'" in self.executed[-1][0]:
+                probe_calls += 1
+                return ("public",)
+            return super().fetchone()
+
+        def fetchall(self):
+            if (
+                self.executed
+                and "embedding IS NULL" in self.executed[-1][0]
+                and "FROM memplex_facts" in self.executed[-1][0]
+            ):
+                return [("fact-1", {"id": "fact-1", "subject": "Aurora", "predicate": "is", "object": "sky"})]
+            return super().fetchall()
+
+    store = PostgresMemoryStore(
+        dsn="dbname=fake", ready_pool=_test_ready_pool(dim=4), embedder=_StubEmbedder(4)
+    )
+    cur = _VectorSchemaProbeCur()
+    store._pool_manager._pool.connection.cursor_instance = cur
+
+    assert store.vector_search("nebula", top_k=2) == []
+    assert store.vector_search("nebula again", top_k=2) == []
+    assert probe_calls == 1
+    assert store._vector_schema_cache == "public"
+
+    vec_execs = [sql for sql, _ in cur.executed if "vector_matches" in sql]
+    assert len(vec_execs) == 2
+    assert all('OPERATOR("public".<=>) %s::"public".vector' in sql for sql in vec_execs)
+
+    stats = store.backfill_missing_embeddings(limit=10)
+    assert stats["facts"] == 1
+    update_sqls = [sql for sql, _ in cur.executed if "SET embedding = %s::" in sql]
+    assert any('SET embedding = %s::"public".vector' in sql for sql in update_sqls)
+
+    # Transient probe failure must not poison either schema cache.
+    class _FlakyProbeCur(_PoolMockCursor):
+        def execute(self, sql, params=None):
+            super().execute(sql, params)
+            if "typ.typname = 'vector'" in sql or "typ.typname = 'halfvec'" in sql:
+                raise RuntimeError("transient connection hiccup")
+
+    flaky_store = PostgresMemoryStore(
+        dsn="dbname=fake", ready_pool=_test_ready_pool(dim=4), embedder=_StubEmbedder(4)
+    )
+    flaky_store._pool_manager._pool.connection.cursor_instance = _FlakyProbeCur()
+    assert flaky_store._detect_vector_schema() == ""
+    assert flaky_store._vector_schema_cache is None
+
+    flaky_hv_store = PostgresMemoryStore(
+        dsn="dbname=fake", ready_pool=_test_ready_pool(dim=4), embedder=_StubEmbedder(3072)
+    )
+    flaky_hv_store._vector_dim = 3072
+    flaky_hv_store._pool_manager._pool.connection.cursor_instance = _FlakyProbeCur()
+    assert flaky_hv_store._detect_halfvec_schema() == ""
+    assert flaky_hv_store._halfvec_schema_cache is None

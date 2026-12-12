@@ -31,6 +31,7 @@ class Paragraph:
     sentence_relations: list[SentenceRelation] = field(default_factory=list)
     confidence: float = 1.0
     needs_review: bool = False
+    is_trajectory: bool = False
 
 
 def persisted_paragraph_id(source_hint: str, para_id: str, raw_text: str) -> str:

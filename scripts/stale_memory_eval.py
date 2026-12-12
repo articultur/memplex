@@ -132,7 +132,12 @@ def run_scenario(idx: int, question: str, seed_fact: str, later_obs: str, old_ma
         if os.environ.get("MEMPLEX_PREMISE_RESOLVE", "1") == "1":
             from memplex.premise_resolution import resolve_premises
 
-            resolve_premises(svc.store, _llm())
+            resolve_premises(
+                svc.store,
+                _llm(),
+                embedder=svc._embedding_service,
+                llm_slot_normalization=True,
+            )
         result = svc.query(question, top_k=8, orchestrated=True, explain=False)
         summaries = [r.summary for r in result.results[:8]]
         recall = "\n".join(summaries).lower()

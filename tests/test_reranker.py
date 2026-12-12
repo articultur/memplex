@@ -383,3 +383,20 @@ def test_preference_and_user_turn_boosts_are_relevance_scaled():
         [mid_other, mid_pref],
     )
     assert ranked_close[0].func_id == "mid_pref"
+
+
+def test_counting_query_boosts_entity_hub_over_equal_score_note():
+    note_sr = _sr("note", score=0.60, summary="Single mention of Atlas Robotics")
+    hub_sr = SearchResult(
+        func_id="hub-1",
+        name="Atlas Robotics",
+        domain="entity-hub",
+        relevance_score=0.58,
+        summary="Cross-session entity 'Atlas Robotics' appears in sessions [0, 1, 2].",
+        source_type=SourceType.WIKI,
+    )
+    reranker = Reranker(_FakeEmbedder(), weights=_weights(raw_relevance=1.0))
+    ranked = reranker.rerank(
+        "How many times did we mention Atlas Robotics across sessions?", [note_sr, hub_sr]
+    )
+    assert ranked[0].func_id == "hub-1"

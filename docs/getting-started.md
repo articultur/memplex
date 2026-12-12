@@ -271,7 +271,7 @@ To make this explicit in a shell or agent config:
 export MEMPLEX_EMBEDDING_MODEL=tfidf
 ```
 
-To add offline semantic vectors from a local ONNX model:
+To add offline semantic vectors from a local zero-PyTorch ONNX model:
 
 ```bash
 python -m pip install "memplex[local-onnx]"
@@ -279,12 +279,29 @@ export MEMPLEX_LOCAL_ONNX_MODEL=/models/bge-small/model.onnx
 export MEMPLEX_LOCAL_ONNX_TOKENIZER=/models/bge-small/tokenizer.json
 ```
 
-With those variables set, `MEMPLEX_EMBEDDING_MODEL=default` auto-enables the
-local ONNX backend and safely falls back to local embedding if the runtime is
-not available. You can also force explicit ONNX mode with
-`MEMPLEX_EMBEDDING_MODEL=local-onnx` or
+With those variables set—or when `model_quantized.onnx` / `model_int8.onnx` /
+`model.onnx` and `tokenizer.json` exist in `MEMPLEX_LOCAL_ONNX_DIR` or
+`~/.cache/memplex/onnx` (disable `~/.cache/memplex/onnx` auto-discovery with
+`MEMPLEX_LOCAL_ONNX_DISABLE=1`)—`MEMPLEX_EMBEDDING_MODEL=default` auto-enables
+the local ONNX backend and safely falls back to local embedding if the runtime
+is not available. You can also force explicit ONNX mode with `MEMPLEX_EMBEDDING_MODEL=local-onnx` or
 `MEMPLEX_EMBEDDING_MODEL=local-onnx:/models/bge-small/model.onnx`; explicit
 ONNX mode reports configuration errors instead of silently downgrading.
+
+Alternatively, you can opt into the managed zero-PyTorch `fastembed` backend
+(installed separately via `pip install fastembed`, kept out of locked
+`pyproject.toml` extras for Python 3.13 portability):
+
+```bash
+python -m pip install fastembed
+export MEMPLEX_EMBEDDING_MODEL=fastembed          # defaults to BAAI/bge-small-en-v1.5
+# Or override model / cache directory:
+export MEMPLEX_EMBEDDING_MODEL=fastembed:e5-small
+export MEMPLEX_FASTEMBED_CACHE_DIR=~/.cache/memplex/fastembed
+```
+
+Explicit `fastembed` mode fails closed if `fastembed` is not installed rather
+than silently falling back to lexical hashing.
 
 Use HuggingFace-backed models only after you have network access, a local cache,
 or an approved mirror:

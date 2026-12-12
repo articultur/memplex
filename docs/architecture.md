@@ -32,7 +32,7 @@ llm/
   injection_guard.py  InjectionScanCounter + drop_injection_suspected ¹
 storage/
   base.py             MemoryStore interface
-  lite/               Development JSON-pair backend — in-memory model + journaled JSON persistence, with a SQLite FTS5 sidecar for search (store, durability, sync_repository); production must use postgres. sqlite_v2.py adds the ADR-012 shadow writer (MEMPLEX_LITE_SQLITE_SHADOW=1) and SQLite authority modes (MEMPLEX_LITE_SQLITE_AUTHORITY=read|rw, sibling-isolated via sqlite_v2_path_for, pre-commit semantic & finite-number guards, gated by scripts/lite_v2_diff.py, dual-mode durability tests, and real SIGKILL crash + multiprocess soak tests)
+  lite/               Development JSON-pair backend — in-memory model + journaled JSON persistence, with a SQLite FTS5 sidecar for search (store, durability, sync_repository); production must use postgres. sqlite_v2.py adds the ADR-012 shadow writer (MEMPLEX_LITE_SQLITE_SHADOW=1) and SQLite authority modes (MEMPLEX_LITE_SQLITE_AUTHORITY=read|rw, sibling-isolated via sqlite_v2_path_for, pre-commit semantic & finite-number guards, passive WAL watermark auto-checkpoint + concurrency/latency diagnostics exposed via LiteMemoryStore.sqlite_authority_status(), gated by scripts/lite_v2_diff.py, scripts/lite_rw_soak.py, dual-mode durability tests, and real SIGKILL crash + multiprocess soak tests)
   postgres.py         PostgreSQL business store (request-scoped ACL facade)
   postgres_sync.py    PostgreSQL sync repository
   postgres_backup.py  Backup/restore
@@ -78,11 +78,21 @@ disable these guards. Existing data is not migrated or re-extracted.
 
 PostgreSQL cold retrieval combines Functions, Facts, and (by default via
 `MEMPLEX_PG_PREFERENCE_FUSION=1`, opt-out `0`) Preferences in both its lexical
-leg (strict `plainto_tsquery` → relaxed OR `to_tsquery` → bounded ACL-scoped
-CJK bigram fallback) and its native pgvector cosine ANN leg (Migration `0008`
-provisions `embedding vector(D)` and HNSW cosine indexes for `D <= 2000` on
-`memplex_facts` and `memplex_preferences` alongside `memplex_functions`), with
-explicit per-table ACL predicates, forced RLS, and positive cosine filtering.
+leg (strict `plainto_tsquery` → relaxed OR `to_tsquery` over stored generated
+`search_tsv` columns backed by GIN `fts_{functions,facts,preferences}_idx` from
+Migrations `0001`/`0009`, plus bounded ACL-scoped CJK bigram fallback aligned
+with optional Migration `0009` `pg_trgm` GIN indexes) and its native pgvector
+cosine ANN leg (Migration `0008` provisions `embedding vector(D)` and HNSW
+cosine indexes on Facts/Preferences for `D <= 2000`; Migration `0010` adds
+the matching low-dim `memplex_functions_embedding_hnsw_idx` so all three
+vector-bearing tables share HNSW ANN for `D <= 2000`; Migration `0009` adds
+`halfvec` HNSW cosine expression indexes and query routing for
+`2000 < D <= 4000` on pgvector >= 0.7),
+with explicit per-table ACL predicates, forced RLS, and positive cosine
+filtering. Inbound sync rows with `embedding IS NULL` can be re-embedded
+incrementally via ACL-scoped `PostgresMemoryStore.backfill_missing_embeddings()`
+(wired into `MemplexService.backfill_embeddings()`, `SleepTimeAgent.run_once()`,
+and `BackgroundTask.REFRESH_VECTOR`) without emitting outbox sync echo events.
 Final assembly still re-reads committed sources and enforces current visibility,
 validity, and injection filtering. Bounded BM25 helpers cover `Preference`
 (`search_preferences`) and raw paragraphs (`search_paragraphs`, plus
@@ -91,9 +101,8 @@ write-side `MEMPLEX_TRUST_TIER2_CAP`, paragraph maintenance methods
 (`list_paragraphs`, `mark_paragraphs_consolidated`, `evict_paragraphs`), and
 Migration `0008` Phase-B paragraph outbound sync triggers + snapshot `UNION ALL`
 give `consolidation.py`, `entity_hubs.py`, and durable sync full PostgreSQL
-parity. Fact/Preference lexical vectors are still computed at query time for
-text queries, so large-corpus lexical scan latency remains unbenchmarked by the
-correctness tests.
+parity. Large-corpus (100k+ row) latency under GIN/HNSW/`pg_trgm` still needs
+dedicated production load benchmarking beyond the functional integration tests.
 
 ### Top-level quick reference
 
@@ -126,13 +135,13 @@ operations.py         Operations status + signed SLO evidence
 operations_assets/    Packaged G006 operator assets (admin console, alert rules)
 _plugin/              Packaged host-plugin assets (hooks, scripts, skills)
 privacy.py            Privacy helpers shared across write paths
-processing/           Association/merging/graph-building pipeline + trajectory_extractor.py (long-trajectory slicer & Procedure/Error-Gotcha/EnvState extractor)
+processing/           Association/merging/graph-building pipeline + trajectory_extractor.py (long-trajectory slicer, lossless 25KB+ observation chunking & Procedure/Error-Gotcha/EnvState extractor) + multimodal.py (native screenshot header/OCR/vision indexing & SearchResult.visual_refs attachment resolution) + runbook_reflection.py (AgentRunbook cross-trajectory failure-vs-success playbook & env-state drift reflection) + openie.py (write-time/sleep-time OpenIE entity-relation triple extraction & multi-hop bridge edges)
 product.py            Evidence-gated readiness (G002–G009), fail-closed
 query_explainer.py    Product-facing retrieval trace translator
 query_pipeline.py     QueryPipeline: 6-stage read-side query path delegated from service.query
 readiness_evidence.py G003/G004 fail-closed signed deployment evidence
 release.py            Fail-closed release metadata + artifact contracts
-retrieval/            Search and ranking (bm25, session_evidence, trust_policy, embedding, multi-path, reranker, dedup)
+retrieval/            Search and ranking (bm25, session_evidence, trust_policy, embedding, onnx_bootstrap, multi-path, reranker, dedup)
 serialization.py      Layer-neutral dataclass→JSON serializer (leaf) ¹
 service.py            MemplexService orchestration facade
 premise_resolution.py B1 maintenance pass: LLM inference-level stale-supersession stamps ⁴

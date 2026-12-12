@@ -24,6 +24,7 @@ Usage::
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Optional
@@ -39,6 +40,16 @@ logger = logging.getLogger(__name__)
 # Relation-type edges traversed by ``graph_search`` (mirrors the strong
 # relationship types used for community detection in ``memplex.wiki``).
 _RELATION_EDGE_TYPES = ["REFERENCES", "DEPENDS_ON", "IMPLEMENTS", "ASSOCIATED_WITH"]
+_PPR_EDGE_WEIGHTS: dict[str, float] = {
+    "DEPENDS_ON": 1.0,
+    "IMPLEMENTS": 1.0,
+    "REFERENCES": 0.9,
+    "SEMANTIC_SIMILAR": 0.7,
+    "ASSOCIATED_WITH": 0.45,
+}
+_PPR_DAMPING = 0.85
+_PPR_ITERATIONS = 8
+_PPR_MAX_SUBGRAPH_NODES = 64
 
 
 def paragraph_matches_namespace(
@@ -209,6 +220,107 @@ class MultiPathRetriever:
             logger.debug("graph_search: get_neighbors failed for %s: %s", seed_id, exc)
             return []
 
+    def _fetch_subgraph_edges(self, node_ids: list[str]) -> list[Any]:
+        """Fetch bounded induced-subgraph edges for PPR scoring when supported."""
+        if not node_ids or len(node_ids) > _PPR_MAX_SUBGRAPH_NODES:
+            return []
+        get_graph = getattr(self._store, "get_graph", None)
+        if not callable(get_graph):
+            return []
+        try:
+            graph_data = get_graph(node_ids)
+        except Exception as exc:  # noqa: BLE001 - degrades to seed-convergence scoring
+            logger.debug("graph_search: get_graph failed, skipping PPR: %s", exc)
+            return []
+        edges = getattr(graph_data, "edges", None)
+        return list(edges) if isinstance(edges, (list, tuple)) else []
+
+    @staticmethod
+    def _compute_bounded_ppr(
+        unique_seeds: list[SearchResult],
+        candidate_ids: set[str],
+        edges: list[Any],
+    ) -> dict[str, float]:
+        """Run bounded Personalized PageRank over the local seed+neighbor subgraph."""
+        nodes = {s.func_id for s in unique_seeds} | candidate_ids
+        if not edges or not candidate_ids:
+            return {}
+        adj: dict[str, dict[str, float]] = {nid: {} for nid in nodes}
+        edge_count = 0
+        for edge in edges:
+            src = str(getattr(edge, "source", "") or "")
+            dst = str(getattr(edge, "target", "") or "")
+            if src == dst or src not in nodes or dst not in nodes:
+                continue
+            raw_etype = getattr(edge, "edge_type", None)
+            etype = str(getattr(raw_etype, "value", raw_etype) or "")
+            type_weight = _PPR_EDGE_WEIGHTS.get(etype)
+            if type_weight is None:
+                continue
+            raw_weight = getattr(edge, "weight", 1.0)
+            try:
+                parsed_weight = float(raw_weight)
+                edge_weight = max(0.05, parsed_weight) if math.isfinite(parsed_weight) else 1.0
+            except (TypeError, ValueError):
+                edge_weight = 1.0
+            weight = type_weight * edge_weight
+            adj[src][dst] = max(adj[src].get(dst, 0.0), weight)
+            adj[dst][src] = max(adj[dst].get(src, 0.0), weight)
+            edge_count += 1
+        if edge_count == 0:
+            return {}
+
+        seed_weights = {
+            s.func_id: max(0.1, float(s.relevance_score or 0.1)) for s in unique_seeds
+        }
+        total_seed = sum(seed_weights.values()) or 1.0
+        restart = {nid: seed_weights.get(nid, 0.0) / total_seed for nid in nodes}
+        scores = dict(restart)
+        deg = {nid: sum(nbrs.values()) for nid, nbrs in adj.items()}
+
+        for _ in range(_PPR_ITERATIONS):
+            dangling = sum(scores[nid] for nid in nodes if deg[nid] <= 0.0)
+            nxt = {
+                nid: (1.0 - _PPR_DAMPING) * restart[nid] + _PPR_DAMPING * dangling * restart[nid]
+                for nid in nodes
+            }
+            for src, nbrs in adj.items():
+                total_w = deg[src]
+                if total_w <= 0.0 or scores[src] <= 0.0:
+                    continue
+                share = _PPR_DAMPING * scores[src] / total_w
+                for dst, weight in nbrs.items():
+                    nxt[dst] += share * weight
+            scores = nxt
+        peak = max(scores.values(), default=0.0)
+        if peak <= 0.0:
+            return {}
+        return {
+            nid: scores[nid] / peak
+            for nid in candidate_ids
+            if scores.get(nid, 0.0) > 0.0
+        }
+
+    def _apply_ppr_scores(
+        self,
+        unique_seeds: list[SearchResult],
+        neighbor_by_id: dict[str, SearchResult],
+        seed_hit_counts: dict[str, int],
+    ) -> None:
+        """Refine neighbor scores via bounded PPR + multi-seed convergence when edges exist."""
+        if not neighbor_by_id:
+            return
+        subgraph_ids = [s.func_id for s in unique_seeds] + list(neighbor_by_id)
+        edges = self._fetch_subgraph_edges(subgraph_ids[:_PPR_MAX_SUBGRAPH_NODES])
+        ppr = self._compute_bounded_ppr(unique_seeds, set(neighbor_by_id), edges)
+        if not ppr:
+            return
+        for nid, result in neighbor_by_id.items():
+            ppr_norm = min(1.0, ppr.get(nid, 0.0))
+            convergence_bonus = min(0.25, 0.12 * max(0, seed_hit_counts.get(nid, 1) - 1))
+            blended = 0.25 + 0.55 * ppr_norm + convergence_bonus
+            result.relevance_score = round(min(0.95, max(0.25, blended)), 6)
+
     def graph_search(
         self,
         text: str,
@@ -216,15 +328,17 @@ class MultiPathRetriever:
         query_vector: Vector | None = None,
         max_hops: int = 1,
     ) -> list[SearchResult]:
-        """Incremental graph traversal search.
+        """Incremental graph traversal search with bounded PPR & bridge convergence.
 
         1. Spend part of ``top_k`` on at most three seed Functions.
         2. Divide the remaining budget across bounded neighbour reads of
-           at most *max_hops* hops (1 = the historical seed + one-hop
-           behaviour; 2 = bounded two-hop expansion under the same
-           budget), applying rank decay and multi-seed bridge convergence
-           boost across shared neighbors.
-        3. Filter to relation-type edges and prefill neighbor vector cache.
+           at most *max_hops* hops (1 = historical seed + one-hop; 2-3 =
+           bounded multi-hop expansion under the same budget).
+        3. Score neighbors with bounded Personalized PageRank over the local
+           induced subgraph (edge-type weighted and degree-normalized) plus
+           multi-seed bridge convergence bonus, degrading cleanly when a store
+           omits ``get_graph``.
+        4. Filter to relation-type edges and prefill neighbor vector cache.
 
         The *query_vector* parameter is retained for call-site
         compatibility; seeds get their own embedding in ``vector_cache``
@@ -264,6 +378,7 @@ class MultiPathRetriever:
 
         neighbor_by_id: dict[str, SearchResult] = {}
         neighbor_order: dict[str, int] = {}
+        seed_hit_counts: dict[str, int] = {}
         for index, seed in enumerate(unique_seeds):
             quota = per_seed + (1 if index < remainder else 0)
             if quota == 0:
@@ -276,12 +391,15 @@ class MultiPathRetriever:
                     continue
                 seed_seen.add(nid)
                 if nid in neighbor_by_id:
+                    seed_hit_counts[nid] = seed_hit_counts.get(nid, 1) + 1
                     boosted = min(0.95, neighbor_by_id[nid].relevance_score + 0.15)
                     neighbor_by_id[nid].relevance_score = round(boosted, 6)
                 else:
                     neighbor_by_id[nid] = self._neighbor_search_result(neighbor, pos)
                     neighbor_order[nid] = len(neighbor_order)
+                    seed_hit_counts[nid] = 1
 
+        self._apply_ppr_scores(unique_seeds, neighbor_by_id, seed_hit_counts)
         ordered_neighbors = sorted(
             neighbor_by_id.values(),
             key=lambda r: (-r.relevance_score, neighbor_order[r.func_id]),

@@ -514,6 +514,73 @@ class _LocalONNXEmbedder:
         return vectors
 
 
+class _FastEmbedEmbedder:
+    """Zero-PyTorch local ONNX dense embedder backed by ``fastembed``.
+
+    Uses fastembed's ``passage_embed`` / ``query_embed`` methods when exposed so
+    asymmetric dense models (e.g. BGE / E5) apply query prefixes cleanly on the
+    query leg without polluting document embeddings.
+    """
+
+    is_dense: ClassVar[bool] = True
+
+    def __init__(
+        self,
+        model_name: str,
+        dimension: int,
+        cache_dir: str | None = None,
+    ) -> None:
+        from fastembed import TextEmbedding  # type: ignore
+
+        self.model_name = model_name
+        self.dimension = dimension
+        kwargs: dict[str, object] = {"model_name": model_name}
+        if cache_dir:
+            kwargs["cache_dir"] = str(Path(cache_dir).expanduser())
+        self._model = TextEmbedding(**kwargs)
+
+    def _finalize(self, raw_vec) -> Vector:
+        values = [float(value) for value in list(raw_vec)]
+        if len(values) < self.dimension:
+            values.extend([0.0] * (self.dimension - len(values)))
+        elif len(values) > self.dimension:
+            values = values[: self.dimension]
+        norm = sum(value * value for value in values) ** 0.5
+        if norm > 0:
+            values = [value / norm for value in values]
+        return values
+
+    def _run_embed(
+        self, texts: list[str], *, is_query: bool, batch_size: int = 32
+    ) -> list[Vector]:
+        if not texts:
+            return []
+        method = (
+            getattr(self._model, "query_embed", None)
+            if is_query
+            else getattr(self._model, "passage_embed", None)
+        )
+        if not callable(method):
+            method = self._model.embed
+        try:
+            raw_iter = method(texts, batch_size=max(1, batch_size))
+        except TypeError:
+            raw_iter = method(texts)
+        return [self._finalize(vec) for vec in raw_iter]
+
+    def encode(self, text: str) -> Vector:
+        return self._run_embed([text], is_query=False, batch_size=1)[0]
+
+    def encode_query(self, text: str) -> Vector:
+        return self._run_embed([text], is_query=True, batch_size=1)[0]
+
+    def encode_batch(self, texts: list[str], batch_size: int = 32) -> list[Vector]:
+        return self._run_embed(texts, is_query=False, batch_size=batch_size)
+
+    def encode_query_batch(self, texts: list[str]) -> list[Vector]:
+        return self._run_embed(texts, is_query=True, batch_size=32)
+
+
 # ── Remote embedding service boundary ───────────────────────────────
 
 
@@ -623,13 +690,17 @@ class EmbeddingService:
     ----------
     model:
         Embedding model name. ``"default"`` uses local retrieval and local
-        embeddings, and auto-enables local ONNX only when
-        ``MEMPLEX_LOCAL_ONNX_MODEL`` points at an existing local model.
-        ``"tfidf"``, ``"offline"``, and ``"lite"`` force local TF-IDF
-        embeddings. Use ``"local-onnx"``, ``"local-onnx:<path>``, or
-        ``"onnx:<path>"`` for a local ONNX model. Use ``"minilm"``,
-        ``"bge-m3"``, ``"bge-small"``, a raw sentence-transformers model id, or
-        ``"hf:<model-id>"`` to opt into HuggingFace-backed embeddings.
+        embeddings, and auto-enables local ONNX when ``MEMPLEX_LOCAL_ONNX_MODEL``,
+        ``MEMPLEX_LOCAL_ONNX_DIR``, or ``~/.cache/memplex/onnx`` contains a local
+        ONNX model + ``tokenizer.json`` (opt out via ``MEMPLEX_LOCAL_ONNX_DISABLE=1``).
+        ``"tfidf"``, ``"offline"``, and ``"lite"`` force local lexical/TF-IDF
+        embeddings. Use ``"local-onnx"``, ``"local-onnx:<path>"``, or
+        ``"onnx:<path>"`` for explicit local ONNX (requires ``memplex[local-onnx]``).
+        Use ``"fastembed"`` or ``"fastembed:<model>"`` for the optional zero-PyTorch
+        ``fastembed`` backend (installed separately via ``pip install fastembed``;
+        fails closed when unavailable). Use ``"minilm"``, ``"bge-m3"``,
+        ``"bge-small"``, a raw sentence-transformers model id, or ``"hf:<model-id>"``
+        to opt into HuggingFace-backed embeddings.
     dimension:
         Embedding vector dimension.
     storage:
@@ -656,8 +727,11 @@ class EmbeddingService:
         "tfidf-v2",
     }
     _HF_PREFIX = "hf:"
+    _FASTEMBED_PREFIX = "fastembed:"
+    _FASTEMBED_DEFAULT_MODEL = "BAAI/bge-small-en-v1.5"
     _LOCAL_ONNX_MODELS: ClassVar[set[str]] = {"local-onnx", "onnx"}
     _LOCAL_ONNX_PREFIXES = ("local-onnx:", "onnx:")
+    _DEFAULT_LOCAL_ONNX_CACHE_DIR = Path("~/.cache/memplex/onnx")
     _MODEL_MAP: ClassVar[dict[str, str]] = {
         "minilm": "sentence-transformers/all-MiniLM-L6-v2",
         "bge-m3": "BAAI/bge-m3",
@@ -716,6 +790,8 @@ class EmbeddingService:
             return "sentence_transformers"
         if isinstance(self._embedder, _LocalONNXEmbedder):
             return "local_onnx"
+        if isinstance(self._embedder, _FastEmbedEmbedder):
+            return "fastembed"
         if isinstance(self._embedder, RemoteEmbedder):
             return "remote"
         if isinstance(self._embedder, _HashedLexicalEmbedder):
@@ -951,6 +1027,168 @@ class EmbeddingService:
 
     # ── Private ─────────────────────────────────────────────────────
 
+    @staticmethod
+    def _manifest_for_onnx_path(onnx_model_path: str) -> dict[str, object]:
+        from memplex.retrieval.onnx_bootstrap import read_onnx_manifest
+
+        parent = Path(onnx_model_path).expanduser().parent
+        manifest = read_onnx_manifest(parent)
+        return dict(manifest) if isinstance(manifest, dict) else {}
+
+    def _build_local_onnx_embedder(
+        self, onnx_model_path: str, dimension: int
+    ) -> _LocalONNXEmbedder:
+        manifest = self._manifest_for_onnx_path(onnx_model_path)
+        env_pooling = os.getenv("MEMPLEX_LOCAL_ONNX_POOLING", "").strip()
+        pooling = env_pooling or str(manifest.get("pooling") or "auto")
+        env_prefix = os.getenv("MEMPLEX_LOCAL_ONNX_QUERY_PREFIX")
+        query_prefix = (
+            env_prefix
+            if env_prefix is not None
+            else str(manifest.get("query_prefix") or "")
+        )
+        max_len_raw = os.getenv("MEMPLEX_LOCAL_ONNX_MAX_LENGTH", "").strip()
+        if max_len_raw:
+            max_length = self._local_onnx_max_length()
+        else:
+            raw_manifest_len = manifest.get("max_length")
+            max_length = (
+                int(raw_manifest_len)
+                if isinstance(raw_manifest_len, int)
+                and not isinstance(raw_manifest_len, bool)
+                and raw_manifest_len > 0
+                else 256
+            )
+        return _LocalONNXEmbedder(
+            model_path=onnx_model_path,
+            tokenizer_path=os.getenv("MEMPLEX_LOCAL_ONNX_TOKENIZER"),
+            max_length=max_length,
+            dimension=dimension,
+            pooling=pooling,
+            query_prefix=query_prefix,
+        )
+
+    @staticmethod
+    def _auto_dense_disabled() -> bool:
+        for env_name in ("MEMPLEX_LOCAL_ONNX_DISABLE", "MEMPLEX_AUTO_DENSE_DISABLE"):
+            if os.getenv(env_name, "").strip().lower() in {"1", "true", "yes"}:
+                return True
+        return False
+
+    def _try_auto_dense_default(
+        self, dimension: int, *, skip_onnx_bootstrap: bool = False
+    ):
+        """Try opt-in ONNX auto-bootstrap or pre-cached fastembed under model='default'."""
+        if self._auto_dense_disabled():
+            return None
+        from memplex.retrieval.onnx_bootstrap import (
+            DEFAULT_ONNX_PRESET,
+            _fastembed_cache_has_models,
+            bootstrap_local_onnx_model,
+        )
+
+        if not skip_onnx_bootstrap and os.getenv(
+            "MEMPLEX_EMBEDDING_AUTO_BOOTSTRAP", ""
+        ).strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }:
+            preset = os.getenv("MEMPLEX_LOCAL_ONNX_PRESET", "").strip() or DEFAULT_ONNX_PRESET
+            cache_dir = os.getenv("MEMPLEX_LOCAL_ONNX_DIR", "").strip() or str(
+                self._DEFAULT_LOCAL_ONNX_CACHE_DIR
+            )
+            try:
+                boot = bootstrap_local_onnx_model(preset=preset, cache_dir=cache_dir)
+                model_path = str(boot.get("model_path") or "")
+                if model_path:
+                    return self._build_local_onnx_embedder(model_path, dimension)
+            except Exception as exc:  # noqa: BLE001 - auto-bootstrap degrades fail-soft on default
+                logger.warning(
+                    "Auto-bootstrap of local ONNX dense model (%s) failed: %s. "
+                    "Falling back to hashed lexical embedder",
+                    preset,
+                    exc,
+                )
+
+        auto_fe = os.getenv("MEMPLEX_EMBEDDING_AUTO_FASTEMBED", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        fe_cache = os.getenv("MEMPLEX_FASTEMBED_CACHE_DIR", "").strip() or None
+        if auto_fe or _fastembed_cache_has_models(fe_cache):
+            raw_fe = os.getenv("MEMPLEX_FASTEMBED_MODEL", "").strip()
+            fe_model = (
+                self._MODEL_MAP.get(raw_fe.lower(), raw_fe)
+                if raw_fe
+                else self._FASTEMBED_DEFAULT_MODEL
+            )
+            try:
+                return _FastEmbedEmbedder(
+                    model_name=fe_model,
+                    dimension=dimension,
+                    cache_dir=fe_cache,
+                )
+            except Exception as exc:  # noqa: BLE001 - auto-discovered fastembed degrades fail-soft
+                logger.debug("Auto fastembed activation skipped: %s", exc)
+        return None
+
+    def _create_fastembed_embedder(self, model_key: str, model_lookup_key: str, dimension: int):
+        raw_fe = (
+            model_key[len(self._FASTEMBED_PREFIX) :].strip()
+            if model_lookup_key.startswith(self._FASTEMBED_PREFIX)
+            else os.getenv("MEMPLEX_FASTEMBED_MODEL", "").strip()
+        )
+        fe_model = (
+            self._MODEL_MAP.get(raw_fe.lower(), raw_fe)
+            if raw_fe
+            else self._FASTEMBED_DEFAULT_MODEL
+        )
+        fe_cache = os.getenv("MEMPLEX_FASTEMBED_CACHE_DIR", "").strip() or None
+        try:
+            return _FastEmbedEmbedder(
+                model_name=fe_model,
+                dimension=dimension,
+                cache_dir=fe_cache,
+            )
+        except ImportError as exc:
+            raise RuntimeError(
+                f"fastembed is required for embedding model {model_key!r} "
+                f"(resolved to {fe_model!r}) but is not installed; install "
+                f"fastembed or configure local-onnx / default."
+            ) from exc
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to load fastembed embedding model {fe_model!r} "
+                f"(requested {model_key!r}): {exc}"
+            ) from exc
+
+    def _create_remote_embedder(self, dimension: int) -> RemoteEmbedder:
+        if not self._remote_url:
+            raise ValueError(
+                "embedding.model='remote' requires embedding.remote_url "
+                "(or MEMPLEX_EMBEDDING_REMOTE_URL) pointing at an "
+                "OpenAI-compatible /embeddings endpoint."
+            )
+        if not self._remote_model:
+            raise ValueError(
+                "embedding.model='remote' requires embedding.remote_model "
+                "(the server-side model name)."
+            )
+        logger.debug(
+            "Using remote embedding service %s (model %s)",
+            self._remote_url,
+            self._remote_model,
+        )
+        return RemoteEmbedder(
+            base_url=self._remote_url,
+            model=self._remote_model,
+            dimension=dimension,
+            api_key=self._remote_api_key,
+            timeout=self._remote_timeout,
+        )
+
     def _create_embedder(self, model: str, dimension: int):
         """Create the appropriate embedder backend."""
         model_key = (model or "default").strip()
@@ -962,14 +1200,7 @@ class EmbeddingService:
         )
         if onnx_model_path:
             try:
-                return _LocalONNXEmbedder(
-                    model_path=onnx_model_path,
-                    tokenizer_path=os.getenv("MEMPLEX_LOCAL_ONNX_TOKENIZER"),
-                    max_length=self._local_onnx_max_length(),
-                    dimension=dimension,
-                    pooling=os.getenv("MEMPLEX_LOCAL_ONNX_POOLING", "auto"),
-                    query_prefix=os.getenv("MEMPLEX_LOCAL_ONNX_QUERY_PREFIX", ""),
-                )
+                return self._build_local_onnx_embedder(onnx_model_path, dimension)
             except Exception as exc:
                 if onnx_explicit:
                     raise RuntimeError(
@@ -978,10 +1209,16 @@ class EmbeddingService:
                     ) from exc
                 logger.warning(
                     "Failed to load local ONNX embedding model %s: %s. "
-                    "Falling back to hashed lexical embedder",
+                    "Checking remaining auto-dense backends before hashed lexical fallback",
                     onnx_model_path,
                     exc,
                 )
+                if model_lookup_key == "default":
+                    auto_dense = self._try_auto_dense_default(
+                        dimension, skip_onnx_bootstrap=True
+                    )
+                    if auto_dense is not None:
+                        return auto_dense
                 return _HashedLexicalEmbedder(dimension=dimension)
 
         if onnx_explicit:
@@ -995,39 +1232,28 @@ class EmbeddingService:
             logger.debug("Using legacy TF-IDF embedder for embedding model %s", model_key)
             return _SimpleTFIDFEmbedder(dimension=dimension)
 
+        if model_lookup_key == "default":
+            auto_dense = self._try_auto_dense_default(dimension)
+            if auto_dense is not None:
+                return auto_dense
+            logger.debug("Using hashed lexical embedder for embedding model %s", model_key)
+            return _HashedLexicalEmbedder(dimension=dimension)
+
         if model_lookup_key in self._OFFLINE_MODELS:
             logger.debug("Using hashed lexical embedder for embedding model %s", model_key)
             return _HashedLexicalEmbedder(dimension=dimension)
 
-        if model_lookup_key in {"remote", "http", "api"}:
-            if not self._remote_url:
-                raise ValueError(
-                    "embedding.model='remote' requires embedding.remote_url "
-                    "(or MEMPLEX_EMBEDDING_REMOTE_URL) pointing at an "
-                    "OpenAI-compatible /embeddings endpoint."
-                )
-            if not self._remote_model:
-                raise ValueError(
-                    "embedding.model='remote' requires embedding.remote_model "
-                    "(the server-side model name)."
-                )
-            logger.debug(
-                "Using remote embedding service %s (model %s)",
-                self._remote_url,
-                self._remote_model,
-            )
-            return RemoteEmbedder(
-                base_url=self._remote_url,
-                model=self._remote_model,
-                dimension=dimension,
-                api_key=self._remote_api_key,
-                timeout=self._remote_timeout,
-            )
+        if model_lookup_key == "fastembed" or model_lookup_key.startswith(self._FASTEMBED_PREFIX):
+            return self._create_fastembed_embedder(model_key, model_lookup_key, dimension)
 
-        if model_lookup_key.startswith(self._HF_PREFIX):
-            model_name = model_key[len(self._HF_PREFIX) :]
-        else:
-            model_name = self._MODEL_MAP.get(model_lookup_key, model_key)
+        if model_lookup_key in {"remote", "http", "api"}:
+            return self._create_remote_embedder(dimension)
+
+        model_name = (
+            model_key[len(self._HF_PREFIX) :]
+            if model_lookup_key.startswith(self._HF_PREFIX)
+            else self._MODEL_MAP.get(model_lookup_key, model_key)
+        )
 
         # An explicitly requested semantic model must not silently degrade
         # to TF-IDF: a benchmark or deployment labelled "minilm" would then
@@ -1052,14 +1278,10 @@ class EmbeddingService:
         directory = raw_dir.strip()
         if not directory:
             return ""
-        root = Path(directory).expanduser()
-        if not root.is_dir():
-            return ""
-        for filename in ("model_quantized.onnx", "model_int8.onnx", "model.onnx"):
-            candidate = root / filename
-            if candidate.is_file():
-                return str(candidate)
-        return ""
+        from memplex.retrieval.onnx_bootstrap import discover_onnx_model_file
+
+        found = discover_onnx_model_file(directory)
+        return str(found) if found is not None else ""
 
     @classmethod
     def _resolve_local_onnx_model_path(
@@ -1084,7 +1306,15 @@ class EmbeddingService:
             return env_model, True
 
         if model_lookup_key == "default":
-            return env_model, False
+            if env_model:
+                return env_model, False
+            if not cls._auto_dense_disabled():
+                cached_model = cls._discover_onnx_model_in_dir(
+                    str(cls._DEFAULT_LOCAL_ONNX_CACHE_DIR)
+                )
+                if cached_model and (Path(cached_model).parent / "tokenizer.json").is_file():
+                    return cached_model, False
+            return "", False
 
         return "", False
 

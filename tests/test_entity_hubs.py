@@ -172,3 +172,33 @@ def test_build_entity_hubs_supports_sql_style_store_without_private_dicts(monkey
     second = build_entity_hubs(store, _fake_llm)
     assert second.created == []
     assert second.skipped_existing == 2
+
+
+def test_write_text_sessions_group_distinctly_and_deterministic_hubs_materialize(
+    tmp_path, monkeypatch
+):
+    """Plain write_text captures share source='text' but carry distinct document IDs."""
+    from memplex.config import MemplexConfig
+    from memplex.service import MemplexService
+
+    cfg = MemplexConfig()
+    cfg.storage.backend = "lite"
+    cfg.storage.path = str(tmp_path / "hubs.json")
+    cfg.llm.query_enhancement = False
+    cfg.wiki.enabled = False
+    svc = MemplexService(config=cfg)
+    try:
+        svc.write_text("Met with Atlas Robotics about firmware calibration.", source_type="text")
+        svc.write_text("Ordered spare sensors for Atlas Robotics lab tests.", source_type="text")
+        svc.write_text("Reviewed Atlas Robotics deployment checklist.", source_type="text")
+        report = svc.build_entity_hubs(force=True, allow_deterministic=True)
+        assert report["enabled"] is True
+        assert report["sessions"] == 3
+        assert report["note"] == "deterministic"
+        assert len(report["created"]) >= 1
+        hub_names = [
+            f.name for f in svc.store.list_functions() if f.domain == "entity-hub"
+        ]
+        assert any("Atlas Robotics" in name for name in hub_names)
+    finally:
+        svc.stop()

@@ -35,16 +35,40 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
+
+from memplex.auth import LOCAL_DEVELOPMENT_SUBJECT_ID
 
 logger = logging.getLogger(__name__)
 
 _ENABLED_KEY = "MEMPLEX_ENTITY_HUBS"
+_MODE_KEY = "MEMPLEX_ENTITY_HUBS_MODE"
 _HUB_KEY = "entity_hub"
 _MAX_SESSIONS = 24
 _SESSION_CHAR_BUDGET = 1500
 _MAX_HUBS = 40
+
+_PROPER_PHRASE_RE = re.compile(
+    r"\b([A-Z][a-zA-Z0-9'-]{2,}(?:\s+[A-Z][a-zA-Z0-9'-]{1,}){0,2})\b"
+)
+_CJK_ANCHOR_RE = re.compile(r"[\u4e00-\u9fff]{2,6}")
+_HUB_STOP_ENTITIES = frozenset(
+    {
+        "user", "assistant", "system", "human", "agent", "session", "date",
+        "today", "yesterday", "tomorrow", "monday", "tuesday", "wednesday",
+        "thursday", "friday", "saturday", "sunday", "january", "february",
+        "march", "april", "may", "june", "july", "august", "september",
+        "october", "november", "december", "the", "this", "that", "there",
+        "here", "what", "when", "where", "which", "who", "how", "why",
+        "yes", "no", "okay", "sure", "thanks", "thank", "hello", "please",
+        "goal", "outcome", "step", "page", "statictext", "button", "link",
+    }
+)
+_CJK_STOP_ANCHORS = frozenset(
+    {"用户", "助手", "今天", "明天", "昨天", "我们", "你们", "他们", "这个", "那个", "什么", "怎么", "可以", "需要", "已经", "但是", "因为", "所以"}
+)
 
 _EXTRACT_PROMPT = (
     "List every recurring cross-session anchor in the sessions below: "
@@ -111,35 +135,134 @@ def parse_hub_lines(text: str) -> list[dict[str, Any]]:
     return parsed[:_MAX_HUBS]
 
 
+def _session_group_key(row_id: str, row: dict[str, Any]) -> str:
+    """Resolve the session bucket key for a paragraph row without collapsing plain writes."""
+    origin = row.get("origin_session")
+    if isinstance(origin, str) and origin.strip() and origin.strip() != LOCAL_DEVELOPMENT_SUBJECT_ID:
+        return f"session:{origin.strip()[:200]}"
+    provenance = row.get("provenance")
+    doc_id = (
+        provenance.get("source_document_id")
+        if isinstance(provenance, dict)
+        else None
+    ) or row.get("capture_document_id")
+    if isinstance(doc_id, str) and doc_id.strip():
+        return f"doc:{doc_id.strip()[:200]}"
+    source = str(row.get("source") or "").strip()[:200]
+    if source:
+        return f"source:{source}"
+    return f"row:{row_id}"
+
+
 def _sessions_from_paragraphs(
     paragraphs: dict[str, dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Group paragraph rows by source hint into ordered sessions."""
-    by_source: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    """Group paragraph rows by session/document/source into chronologically ordered sessions."""
+    by_group: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     for row_id, row in paragraphs.items():
         if not isinstance(row, dict):
             continue
         if row.get("premise_superseded"):
             continue
-        source = str(row.get("source") or "")[:200] or "default"
-        by_source.setdefault(source, []).append((row_id, row))
+        group_key = _session_group_key(row_id, row)
+        by_group.setdefault(group_key, []).append((row_id, row))
     sessions: list[dict[str, Any]] = []
-    for source in sorted(by_source):
-        pairs = sorted(
-            by_source[source], key=lambda p: str(p[1].get("created_at") or "")
-        )
+    for group_key, raw_pairs in by_group.items():
+        pairs = sorted(raw_pairs, key=lambda p: (str(p[1].get("created_at") or ""), p[0]))
         rows = [row for _, row in pairs]
-        date = str(rows[0].get("created_at") or "")[:10]
+        first_ts = str(rows[0].get("created_at") or "")
+        date = first_ts[:10]
         text = " | ".join(str(r.get("raw_text") or "") for r in rows)
         sessions.append(
             {
-                "source": source,
+                "source": group_key,
                 "date": date,
+                "sort_ts": first_ts,
                 "text": text[:_SESSION_CHAR_BUDGET],
                 "row_ids": [row_id for row_id, _ in pairs],
             }
         )
+    sessions.sort(key=lambda s: (s["sort_ts"], s["source"]))
     return sessions[:_MAX_SESSIONS]
+
+
+def _extract_session_anchors(text: str) -> dict[str, str]:
+    """Return ``{lower_key: display_label}`` candidate anchors in one session text."""
+    anchors: dict[str, str] = {}
+    for match in _PROPER_PHRASE_RE.finditer(text):
+        phrase = match.group(1).strip(" '-\t\n")
+        low = phrase.lower()
+        words = low.split()
+        if not phrase or low in _HUB_STOP_ENTITIES or all(w in _HUB_STOP_ENTITIES for w in words):
+            continue
+        if len(low) >= 3:
+            anchors.setdefault(low, phrase[:80])
+    for match in _CJK_ANCHOR_RE.finditer(text):
+        run = match.group(0)
+        if run not in _CJK_STOP_ANCHORS:
+            anchors.setdefault(run, run)
+    return anchors
+
+
+def _quote_for_anchor(text: str, label: str) -> str:
+    idx = text.lower().find(label.lower())
+    if idx < 0:
+        return text[:90].strip()
+    start = max(0, idx - 30)
+    end = min(len(text), idx + len(label) + 50)
+    return text[start:end].strip().replace("\n", " ")
+
+
+def extract_deterministic_hubs(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Zero-LLM fallback: identify recurring cross-session entities and themes."""
+    if len(sessions) < 2:
+        return []
+    display_by_key: dict[str, str] = {}
+    session_hits: dict[str, list[int]] = {}
+    for idx, sess in enumerate(sessions):
+        for key, label in _extract_session_anchors(str(sess.get("text") or "")).items():
+            display_by_key.setdefault(key, label)
+            session_hits.setdefault(key, []).append(idx)
+
+    max_common = max(2, int(len(sessions) * 0.85))
+    ranked: list[tuple[int, int, str, list[int]]] = []
+    for key, nums in session_hits.items():
+        if len(nums) < 2:
+            continue
+        if len(sessions) >= 5 and len(nums) > max_common:
+            continue
+        label = display_by_key[key]
+        ranked.append((len(nums), len(label), label, nums))
+    ranked.sort(key=lambda item: (-item[0], -item[1], item[2].lower()))
+
+    records: list[dict[str, Any]] = []
+    seen_labels: list[str] = []
+    for _count, _length, label, nums in ranked:
+        low = label.lower()
+        if any(low in prev and len(prev) > len(low) for prev in seen_labels):
+            continue
+        seen_labels.append(low)
+        quotes = [
+            f"'{_quote_for_anchor(str(sessions[n].get('text') or ''), label)}'"
+            for n in nums[:4]
+        ]
+        records.append(
+            {
+                "entity": label[:80],
+                "sessions": nums,
+                "evidence": " | ".join(quotes)[:400],
+            }
+        )
+        if len(records) >= _MAX_HUBS:
+            break
+    return records
+
+
+def _deterministic_mode_enabled(allow_deterministic: bool) -> bool:
+    if allow_deterministic:
+        return True
+    mode = os.environ.get(_MODE_KEY, "").strip().lower()
+    return mode in {"deterministic", "hybrid", "auto"}
 
 
 def _resolve_paragraphs(store: Any) -> dict[str, dict[str, Any]] | None:
@@ -169,14 +292,21 @@ def _hub_exists(store: Any, node_id: str) -> bool:
 
 
 def build_entity_hubs(
-    store: Any, complete_fn: Any, *, force: bool = False
+    store: Any,
+    complete_fn: Any = None,
+    *,
+    force: bool = False,
+    allow_deterministic: bool = False,
 ) -> HubReport:
     """Run one hub-building maintenance pass over *store*.
 
     *store* is any store exposing ``_paragraphs`` or ``list_paragraphs()``
-    plus an ``add`` upsert; *complete_fn* is an LLM callable taking a
-    prompt and returning text. Facades without a paragraph layer make
-    the pass a no-op (reported, never raised).
+    plus an ``add`` upsert; *complete_fn* is an optional LLM callable taking a
+    prompt and returning text. When *complete_fn* is omitted and
+    *allow_deterministic* (or ``MEMPLEX_ENTITY_HUBS_MODE=deterministic|hybrid``)
+    is enabled, cross-session anchors are extracted deterministically without
+    an external LLM. Facades without a paragraph layer make the pass a no-op
+    (reported, never raised).
     """
     if not force and os.environ.get(_ENABLED_KEY) != "1":
         return HubReport(note=f"{_ENABLED_KEY}=1 required (off by default)")
@@ -192,19 +322,26 @@ def build_entity_hubs(
             note="hubs need >= 2 sessions (source groups)",
         )
 
-    numbered = [
-        f"Session {i} [{s['date']}]: {s['text']}"
-        for i, s in enumerate(sessions)
-    ]
-    corpus = "\n".join(numbered)[:28000]
-    try:
-        text = complete_fn(_EXTRACT_PROMPT.format(corpus=corpus))
-    except Exception as exc:  # noqa: BLE001 - hubs are best-effort
-        logger.debug("entity-hub extraction failed: %s", exc)
-        return HubReport(enabled=True, sessions=len(sessions), note=f"extraction failed: {exc}")
+    if callable(complete_fn):
+        numbered = [
+            f"Session {i} [{s['date']}]: {s['text']}"
+            for i, s in enumerate(sessions)
+        ]
+        corpus = "\n".join(numbered)[:28000]
+        try:
+            text = complete_fn(_EXTRACT_PROMPT.format(corpus=corpus))
+        except Exception as exc:  # noqa: BLE001 - hubs are best-effort
+            logger.debug("entity-hub extraction failed: %s", exc)
+            return HubReport(enabled=True, sessions=len(sessions), note=f"extraction failed: {exc}")
+        records = parse_hub_lines(text or "")
+        note = ""
+    elif _deterministic_mode_enabled(allow_deterministic):
+        records = extract_deterministic_hubs(sessions)
+        note = "deterministic"
+    else:
+        return HubReport(enabled=True, sessions=len(sessions), note="no_llm")
 
-    records = parse_hub_lines(text or "")
-    report = HubReport(enabled=True, sessions=len(sessions), hubs=len(records))
+    report = HubReport(enabled=True, sessions=len(sessions), hubs=len(records), note=note)
 
     from memplex.models import FieldValue, Function, SourceType
 

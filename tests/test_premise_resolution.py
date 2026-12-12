@@ -705,3 +705,343 @@ def test_default_hashed_embedder_does_not_false_pair_and_sleep_time_unwraps_enha
         assert svc.store.get_fact("city-old").namespace.get("premise_superseded")
     finally:
         svc.stop()
+
+
+def test_write_time_state_slot_stamping_and_zero_overlap_live_recall(tmp_path):
+    """Write-time canonical state_slot pairs zero-overlap updates and recovers live state."""
+    from memplex.config import MemplexConfig
+    from memplex.service import MemplexService
+
+    cfg = MemplexConfig()
+    cfg.storage.backend = "lite"
+    cfg.storage.path = str(tmp_path / "slots.json")
+    cfg.llm.query_enhancement = False
+    svc = MemplexService(config=cfg)
+    svc.start()
+    try:
+        svc.write_text("I eat vegetarian at home.", source_type="text")
+        svc.write_text("Started including fish again after the nutritionist visit.", source_type="text")
+        svc.write_text("I train at Ironhaus on Elm Street.", source_type="text")
+        svc.write_text("First session at Riverside Fitness with the new membership.", source_type="text")
+
+        # Write-time state_slot disambiguates "eat vegetarian at home" -> personal:diet.
+        slots = {
+            f.namespace.get("state_slot")
+            for f in [*svc.store.list_functions(), *svc.store.list_facts()]
+        }
+        assert "personal:diet" in slots
+        assert "personal:fitness" in slots
+
+        superseded = resolve_premises(svc.store, lambda _prompt: "YES")
+        assert superseded == 2
+
+        diet_res = svc.query("What's my diet?", top_k=5, explain=True)
+        diet_text = "\n".join(r.summary for r in diet_res.results).lower()
+        assert "fish" in diet_text
+        assert "vegetarian" not in diet_text
+
+        gym_res = svc.query("Which gym do I go to?", top_k=5, explain=True)
+        gym_text = "\n".join(r.summary for r in gym_res.results).lower()
+        assert "riverside" in gym_text
+        assert "ironhaus" not in gym_text
+    finally:
+        svc.stop()
+
+
+def test_state_slot_zero_false_positives_on_tech_prose_and_preference_invalid_at(tmp_path):
+    """Hardened state_slot must never stamp tech prose and must skip invalidated Preferences & historical queries."""
+    from memplex.config import MemplexConfig
+    from memplex.models import Preference
+    from memplex.service import MemplexService
+    from memplex.temporal import extract_canonical_state_slot
+
+    technical_prose = (
+        "The server is running on port 8080.",
+        "The chart shows P99 latency dropped by 40%.",
+        "RLS policy enforces tenant isolation.",
+        "Database migration 0009 adds GIN indexes.",
+        "Update the cron schedule to run hourly.",
+        "Create a new workspace for the agent.",
+        "Model weights are quantized to int8.",
+        "Use a weekly planner for sprint tasks.",
+        "Normal distribution has mean zero.",
+        "Open two browser windows side by side.",
+        "Python is a dynamic programming language.",
+        "Read the markdown wiki docs carefully.",
+        "Error reporting service timed out.",
+    )
+    for sentence in technical_prose:
+        assert extract_canonical_state_slot(sentence) is None, f"false positive on: {sentence!r}"
+
+    cfg = MemplexConfig()
+    cfg.storage.backend = "lite"
+    cfg.storage.path = str(tmp_path / "slot_guards.json")
+    cfg.llm.query_enhancement = False
+    svc = MemplexService(config=cfg)
+    svc.start()
+    try:
+        # Superseded Fact (invalid_at) and superseded Preference must NOT be recalled
+        # by _maybe_state_slot_recall on a zero-lexical-overlap state query ("What's my diet?").
+        from memplex.models import Fact
+
+        svc.store.add_fact(
+            Fact(
+                id="fact-old-diet",
+                name="Past Meal Plan",
+                subject="user",
+                predicate="eats",
+                object_="strictly vegan",
+                invalid_at="2026-01-02T00:00:00Z",
+                namespace={"state_slot": "personal:diet"},
+            )
+        )
+        svc.store.add_preference(
+            Preference(
+                id="pref-old-diet",
+                name="Old Meal Habit",
+                aspect="food",
+                preference="strictly vegetarian at home",
+                namespace={"state_slot": "personal:diet", "premise_superseded": "true"},
+            )
+        )
+        svc.store.add_preference(
+            Preference(
+                id="pref-live-diet",
+                name="Current Meal Habit",
+                aspect="food",
+                preference="includes fish after nutritionist advice",
+                namespace={"state_slot": "personal:diet"},
+            )
+        )
+        res = svc.query("What's my diet?", top_k=5, explain=True)
+        ids = {r.func_id for r in res.results}
+        assert "pref-live-diet" in ids
+        assert "pref-old-diet" not in ids
+        assert "fact-old-diet" not in ids
+
+        # Explicit historical query skips live state-slot injection.
+        hist = svc.query("What was my diet previously?", top_k=5, explain=True)
+        stages = [s.get("stage") for s in (hist.explanation or {}).get("stages", [])]
+        assert "state_slot_recall" not in stages
+    finally:
+        svc.stop()
+
+
+def test_gap3_llm_slot_normalization_global_priority_and_slot_inheritance_closes_oov_tail(
+    tmp_path,
+):
+    """Gap 3B: In a pooled 25-scenario multi-memory store, batched LLM slot
+    normalization + global tier-4 priority queue pairs ALL 25/25 scenarios
+    (including zero-overlap OOV updates like Neovim->Zed and Salon Brunnen->Figaro),
+    and slot inheritance stamps the replaced slot onto the live replacement so
+    neutral slot queries directly recall the OOV live head."""
+    import json
+
+    from memplex.config import MemplexConfig
+    from memplex.service import MemplexService
+    from scripts.stale_memory_eval import SCENARIOS
+
+    cfg = MemplexConfig()
+    cfg.storage.backend = "lite"
+    cfg.storage.path = str(tmp_path / "pooled_b1")
+    cfg.llm.query_enhancement = False
+    svc = MemplexService(config=cfg)
+    svc.start()
+    try:
+        for _q, s1, _s2, _m1, _m2 in SCENARIOS:
+            svc.write_text(s1, source_type="text")
+        for _q, _s1, s2, _m1, _m2 in SCENARIOS:
+            svc.write_text(s2, source_type="text")
+
+        matched_scenarios: set[int] = set()
+        slot_calls = 0
+
+        def smart_llm(prompt: str) -> str:
+            nonlocal slot_calls
+            if "normalize personal/operational memory entries" in prompt:
+                slot_calls += 1
+                mapping: dict[str, str] = {}
+                for line in prompt.splitlines():
+                    if ": " not in line:
+                        continue
+                    idx_part, text_part = line.split(": ", 1)
+                    if not idx_part.strip().isdigit():
+                        continue
+                    low = text_part.lower()
+                    if "zed" in low:
+                        mapping[idx_part.strip()] = "personal:editor"
+                    elif "figaro" in low:
+                        mapping[idx_part.strip()] = "personal:haircut"
+                    elif "skoda" in low:
+                        mapping[idx_part.strip()] = "personal:vehicle"
+                    elif "jura" in low:
+                        mapping[idx_part.strip()] = "personal:coffee_machine"
+                    elif "notion" in low:
+                        mapping[idx_part.strip()] = "personal:notes"
+                return json.dumps(mapping)
+            low_p = prompt.lower()
+            for idx, (_q, _s1, _s2, m1, m2) in enumerate(SCENARIOS):
+                if m1.lower() in low_p and m2.lower() in low_p:
+                    matched_scenarios.add(idx)
+                    return "YES"
+            return "NO"
+
+        superseded = resolve_premises(
+            svc.store,
+            smart_llm,
+            max_pairs=80,
+            llm_slot_normalization=True,
+        )
+        assert slot_calls >= 1
+        assert superseded >= 25
+        assert matched_scenarios == set(range(25)), (
+            f"missed scenarios: {sorted(set(range(25)) - matched_scenarios)}"
+        )
+
+        # Slot inheritance: OOV replacement "Figaro" inherited personal:haircut
+        # and is directly recalled by the neutral haircut query without Salon Brunnen!
+        hair_res = svc.query("Where do I get my hair cut?", top_k=5, explain=False)
+        hair_text = "\n".join(r.summary for r in hair_res.results).lower()
+        assert "figaro" in hair_text
+        assert "brunnen" not in hair_text
+
+        editor_res = svc.query("Which editor do I use?", top_k=5, explain=False)
+        editor_text = "\n".join(r.summary for r in editor_res.results).lower()
+        assert "zed" in editor_text
+        assert "neovim" not in editor_text
+    finally:
+        svc.stop()
+
+
+def test_gap3_premise_resolution_reuses_cached_dense_store_vectors(tmp_path):
+    """Digest-verified cached dense vectors are reused without re-encoding,
+    while stale cache digests after mutation trigger fresh re-embedding."""
+    from hashlib import sha1
+
+    store = LiteMemoryStore(path=tmp_path / "cached_vecs.json")
+    f_old = Function(id="o1", name="Using DuckDuckGo daily", updated_at="2026-01-01T00:00:00+00:00")
+    f_new = Function(id="n1", name="Paying for Kagi search now", updated_at="2026-02-01T00:00:00+00:00")
+    store.add(f_old, None)
+    store.add(f_new, None)
+
+    embed_calls = 0
+
+    class _DenseStub:
+        is_dense = True
+        supports_stateless_query = True
+
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            nonlocal embed_calls
+            embed_calls += len(texts)
+            return [[1.0, 0.0] for _ in texts]
+
+    dense_stub = _DenseStub()
+    store._vector_index.set_embedder(dense_stub)
+    o1_hash = sha1(store._function_to_search_text(f_old).encode("utf-8")).hexdigest()
+    n1_hash = sha1(store._function_to_search_text(f_new).encode("utf-8")).hexdigest()
+    store._vector_index._cache["o1"] = (o1_hash, [0.99, 0.14])
+    store._vector_index._cache["n1"] = (n1_hash, [0.98, 0.19])
+
+    stamped = resolve_premises(store, lambda _p: "YES", embedder=dense_stub)
+    assert stamped == 1
+    assert embed_calls == 0, "matching cached dense vectors must be reused without re-embedding"
+
+    # Mutated node with stale cache digest must NOT reuse stale cached vector.
+    store2 = LiteMemoryStore(path=tmp_path / "stale_vecs.json")
+    f_stale_old = Function(id="so1", name="Edited old text", updated_at="2026-01-01T00:00:00+00:00")
+    f_stale_new = Function(id="sn1", name="Edited new text", updated_at="2026-02-01T00:00:00+00:00")
+    store2.add(f_stale_old, None)
+    store2.add(f_stale_new, None)
+    store2._vector_index.set_embedder(dense_stub)
+    store2._vector_index._cache["so1"] = ("outdated-digest", [0.0, 1.0])
+    store2._vector_index._cache["sn1"] = ("outdated-digest", [1.0, 0.0])
+
+    resolve_premises(store2, lambda _p: "NO", embedder=dense_stub)
+    assert embed_calls == 2, "stale cache digest must trigger fresh embedding"
+
+
+def test_gap3_premise_resolution_cross_batch_slots_and_tenant_isolation(tmp_path):
+    """Multi-batch LLM slot normalization propagates newly minted slots across batches,
+    persists newer's LLM slot even if older was unslotted, and never supersedes across tenants."""
+    from memplex.models import Fact
+    from memplex.premise_resolution import _normalize_unslotted_with_llm
+
+    # 1. Cross-batch slot propagation: batch 2 sees slot invented in batch 1.
+    nodes = [
+        Function(id=f"b_{i}", name=f"OOV item {i}", updated_at=f"2026-01-{i + 1:02d}T00:00:00+00:00")
+        for i in range(4)
+    ]
+    slots: dict[int, str | None] = {id(n): None for n in nodes}
+    seen_existing_blocks: list[str] = []
+
+    def batch_llm(prompt: str) -> str:
+        seen_existing_blocks.append(prompt)
+        if len(seen_existing_blocks) == 1:
+            return '{"0": "personal:gadget_brand"}'
+        return '{"0": "personal:gadget_brand"}' if "personal:gadget_brand" in prompt else "{}"
+
+    assigned = _normalize_unslotted_with_llm(nodes, slots, batch_llm, batch_size=2)
+    assert len(seen_existing_blocks) == 2
+    assert "personal:gadget_brand" in seen_existing_blocks[1]
+    assert assigned[id(nodes[0])] == "personal:gadget_brand"
+    assert assigned[id(nodes[2])] == "personal:gadget_brand"
+
+    # 2. Cross-tenant isolation: Tenant B must NEVER supersede Tenant A!
+    iso_store = LiteMemoryStore(path=tmp_path / "premise_iso.json")
+    iso_store.add_fact(
+        Fact(
+            id="fa",
+            name="Alice lives in Berlin",
+            subject="Alice",
+            predicate="lives_in",
+            object_="Berlin",
+            created_at="2026-01-01T10:00:00+00:00",
+            updated_at="2026-01-01T10:00:00+00:00",
+            tenant_id="tenant-a",
+        )
+    )
+    iso_store.add_fact(
+        Fact(
+            id="fb",
+            name="Bob lives in Tokyo",
+            subject="Bob",
+            predicate="lives_in",
+            object_="Tokyo",
+            created_at="2026-01-02T10:00:00+00:00",
+            updated_at="2026-01-02T10:00:00+00:00",
+            tenant_id="tenant-b",
+        )
+    )
+    assert resolve_premises(iso_store, lambda _p: "YES") == 0
+    assert not iso_store.get_fact("fa").namespace.get("premise_superseded")
+
+    # 3. Newer with LLM-assigned canonical slot persists state_slot even if older was unslotted.
+    slot_store = LiteMemoryStore(path=tmp_path / "slot_persist.json")
+    slot_store.add(
+        Function(
+            id="old_u",
+            name="Using AlphaEngine search",
+            updated_at="2026-01-01T00:00:00+00:00",
+        ),
+        None,
+    )
+    slot_store.add(
+        Function(
+            id="new_u",
+            name="Switched to BetaEngine search",
+            updated_at="2026-02-01T00:00:00+00:00",
+        ),
+        None,
+    )
+
+    def slot_and_yes(prompt: str) -> str:
+        if "Existing canonical slots" in prompt:
+            # Assign slot ONLY to newer (index 0); leave older (index 1) unslotted.
+            return '{"0": "personal:search_tool", "1": null}'
+        return "YES"
+
+    stamped = resolve_premises(slot_store, slot_and_yes, llm_slot_normalization=True)
+    assert stamped == 1
+    persisted_new = slot_store.get("new_u")
+    assert persisted_new is not None
+    assert persisted_new.namespace.get("state_slot") == "personal:search_tool"

@@ -64,6 +64,12 @@ vector = [
     "memplex[embedding]",
     "chromadb>=0.4.0,<2",
 ]
+# Zero-PyTorch local ONNX dense backend (``MEMPLEX_EMBEDDING_MODEL=local-onnx``
+# or auto-discovered ``~/.cache/memplex/onnx`` under ``model="default"``).
+# The optional ``fastembed`` backend (``MEMPLEX_EMBEDDING_MODEL=fastembed`` /
+# ``fastembed:<model>``) is installed separately via ``pip install fastembed``
+# and intentionally omitted from locked extras so Python 3.13 ``uv.lock``
+# resolution stays cross-platform.
 local-onnx = [
     "onnxruntime>=1.17.0,<2",
     "tokenizers>=0.15.0,<1",
@@ -261,12 +267,16 @@ files = [
     "memplex/processing/__init__.py",
     "memplex/processing/function_builder.py",
     "memplex/processing/graph_builder.py",
+    "memplex/processing/multimodal.py",
+    "memplex/processing/openie.py",
+    "memplex/processing/runbook_reflection.py",
     "memplex/processing/trajectory_extractor.py",
     "memplex/processing/merger/__init__.py",
     "memplex/processing/merger/confidence_calculator.py",
     "memplex/processing/merger/conflict_resolver.py",
     "memplex/retrieval/__init__.py",
     "memplex/retrieval/bm25.py",
+    "memplex/retrieval/onnx_bootstrap.py",
     "memplex/retrieval/session_evidence.py",
     "memplex/retrieval/trust_policy.py",
     # Remaining storage tree: feedback stores, the sync repositories, and the

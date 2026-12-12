@@ -618,6 +618,7 @@ from memplex.storage.migrations.catalogue_checks import (
     _is_edge_integrity_current_variant,
     _is_paragraph_sync_current_variant,
     _is_reliable_sync_current_variant,
+    _is_typed_lexical_current_variant,
     _legacy_base_columns,
     _legacy_vector_dimension,
     _managed_table_catalogue_matches,
@@ -707,7 +708,14 @@ def schema_fingerprint(
     )
     if core is None:
         return SchemaFingerprint("unknown", digest, "unknown")
-    layout, has_integrity_indexes, vector_dim, has_edge_integrity = core
+    (
+        layout,
+        has_integrity_indexes,
+        vector_dim,
+        has_edge_integrity,
+        has_typed_lexical,
+        has_functions_hnsw,
+    ) = core
     feedback = tables.get("feedback")
     capabilities = tables.get(_CAPABILITIES_TABLE)
     # The variant classification is feature-structured; the display name is
@@ -756,6 +764,10 @@ def schema_fingerprint(
         has_reliable_sync=has_reliable_sync,
         has_background_tasks=has_background_tasks,
         has_paragraph_sync=has_paragraph_sync and has_background_tasks,
+        has_typed_lexical=has_typed_lexical and has_paragraph_sync and has_background_tasks,
+        has_functions_hnsw=(
+            has_functions_hnsw and has_typed_lexical and has_paragraph_sync and has_background_tasks
+        ),
         vector_dim=vector_dim,
     )
     variant = features.display_name()
@@ -1285,6 +1297,7 @@ class PostgresMigrationRunner:
                 raise MigrationIntegrityError("vector capability has an unrecognised shape")
         if dimension <= _MAX_HNSW_VECTOR_DIM:
             for table_name, index_name in (
+                ("memplex_functions", "memplex_functions_embedding_hnsw_idx"),
                 ("memplex_facts", "memplex_facts_embedding_hnsw_idx"),
                 ("memplex_preferences", "memplex_preferences_embedding_hnsw_idx"),
             ):
@@ -1292,6 +1305,31 @@ class PostgresMigrationRunner:
                     f"CREATE INDEX IF NOT EXISTS {index_name} ON {table_name} "
                     f"USING hnsw (embedding {quoted_ext}.vector_cosine_ops)"
                 )
+        elif dimension <= 4000:
+            cur.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_extension AS ext
+                    JOIN pg_catalog.pg_type AS typ
+                      ON typ.typnamespace = ext.extnamespace
+                     AND typ.typname = 'halfvec'
+                    WHERE ext.extname = 'vector'
+                )
+                """
+            )
+            halfvec_row = cur.fetchone()
+            if halfvec_row and bool(halfvec_row[0]):
+                for table_name, index_name in (
+                    ("memplex_functions", "memplex_functions_embedding_halfvec_hnsw_idx"),
+                    ("memplex_facts", "memplex_facts_embedding_halfvec_hnsw_idx"),
+                    ("memplex_preferences", "memplex_preferences_embedding_halfvec_hnsw_idx"),
+                ):
+                    cur.execute(
+                        f"CREATE INDEX IF NOT EXISTS {index_name} ON {table_name} "
+                        f"USING hnsw ((embedding::{quoted_ext}.halfvec({dimension})) "
+                        f"{quoted_ext}.halfvec_cosine_ops)"
+                    )
 
     def verify_storage_readiness(
         self,

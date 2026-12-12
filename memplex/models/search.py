@@ -1,6 +1,6 @@
 """Search types: QueryScope, SearchResult, SearchFilters, QueryResult."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import Any
@@ -39,6 +39,9 @@ class SearchResult:
     # revalidate that reference alongside the passage before rendering it.
     report_date_reference: str | None = None
     source_reported_at: str | None = None
+    # Native multimodal screenshot/image artifact references resolved from the
+    # underlying memory node's namespace or inline trajectory annotations.
+    visual_refs: list[str] = field(default_factory=list)
 
 
 @dataclass

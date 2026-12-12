@@ -134,10 +134,68 @@ class SleepTimeAgent:
                 report["entity_hubs"] = self._build_entity_hubs()
             except Exception as exc:  # noqa: BLE001 - logged degradation path
                 logger.debug("sleep-time entity hubs failed: %s", exc)
+        if (
+            os.environ.get("MEMPLEX_OPENIE_GRAPH", "").strip().lower() in {"1", "true", "yes"}
+            or getattr(getattr(self._service, "_config", None), "graph", None) is not None
+            and bool(getattr(self._service._config.graph, "openie_enabled", False))
+        ):
+            try:
+                report["openie_graph"] = self._build_openie_graph()
+            except Exception as exc:  # noqa: BLE001 - logged degradation path
+                logger.debug("sleep-time openie graph failed: %s", exc)
+        if os.environ.get("MEMPLEX_RUNBOOK_REFLECTION", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }:
+            try:
+                report["runbook_reflection"] = self._reflect_trajectories()
+            except Exception as exc:  # noqa: BLE001 - logged degradation path
+                logger.debug("sleep-time runbook reflection failed: %s", exc)
+        try:
+            backfill_report = self._backfill_missing_embeddings()
+            if backfill_report is not None:
+                report["embeddings_backfilled"] = backfill_report
+        except Exception as exc:  # noqa: BLE001 - logged degradation path
+            logger.debug("sleep-time embedding backfill failed: %s", exc)
         self.last_report = report
         return report
 
-    def _build_entity_hubs(self) -> dict[str, Any]:
+    def _backfill_missing_embeddings(self) -> dict[str, int] | None:
+        from memplex.auth import local_development_context
+
+        store = self._service._store_for(local_development_context())
+        backfill = getattr(store, "backfill_missing_embeddings", None)
+        if not callable(backfill):
+            return None
+        return dict(backfill(limit=100))
+
+    def _build_openie_graph(self) -> dict[str, Any]:
+        from memplex.auth import local_development_context
+        from memplex.processing.openie import build_openie_graph
+
+        sync_complete = self._real_sync_complete()
+        store = self._service._store_for(local_development_context())
+        return build_openie_graph(
+            store,
+            sync_complete,
+            allow_deterministic=True,
+            persist_facts=True,
+        ).to_dict()
+
+    def _reflect_trajectories(self) -> dict[str, Any]:
+        from memplex.auth import local_development_context
+        from memplex.processing.runbook_reflection import reflect_trajectories
+
+        sync_complete = self._real_sync_complete()
+        store = self._service._store_for(local_development_context())
+        return reflect_trajectories(
+            store,
+            sync_complete,
+            allow_deterministic=True,
+        ).to_dict()
+
+    def _real_sync_complete(self) -> Callable[[str], str] | None:
         llm = getattr(self._service, "_llm", None)
         provider = getattr(llm, "llm", llm) if llm is not None else None
         providers = getattr(provider, "_providers", None)
@@ -146,13 +204,16 @@ class SleepTimeAgent:
             and all(isinstance(p, RuleBasedProvider) for p in providers)
         )
         complete_fn = None if is_rule_only else getattr(provider, "complete", None)
-        if not callable(complete_fn):
+        return self._wrap_sync_complete(complete_fn) if callable(complete_fn) else None
+
+    def _build_entity_hubs(self) -> dict[str, Any]:
+        from memplex.auth import local_development_context
+        from memplex.entity_hubs import _deterministic_mode_enabled, build_entity_hubs
+
+        sync_complete = self._real_sync_complete()
+        if sync_complete is None and not _deterministic_mode_enabled(False):
             return {"enabled": True, "hubs": 0, "created": [], "note": "no_llm"}
 
-        from memplex.auth import local_development_context
-        from memplex.entity_hubs import build_entity_hubs
-
-        sync_complete = self._wrap_sync_complete(complete_fn)
         store = self._service._store_for(local_development_context())
         return build_entity_hubs(store, sync_complete).to_dict()
 

@@ -35,17 +35,19 @@ _PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-os.environ.setdefault("MEMPLEX_STORAGE_BACKEND", "lite")
-os.environ.setdefault("MEMPLEX_LLM_QUERY_ENHANCEMENT", "false")
-os.environ.setdefault("MEMPLEX_EMBEDDING_MODEL", "bge-m3")
-os.environ.setdefault("MEMPLEX_EMBEDDING_DIMENSION", "1024")
-os.environ.setdefault("MEMPLEX_EMBEDDING_DEVICE", "mps")
-os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.0")
-
 import httpx
 
 from memplex.config import load_config
 from memplex.service import MemplexService
+
+
+def _apply_runtime_env_defaults() -> None:
+    os.environ.setdefault("MEMPLEX_STORAGE_BACKEND", "lite")
+    os.environ.setdefault("MEMPLEX_LLM_QUERY_ENHANCEMENT", "false")
+    os.environ.setdefault("MEMPLEX_EMBEDDING_MODEL", "bge-m3")
+    os.environ.setdefault("MEMPLEX_EMBEDDING_DIMENSION", "1024")
+    os.environ.setdefault("MEMPLEX_EMBEDDING_DEVICE", "mps")
+    os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.0")
 
 DATA_ROOT = _PROJECT_ROOT / ".memplex/benchmarks/data/longmemeval-v2"
 WEB_SCREENS = DATA_ROOT / "web_screens"
@@ -183,19 +185,51 @@ def score_answer(question: dict, answer: str) -> bool:
 
 
 def trajectory_to_texts(traj: dict) -> list[str]:
+    from memplex.processing.trajectory_extractor import (
+        distill_observation_chunks,
+        enrich_action_with_bids,
+    )
+
+    env = traj.get("environment", "")
+    outcome = traj.get("outcome", "")
     header = (
-        f"[trajectory {traj['id']} env={traj.get('environment', '')}] "
-        f"Goal: {traj.get('goal', '')} Outcome: {traj.get('outcome', '')}"
+        f"[trajectory {traj['id']} env={env}] "
+        f"Goal: {traj.get('goal', '')} Outcome: {outcome}"
     )
     texts = [header]
-    for state in traj.get("states", []):
+    a11y_cap = int(os.environ.get("LME2_A11Y_CAP", "6000"))
+    a11y_max_chunks = max(1, int(os.environ.get("LME2_A11Y_MAX_CHUNKS", "6")))
+    states = traj.get("states", [])
+    prev_a11y = ""
+    for idx, state in enumerate(states):
         url = state.get("url", "")
-        action = state.get("action") or ""
-        thought = state.get("thought") or ""
-        a11y = (state.get("accessibility_tree") or "")[:6000]
-        texts.append(
-            f"[{traj['id']} @ {url}] action={action} thought={thought} obs={a11y}"
+        raw_a11y = state.get("accessibility_tree") or ""
+        action = enrich_action_with_bids(
+            state.get("action") or "",
+            prev_a11y or raw_a11y,
+            fallback_obs=raw_a11y if prev_a11y else "",
         )
+        prev_a11y = raw_a11y
+        thought = state.get("thought") or ""
+        a11y_chunks = distill_observation_chunks(
+            raw_a11y, chunk_chars=a11y_cap, max_chunks=a11y_max_chunks
+        )
+        shot = state.get("screenshot") or ""
+        env_prefix = f"[trajectory {traj['id']} env={env}]"
+        if outcome and idx == len(states) - 1:
+            env_prefix += f" Outcome: {outcome}"
+        shot_part = f" screenshot={shot}" if shot else ""
+        for chunk_idx, a11y in enumerate(a11y_chunks):
+            if chunk_idx == 0:
+                texts.append(
+                    f"{env_prefix}\n[{traj['id']} @ {url}]{shot_part} "
+                    f"action={action} thought={thought} obs={a11y}"
+                )
+            else:
+                texts.append(
+                    f"{env_prefix}\n[{traj['id']} @ {url}]{shot_part} "
+                    f"action={action} obs={a11y}"
+                )
     return texts
 
 
@@ -336,13 +370,22 @@ def _retrieve_jobs(
             if qid in cached:
                 jobs.append(_job_from_cache(cached[qid]))
                 continue
+            from memplex.query_pipeline import QueryPipeline
+
             question = web_questions[qid]
             t0 = time.time()
             retrieved = svc.query(
-                question["question"], top_k=TOP_K, orchestrated=orchestrated, explain=False
+                question["question"],
+                top_k=TOP_K,
+                max_tokens=0,
+                orchestrated=orchestrated,
+                explain=False,
             )
             latency = time.time() - t0
-            context = "\n".join(f"- {r.summary[:1500]}" for r in retrieved.results[:TOP_K])
+            context = "\n".join(
+                f"- {QueryPipeline.excerpt_summary_for_query(r.summary, question['question'], max_chars=1500)}"
+                for r in retrieved.results[:TOP_K]
+            )
             images = _images_for_results(retrieved.results, trajs, max_images)
             row = {
                 "id": qid,
@@ -365,8 +408,14 @@ def _retrieve_jobs(
 
 def _images_for_results(results, trajs: dict, max_images: int) -> list[tuple[str, str]]:
     images: list[tuple[str, str]] = []
+    seen_fields: set[str] = set()
     for r in results[:TOP_K]:
-        for field in screenshot_fields_for_summary(r.summary, trajs):
+        native_refs = list(getattr(r, "visual_refs", None) or ())
+        candidates = [*native_refs, *screenshot_fields_for_summary(r.summary, trajs)]
+        for field in candidates:
+            if field in seen_fields:
+                continue
+            seen_fields.add(field)
             packed = load_image_b64(field)
             if packed is not None:
                 images.append(packed)
@@ -376,6 +425,7 @@ def _images_for_results(results, trajs: dict, max_images: int) -> list[tuple[str
 
 
 def main() -> int:
+    _apply_runtime_env_defaults()
     parser = argparse.ArgumentParser()
     parser.add_argument("--probe", action="store_true", help="10+10 quick calibration")
     parser.add_argument("--n-vn", type=int, default=40)

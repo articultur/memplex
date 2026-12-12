@@ -30,8 +30,11 @@ from memplex.authorization import _RawParagraphView
 from memplex.factual_lineage import source_is_current
 from memplex.intent import is_counting_query
 from memplex.llm.injection_guard import drop_injection_suspected
-from memplex.models import Fact, Preference, QueryResult, QueryScope, SearchResult
-from memplex.processing.trajectory_extractor import is_trajectory_text
+from memplex.models import Fact, Preference, QueryResult, QueryScope, SearchResult, SourceType
+from memplex.processing.trajectory_extractor import (
+    is_trajectory_continuation_chunk,
+    is_trajectory_text,
+)
 from memplex.query_explainer import build_query_explanation
 from memplex.retrieval.bm25 import _filter_query_terms, _tokenize_search_text
 from memplex.retrieval.multi_path import MultiPathRetriever, paragraph_matches_namespace
@@ -42,6 +45,7 @@ from memplex.retrieval.session_evidence import (
     session_coverage,
     verified_report_date,
 )
+from memplex.temporal import extract_canonical_state_slot, is_valid_at, query_state_slots
 
 if TYPE_CHECKING:
     from memplex.auth import AuthorizationContext
@@ -244,6 +248,17 @@ class QueryPipeline:
         results = self._apply_post_merge_filters(
             retriever, results, context, namespace_filter, owner, trace
         )
+        results = self._maybe_state_slot_recall(
+            text=text,
+            retriever=retriever,
+            results=results,
+            query_vector=query_vector,
+            candidate_budget=candidate_budget,
+            context=context,
+            namespace_filter=namespace_filter,
+            owner=owner,
+            trace=trace,
+        )
         if not sub_queries and adaptive_expander is not None:
             results = self._maybe_adaptive_fanout(
                 text=text,
@@ -264,6 +279,7 @@ class QueryPipeline:
         results = self._select_session_evidence(subject, results, session_hits, eligible, context)
         results = _diversify_trajectory_procedures(results)
         results = results[:top_k]
+        self._attach_visual_refs(store, results)
         if trace is not None:
             trace["stages"].append({"stage": "top_k", "limit": top_k, "after": len(results)})
 
@@ -294,6 +310,50 @@ class QueryPipeline:
             explanation=build_query_explanation(trace),
         )
 
+    @staticmethod
+    def _attach_visual_refs(store: Any, results: list[SearchResult]) -> None:
+        """Populate ``result.visual_refs`` from stored node namespaces and inline cues."""
+        if not results:
+            return
+        from memplex.processing.multimodal import (
+            parse_namespace_screenshot_refs,
+            parse_screenshot_refs_from_text,
+        )
+
+        ids = list(dict.fromkeys(r.func_id for r in results if r.func_id))
+        loaded_nodes: dict[str, Any] = {}
+        get_many = getattr(store, "get_many", None)
+        if callable(get_many) and ids:
+            try:
+                raw = get_many(ids)
+                if isinstance(raw, dict):
+                    loaded_nodes = raw
+                elif isinstance(raw, (list, tuple)):
+                    loaded_nodes = {
+                        str(getattr(n, "id", "")): n for n in raw if getattr(n, "id", None)
+                    }
+            except Exception:  # noqa: BLE001 - best-effort visual ref enrichment
+                loaded_nodes = {}
+        for hit in results:
+            refs: list[str] = list(hit.visual_refs or ())
+            node = loaded_nodes.get(hit.func_id)
+            if node is None and hit.func_id:
+                for lookup_name in ("get", "get_fact", "get_preference"):
+                    lookup_fn = getattr(store, lookup_name, None)
+                    if not callable(lookup_fn):
+                        continue
+                    try:
+                        node = lookup_fn(hit.func_id)
+                    except Exception:  # noqa: BLE001 - best-effort lookup
+                        node = None
+                    if node is not None:
+                        break
+            if node is not None:
+                refs.extend(parse_namespace_screenshot_refs(getattr(node, "namespace", None)))
+            refs.extend(parse_screenshot_refs_from_text(hit.summary or ""))
+            if refs:
+                hit.visual_refs = list(dict.fromkeys(refs))[:8]
+
     def _init_query_trace(
         self,
         text: str,
@@ -320,6 +380,133 @@ class QueryPipeline:
             },
             "stages": [],
         }
+
+    @staticmethod
+    def _node_to_slot_search_result(node: Any) -> SearchResult | None:
+        node_id = str(getattr(node, "id", "") or "")
+        if not node_id:
+            return None
+        if isinstance(node, Fact):
+            summary = " ".join(p for p in (node.subject, node.predicate, node.object_) if p) or (node.name or "")
+        elif isinstance(node, Preference):
+            summary = node.preference or node.name or ""
+        else:
+            parts = [str(getattr(node, "name", "") or "")]
+            for field in ("trigger", "action"):
+                for fv in getattr(node, field, None) or ():
+                    if getattr(fv, "status", "active") == "active" and getattr(fv, "desc", ""):
+                        desc = str(fv.desc)
+                        if desc not in parts:
+                            parts.append(desc)
+            summary = " ".join(p for p in parts if p)
+        if not summary:
+            return None
+        return SearchResult(
+            func_id=node_id,
+            name=str(getattr(node, "name", "") or summary[:50]),
+            domain=str(getattr(node, "domain", "") or ""),
+            relevance_score=0.65,
+            summary=summary,
+            source_type=getattr(node, "source_type", SourceType.WIKI),
+            trust_tier=int(getattr(node, "trust_tier", 3) or 3),
+            created_at=getattr(node, "created_at", None),
+            updated_at=getattr(node, "updated_at", None),
+            origin=str(getattr(node, "origin_session", "") or ""),
+        )
+
+    _HISTORICAL_STATE_QUERY_RE = re.compile(
+        r"\b(?:before|previously|previous|used\s+to|earlier|former|prior|originally)\b",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _is_live_slot_node(node: Any) -> bool:
+        ns = getattr(node, "namespace", None)
+        if isinstance(ns, dict) and ns.get("premise_superseded"):
+            return False
+        if getattr(node, "invalid_at", None) or getattr(node, "superseded_by", None):
+            return False
+        return not (isinstance(node, Fact) and not is_valid_at(node))
+
+    def _collect_slot_hits(
+        self, slots: set[str], existing_ids: set[str]
+    ) -> list[SearchResult]:
+        slot_hits: list[SearchResult] = []
+        for lister_name in ("list_functions", "list_facts", "list_preferences"):
+            lister = getattr(self._store, lister_name, None)
+            if not callable(lister):
+                continue
+            try:
+                nodes = list(lister(limit=1000))
+            except TypeError:
+                try:
+                    nodes = list(lister())
+                except Exception as exc:  # noqa: BLE001 - best-effort slot fallback
+                    logger.debug("state-slot fallback %s failed: %s", lister_name, exc)
+                    continue
+            except Exception as exc:  # noqa: BLE001 - best-effort slot fallback
+                logger.debug("state-slot fallback %s failed: %s", lister_name, exc)
+                continue
+            for node in nodes:
+                nid = str(getattr(node, "id", "") or "")
+                if not nid or nid in existing_ids or not self._is_live_slot_node(node):
+                    continue
+                ns = getattr(node, "namespace", None)
+                node_slot = ns.get("state_slot") if isinstance(ns, dict) else None
+                if not node_slot:
+                    sr_preview = self._node_to_slot_search_result(node)
+                    if sr_preview is not None:
+                        node_slot = extract_canonical_state_slot(sr_preview.summary)
+                if node_slot not in slots:
+                    continue
+                sr = self._node_to_slot_search_result(node)
+                if sr is not None:
+                    slot_hits.append(sr)
+                    existing_ids.add(nid)
+        slot_hits.sort(
+            key=lambda r: str(r.updated_at or r.created_at or ""),
+            reverse=True,
+        )
+        return slot_hits
+
+    def _maybe_state_slot_recall(
+        self,
+        *,
+        text: str,
+        retriever: MultiPathRetriever,
+        results: list[SearchResult],
+        query_vector: Vector | None,
+        candidate_budget: int,
+        context: AuthorizationContext,
+        namespace_filter: dict[str, str | None] | list[dict[str, str | None]] | None,
+        owner: str | None,
+        trace: dict[str, Any] | None,
+    ) -> list[SearchResult]:
+        """Recover live canonical-slot nodes on zero/low-overlap state queries."""
+        if candidate_budget <= 0 or self._HISTORICAL_STATE_QUERY_RE.search(text):
+            return results
+        if results and self._first_pass_confidence(text, results, query_vector) >= 0.25:
+            return results
+        slots = set(query_state_slots(text))
+        if not slots:
+            return results
+        slot_hits = self._collect_slot_hits(slots, {r.func_id for r in results})
+        if not slot_hits:
+            return results
+        authorized = self._apply_post_merge_filters(
+            retriever, slot_hits, context, namespace_filter, owner, None
+        )
+        if not authorized:
+            return results
+        if trace is not None:
+            trace["stages"].append(
+                {
+                    "stage": "state_slot_recall",
+                    "slots": sorted(slots),
+                    "candidates": len(authorized),
+                }
+            )
+        return results + authorized
 
     def _apply_post_merge_filters(
         self,
@@ -456,10 +643,18 @@ class QueryPipeline:
 
     def _eligible_session_row(self, row: dict, *, context: AuthorizationContext, namespace_filter: Any) -> bool:
         node = _RawParagraphView(row)
+        raw_text = str(row.get("raw_text") or "")
+        provenance = row.get("provenance")
+        is_traj = (
+            bool(row.get("is_trajectory"))
+            or (isinstance(provenance, dict) and provenance.get("source_kind") == "trajectory")
+            or is_trajectory_text(raw_text)
+            or is_trajectory_continuation_chunk(raw_text)
+        )
         if (not self._auth.is_node_visible(node, context) or self._injection_risks.contains(node.id)
                 or not source_is_current(node) or row.get("premise_superseded")
                 or row.get("consolidated_into") or node.trust_tier < 3
-                or is_trajectory_text(str(row.get("raw_text") or ""))):
+                or is_traj):
             return False
         filters = [namespace_filter] if isinstance(namespace_filter, dict) else namespace_filter
         return not filters or paragraph_matches_namespace(row, filters)
@@ -703,7 +898,7 @@ class QueryPipeline:
             hops = self._config.retrieval.graph_max_hops
             if hops != 1:
                 graph_search = partial(
-                    retriever.graph_search, max_hops=max(1, min(2, int(hops)))
+                    retriever.graph_search, max_hops=max(1, min(3, int(hops)))
                 )
             searches.append(("graph", graph_search, (query_vector,)))
 
@@ -857,26 +1052,116 @@ class QueryPipeline:
         return results, (time.perf_counter() - started) * 1000.0
 
     @staticmethod
+    def _collect_window_hits(
+        low_summary: str,
+        terms: list[str],
+        start: int,
+        end: int,
+        *,
+        low_head: str,
+        low_tail: str = "",
+        require_exclusive: bool = False,
+    ) -> list[tuple[int, float, str]]:
+        hits: list[tuple[int, float, str]] = []
+        for term in dict.fromkeys(terms):
+            in_kept = term in low_head or (bool(low_tail) and term in low_tail)
+            if require_exclusive and in_kept:
+                continue
+            weight = 0.4 if in_kept else 1.5
+            pos = low_summary.find(term, start, end)
+            count = 0
+            while pos != -1 and count < 24:
+                hits.append((pos, weight, term))
+                count += 1
+                pos = low_summary.find(term, pos + len(term), end)
+        hits.sort()
+        return hits
+
+    @staticmethod
+    def _best_cluster_start(
+        hits: list[tuple[int, float, str]], window_len: int
+    ) -> int | None:
+        best_score = 0.0
+        best_pos: int | None = None
+        span = max(80, window_len)
+        for idx, (p0, _, _) in enumerate(hits):
+            seen: set[str] = set()
+            score = 0.0
+            for pj, wj, tj in hits[idx:]:
+                if pj - p0 > span:
+                    break
+                if tj not in seen:
+                    seen.add(tj)
+                    score += wj
+            if score > best_score:
+                best_score = score
+                best_pos = p0
+        return best_pos
+
+    @staticmethod
     def _find_middle_anchor(
         summary: str, query: str, head_limit: int, tail_start: int
     ) -> int | None:
-        """Locate the first query content token that appears only in the excised middle."""
+        """Locate the densest cluster of query tokens appearing only in the excised middle."""
         if not query or tail_start <= head_limit:
             return None
         terms = [t for t in _filter_query_terms(_tokenize_search_text(query)) if len(t) >= 3]
         if not terms:
             return None
         low_summary = summary.lower()
-        low_head = low_summary[:head_limit]
-        low_tail = low_summary[tail_start:]
-        best_pos: int | None = None
-        for term in dict.fromkeys(terms):
-            if term in low_head or term in low_tail:
-                continue
-            pos = low_summary.find(term, head_limit, tail_start)
-            if pos != -1 and (best_pos is None or pos < best_pos):
-                best_pos = pos
-        return best_pos
+        hits = QueryPipeline._collect_window_hits(
+            low_summary,
+            terms,
+            head_limit,
+            tail_start,
+            low_head=low_summary[:head_limit],
+            low_tail=low_summary[tail_start:],
+            require_exclusive=True,
+        )
+        return QueryPipeline._best_cluster_start(hits, window_len=400)
+
+    @staticmethod
+    def excerpt_summary_for_query(
+        summary: str, query: str, max_chars: int = 1500
+    ) -> str:
+        """Extract a bounded, query-anchored excerpt from a long summary.
+
+        Preserves the opening header/context prefix plus the highest-density
+        query-matching window beyond the prefix (falling back to the leading
+        *max_chars* rather than low-priority trailing navigation chrome).
+        """
+        if max_chars <= 0:
+            return ""
+        if len(summary) <= max_chars:
+            return summary
+        if not query or max_chars < 60:
+            return summary[:max_chars]
+        terms = [t for t in _filter_query_terms(_tokenize_search_text(query)) if len(t) >= 3]
+        if not terms:
+            return summary[:max_chars]
+        marker = "\n...\n"
+        head_len = min(650, max_chars // 2)
+        rem = max_chars - head_len - len(marker)
+        if rem < 80:
+            return summary[:max_chars]
+        low_summary = summary.lower()
+        hits = QueryPipeline._collect_window_hits(
+            low_summary,
+            terms,
+            head_len,
+            len(summary),
+            low_head=low_summary[:head_len],
+            require_exclusive=False,
+        )
+        best_pos = QueryPipeline._best_cluster_start(hits, window_len=max(120, rem - 80))
+        if best_pos is None:
+            return summary[:max_chars]
+        win_start = max(head_len, best_pos - 120)
+        win_end = min(len(summary), win_start + rem)
+        win_start = max(head_len, win_end - rem)
+        if win_start <= head_len:
+            return summary[:max_chars]
+        return summary[:head_len] + marker + summary[win_start:win_end]
 
     @staticmethod
     def _truncate_summary_to_budget(

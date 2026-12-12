@@ -1216,15 +1216,26 @@ def run_doctor(
         )
 
     policy = service.policy(agent=agent)
+    embedder = getattr(service, "_embedding_service", None)
+    embedding_backend = getattr(embedder, "backend_kind", "unknown") if embedder is not None else "none"
+    dense_active = bool(getattr(embedder, "is_dense", False)) if embedder is not None else False
+    boundary_details: dict[str, Any] = {
+        "embedding_model": policy["embedding"]["model"],
+        "embedding_backend": embedding_backend,
+        "dense_active": dense_active,
+        "remote_default": policy["embedding"]["remote_default"],
+        "boundary": "Remote embeddings are optional and never required by doctor.",
+    }
+    if not dense_active:
+        boundary_details["dense_setup_hint"] = (
+            'Run `pip install "memplex[local-onnx]" && memplex embedding setup` '
+            "for zero-PyTorch local dense semantic retrieval."
+        )
     checks.append(
         {
             "name": "offline_first_boundary",
             "status": "pass",
-            "details": {
-                "embedding_model": policy["embedding"]["model"],
-                "remote_default": policy["embedding"]["remote_default"],
-                "boundary": "Remote embeddings are optional and never required by doctor.",
-            },
+            "details": boundary_details,
         }
     )
 

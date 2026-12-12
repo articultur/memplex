@@ -28,6 +28,7 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 from urllib.parse import urlsplit
 
 from memplex.models import Fact, FieldValue, Function, SourceDocument
@@ -81,6 +82,39 @@ _FIELD_OBS_RE = re.compile(
 )
 _FIELD_ACTION_KEY_RE = re.compile(r"(?:^|(?<=\s))action[ \t]*[:=]", re.IGNORECASE)
 _FIELD_THOUGHT_KEY_RE = re.compile(r"(?:^|(?<=\s))thought[ \t]*[:=]", re.IGNORECASE)
+_SCREENSHOT_FIELD_RE = re.compile(
+    r"(?:^|(?<=[\s\[|]))(?:screenshot|screen_path|image)\s*[:=]\s*([^\s\]|,;\"']{2,260})",
+    re.IGNORECASE,
+)
+_VISUAL_CUE_FIELD_RE = re.compile(
+    r"(?:^|(?<=\s))(?:visual_cue|visual|ocr|screen_caption|screen_summary)\s*[:=]\s*([^\n|]{3,400})",
+    re.IGNORECASE,
+)
+_BID_DEF_RE = re.compile(
+    r"^\s*\[(?P<bid>[A-Za-z0-9_-]{1,24})\]\s+(?P<rest>.+)$"
+)
+_ACTION_BID_CALL_RE = re.compile(
+    r"\b(?P<verb>click|dblclick|hover|focus|fill|type|press|select_option|check|uncheck|clear|scroll)"
+    r"\(\s*['\"](?P<bid>[A-Za-z0-9_-]{1,24})['\"]",
+    re.IGNORECASE,
+)
+_FAILURE_OUTCOME_RE = re.compile(
+    r"\b(?:fail(?:ed|ure)?|error|crash(?:ed)?|timeout|timed\s+out|abort(?:ed)?|incomplete|unsuccessful)\b",
+    re.IGNORECASE,
+)
+_RETRY_BACKTRACK_ACTION_RE = re.compile(
+    r"\b(?:go_back|back|reload|refresh)\s*\(",
+    re.IGNORECASE,
+)
+_INFEASIBLE_ACTION_RE = re.compile(
+    r"\breport_infeasible\s*\(",
+    re.IGNORECASE,
+)
+_RETRY_THOUGHT_RE = re.compile(
+    r"\b(?:failed\s+earlier|did\s+not\s+work|didn't\s+work|try(?:ing)?\s+(?:again|another|instead)|"
+    r"wrong\s+(?:page|button|field|menu|option)|went\s+back|backtrack|instead\s+of)\b",
+    re.IGNORECASE,
+)
 
 # ── A11y / DOM distillation patterns ──────────────────────────────────
 
@@ -160,6 +194,30 @@ _ROOT_WEB_AREA_RE = re.compile(r"^RootWebArea\s+['\"](?P<title>.+?)['\"]", re.IG
 _GENERIC_SHELL_ROOT_TITLE = "classic | unified navigation app | servicenow"
 _STATIC_TEXT_RE = re.compile(r"^StaticText\s+(['\"])(?P<text>.*)\1\s*$", re.IGNORECASE)
 _FIRST_QUOTED_LABEL_RE = re.compile(r"^[A-Za-z]+\s+(['\"])(?P<label>[^'\"]+)\1")
+_TABLE_BODY_LINE_RE = re.compile(
+    r"^(?:gridcell\b|row\b|cell\b|button\s+['\"](?:Preview|Open)\s+record:|"
+    r"link\s+['\"]Open\s+record:|checkbox\s+['\"]Select\s+record\b)",
+    re.IGNORECASE,
+)
+_INTERACTIVE_OVERLAY_RE = re.compile(
+    r"^(?:menu\b|menuitem(?:checkbox|radio)?\b|dialog\b|alertdialog\b|listbox\b|"
+    r"option\b|alert\b|status\b|note\b|"
+    r"(?:checkbox|radio|switch)\s+['\"][^'\"]+['\"].*checked=|"
+    r"combobox\s+['\"][^'\"]+['\"].*(?:value=|expanded=True))",
+    re.IGNORECASE,
+)
+_A11Y_CONTINUATION_LINE_RE = re.compile(
+    rf"^(?:\[\w+\]\s+)?(?:{_A11Y_ROLES_PATTERN})(?:\s+['\"]|\s*,|\s*$)",
+    re.IGNORECASE,
+)
+_A11Y_BID_LINE_RE = re.compile(
+    rf"^\s*\[\w+\]\s+(?:{_A11Y_ROLES_PATTERN})\b",
+    re.IGNORECASE,
+)
+_DISTILLED_A11Y_PIPE_RE = re.compile(
+    r"(?:^|\|\s*)(?:button|link|gridcell|combobox|menuitem|checkbox|heading|textbox|searchbox|option|dialog)\s+['\"]",
+    re.IGNORECASE,
+)
 
 # ── Error / Gotcha patterns ───────────────────────────────────────────
 
@@ -189,6 +247,22 @@ _NOISE_ERROR_LINE_RE = re.compile(
 )
 
 # ── Dynamic environment state patterns ────────────────────────────────
+
+_MULTI_SPACE_RE = re.compile(r"\s+")
+_SEG_SPLIT_RE = re.compile(r"[|\n]+")
+_SEG_ROLE_PREFIX_RE = re.compile(
+    r'^(?:\[\d+\]\s*)?(?:StaticText|alert|status|heading|text)\s*["\']?(.*?)["\']?$',
+    re.IGNORECASE,
+)
+_TRAILING_SENTENCE_RE = re.compile(r"\.\s+.*$")
+_OUTCOME_TAIL_RE = re.compile(r"\bOutcome:\s*\S+\s*$", re.IGNORECASE)
+_ENV_TRANSITION_HINT_RE = re.compile(
+    r"\b(?:migrated|changed|updated|switched|renamed|moved|replaced|upgraded|set|now|has)\b",
+    re.IGNORECASE,
+)
+_ENV_ZH_TRANSITION_HINT_RE = re.compile(
+    r"迁移到|改为|换成|更新为|升级到|重命名为|现为|已废弃|已禁用|已启用"
+)
 
 _ENV_TRANSITION_RE = re.compile(
     r"(?P<subject>[A-Za-z0-9_./:-]+(?:[ \t]+[A-Za-z0-9_./:-]+){0,2})[ \t]+"
@@ -400,6 +474,8 @@ class TrajectorySlice:
     thought: str
     observation: str
     raw_text: str
+    screenshot: str = ""
+    visual_cues: tuple[str, ...] = ()
 
 
 @dataclass
@@ -441,11 +517,20 @@ def is_trajectory_text(text: str) -> bool:
 
 def _clean_a11y_line(raw_line: str) -> str:
     """Remove icon font glyphs, NBSP escapes, bid tags, and a11y attribute bloat."""
-    line = _PUA_GLYPH_RE.sub(" ", raw_line)
-    line = _NBSP_RE.sub(" ", line).strip()
-    line = _BID_PREFIX_RE.sub("", line)
-    line = _A11Y_ATTR_NOISE_RE.sub("", line)
-    return re.sub(r"\s+", " ", line).strip()
+    line = raw_line
+    is_ascii = line.isascii()
+    if not is_ascii or "\\" in line:
+        line = _PUA_GLYPH_RE.sub(" ", line)
+        line = _NBSP_RE.sub(" ", line)
+        is_ascii = line.isascii()
+    line = line.strip()
+    if line.startswith("["):
+        line = _BID_PREFIX_RE.sub("", line)
+    if "," in line:
+        line = _A11Y_ATTR_NOISE_RE.sub("", line)
+    if not is_ascii or "  " in line or "\t" in line or "\n" in line or "\r" in line:
+        line = _MULTI_SPACE_RE.sub(" ", line)
+    return line.strip()
 
 
 def _is_a11y_chrome(cleaned: str, *, has_inner_root: bool, before_main: bool) -> bool:
@@ -473,8 +558,119 @@ def _format_a11y_display(cleaned: str) -> tuple[str, str, bool]:
     return (cleaned[:900], label, False)
 
 
-def _join_with_error_preservation(lines: list[str], max_chars: int) -> str:
-    """Join lines in reading order up to *max_chars*, hoisting clipped genuine errors."""
+def is_trajectory_continuation_chunk(text: str) -> bool:
+    """Return True when *text* is a ``\\n\\n``-split a11y/DOM/trace continuation chunk.
+
+    Multi-paragraph trajectory captures lose their ``[trajectory ...]`` /
+    ``action=`` preamble on paragraphs 2..N; recognizing a11y tree fragments
+    prevents raw browser chrome chunks from polluting conversational session
+    evidence recall.
+    """
+    if not text or len(text) < 20:
+        return False
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) >= 2:
+        bid_hits = sum(1 for ln in lines[:24] if _A11Y_BID_LINE_RE.match(ln))
+        if bid_hits >= 2:
+            return True
+    if len(lines) >= 3:
+        role_hits = sum(1 for ln in lines[:24] if _A11Y_CONTINUATION_LINE_RE.match(ln))
+        if role_hits >= 3 and (role_hits / min(len(lines), 24)) >= 0.45:
+            return True
+    return bool(
+        " | " in text
+        and len(_DISTILLED_A11Y_PIPE_RE.findall(text[:2400])) >= 2
+    )
+
+
+def _extract_bid_map(raw_obs: str) -> dict[str, str]:
+    """Build ``{bid: compact_widget_label}`` from raw accessibility tree lines."""
+    if not raw_obs or "[" not in raw_obs:
+        return {}
+    mapping: dict[str, str] = {}
+    for raw_line in raw_obs.splitlines():
+        match = _BID_DEF_RE.match(raw_line)
+        if not match:
+            continue
+        bid = match.group("bid")
+        if bid in mapping:
+            continue
+        rest = _clean_a11y_line(match.group("rest"))
+        if not rest or _NOISE_A11Y_RE.match(rest):
+            continue
+        mapping[bid] = rest[:120]
+    return mapping
+
+
+def _lookup_bids(raw_obs: str, wanted_bids: set[str]) -> dict[str, str]:
+    """Resolve only the requested *wanted_bids* from *raw_obs* without cleaning every line."""
+    if not raw_obs or not wanted_bids or "[" not in raw_obs:
+        return {}
+    mapping: dict[str, str] = {}
+    remaining = len(wanted_bids)
+    for raw_line in raw_obs.splitlines():
+        if "[" not in raw_line:
+            continue
+        match = _BID_DEF_RE.match(raw_line)
+        if not match:
+            continue
+        bid = match.group("bid")
+        if bid not in wanted_bids or bid in mapping:
+            continue
+        rest = _clean_a11y_line(match.group("rest"))
+        if not rest or _NOISE_A11Y_RE.match(rest):
+            continue
+        mapping[bid] = rest[:120]
+        remaining -= 1
+        if remaining == 0:
+            break
+    return mapping
+
+
+def enrich_action_with_bids(
+    action: str,
+    raw_obs: str,
+    *,
+    fallback_obs: str = "",
+) -> str:
+    """Resolve opaque browser bid targets like ``click('a108')`` using *raw_obs*.
+
+    *raw_obs* should be the pre-action accessibility tree (where the action was
+    issued); *fallback_obs* (e.g. post-action tree) is consulted only for BIDs
+    absent from *raw_obs*.
+    """
+    cleaned_action = (action or "").strip()
+    if not cleaned_action or "[target:" in cleaned_action or not (raw_obs or fallback_obs):
+        return cleaned_action
+    ordered_bids: list[str] = []
+    seen_bids: set[str] = set()
+    for match in _ACTION_BID_CALL_RE.finditer(cleaned_action):
+        bid = match.group("bid")
+        if bid not in seen_bids:
+            seen_bids.add(bid)
+            ordered_bids.append(bid)
+    if not ordered_bids:
+        return cleaned_action
+    bid_map = _lookup_bids(raw_obs, seen_bids) if raw_obs else {}
+    missing_bids = seen_bids - bid_map.keys()
+    fallback_map = _lookup_bids(fallback_obs, missing_bids) if (missing_bids and fallback_obs) else {}
+    resolved = [
+        target
+        for bid in ordered_bids
+        if (target := bid_map.get(bid) or fallback_map.get(bid)) is not None
+    ]
+    if not resolved:
+        return cleaned_action
+    return f"{cleaned_action} [target: {'; '.join(resolved[:2])}]"
+
+
+def _join_with_error_preservation(
+    lines: list[str],
+    max_chars: int,
+    *,
+    priority_tail: list[str] | None = None,
+) -> str:
+    """Join lines up to *max_chars*, hoisting clipped errors and active UI overlays."""
     if not lines:
         return ""
     joined = " | ".join(lines)
@@ -483,18 +679,36 @@ def _join_with_error_preservation(lines: list[str], max_chars: int) -> str:
 
     head_joined = joined[:max_chars]
     hoisted: list[str] = []
+    hoisted_seen: set[str] = set()
     for line in lines:
         if (
             line not in head_joined
+            and line not in hoisted_seen
             and not _NOISE_ERROR_LINE_RE.match(line)
             and (_ERROR_CUE_RE.search(line) or _ENV_KV_RE.search(line))
         ):
             hoisted.append(line[:260])
+            hoisted_seen.add(line)
             if len(hoisted) >= 3:
                 break
-    if not hoisted:
+
+    overlay_budget = max(0, max_chars // 3)
+    overlay_hoisted: list[str] = []
+    overlay_chars = 0
+    for line in priority_tail or ():
+        if line in head_joined or line in hoisted_seen:
+            continue
+        snippet = line[:200]
+        if overlay_chars + len(snippet) + 3 > overlay_budget:
+            break
+        overlay_hoisted.append(snippet)
+        hoisted_seen.add(line)
+        overlay_chars += len(snippet) + 3
+
+    pinned = hoisted + overlay_hoisted
+    if not pinned:
         return head_joined
-    prefix = " | ".join(hoisted)
+    prefix = " | ".join(pinned)
     if len(prefix) + 3 >= max_chars:
         return prefix[:max_chars]
     remaining = max_chars - len(prefix) - 3
@@ -529,16 +743,40 @@ def _should_skip_distilled_line(
     return False
 
 
-def distill_observation(observation: str, *, max_chars: int = 5600) -> str:
-    """Keep substantive main-content text, controls, and errors; strip DOM/nav chrome."""
-    text = (observation or "").strip()
-    if not text:
-        return ""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if len(lines) <= 1:
-        cleaned_single = _clean_a11y_line(text)
-        return (cleaned_single or text)[:max_chars]
+def _compact_table_rows(
+    body_lines: list[str],
+    *,
+    max_chars: int,
+) -> tuple[list[str], list[str]]:
+    """Keep early table rows while preserving post-table controls, menus, and dialogs.
 
+    Large data grids otherwise exhaust *max_chars* before interactive overlays
+    (dropdown ``menuitem`` portals, ``dialog`` modals, trailing checkboxes/options)
+    rendered at the bottom of the DOM.
+    """
+    overlays = [ln for ln in body_lines if _INTERACTIVE_OVERLAY_RE.match(ln)]
+    if not body_lines:
+        return body_lines, overlays
+    last_non_table_idx = max(
+        (i for i, ln in enumerate(body_lines) if not _TABLE_BODY_LINE_RE.match(ln)),
+        default=-1,
+    )
+    table_budget = max(800, max_chars // 2)
+    compacted: list[str] = []
+    table_chars = 0
+    for idx, line in enumerate(body_lines):
+        if _TABLE_BODY_LINE_RE.match(line):
+            if table_chars >= table_budget and idx < last_non_table_idx:
+                continue
+            table_chars += len(line) + 3
+        compacted.append(line)
+    return compacted, overlays
+
+
+def _collect_distilled_sections(
+    lines: list[str],
+) -> tuple[list[str], list[str], list[str], int | None, bool]:
+    """Strip chrome/duplication from raw a11y lines without truncating substantive content."""
     main_idx = next((idx for idx, ln in enumerate(lines) if _MAIN_LANDMARK_RE.match(ln)), None)
     root_count = sum(1 for ln in lines if _ROOT_WEB_AREA_RE.match(_BID_PREFIX_RE.sub("", ln)))
     has_inner_root = root_count > 1 or main_idx is not None
@@ -576,15 +814,152 @@ def distill_observation(observation: str, *, max_chars: int = 5600) -> str:
             pre_main.append(display)
         else:
             main_body.append(display)
+    return titles, pre_main, main_body, main_idx, pre_main_expanded
 
+
+def distill_observation(observation: str, *, max_chars: int = 5600) -> str:
+    """Keep substantive main-content text, controls, overlays, and errors; strip DOM chrome."""
+    text = (observation or "").strip()
+    if not text:
+        return ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) <= 1:
+        cleaned_single = _clean_a11y_line(text)
+        return (cleaned_single or text)[:max_chars]
+
+    titles, pre_main, main_body, main_idx, pre_main_expanded = _collect_distilled_sections(lines)
+    compacted_main, overlays = _compact_table_rows(main_body, max_chars=max_chars)
+    if main_idx is None:
+        ordered = titles + compacted_main
+    elif pre_main_expanded:
+        ordered = titles + pre_main + compacted_main
+    else:
+        ordered = titles + compacted_main + pre_main
+    result = _join_with_error_preservation(ordered, max_chars, priority_tail=overlays)
+    return result if result else text[:max_chars]
+
+
+def _pack_distilled_segments(
+    segments: list[str],
+    *,
+    header: str,
+    chunk_chars: int,
+    max_chunks: int,
+) -> list[str]:
+    chunks: list[str] = []
+    prefix_budget = len(header) + 18 if header else 16
+    body_budget = max(64, chunk_chars - prefix_budget)
+    current: list[str] = []
+    current_len = 0
+
+    for seg in segments:
+        piece = seg[:body_budget]
+        add_len = len(piece) + (3 if current else 0)
+        if current and current_len + add_len > body_budget:
+            chunks.append(" | ".join(current))
+            if len(chunks) >= max_chunks:
+                break
+            current = [piece]
+            current_len = len(piece)
+        else:
+            current.append(piece)
+            current_len += add_len
+    if current and len(chunks) < max_chunks:
+        chunks.append(" | ".join(current))
+
+    if len(chunks) <= 1:
+        return chunks
+    total = len(chunks)
+    formatted: list[str] = []
+    for idx, body in enumerate(chunks, 1):
+        tag = f"[part {idx}/{total}]"
+        if idx == 1:
+            combined = f"{tag} {body}"
+        elif header:
+            combined = f"{tag} {header} | {body}"
+        else:
+            combined = f"{tag} {body}"
+        formatted.append(combined[:chunk_chars])
+    return formatted
+
+
+def distill_observation_chunks(
+    observation: str,
+    *,
+    chunk_chars: int = 5600,
+    max_chunks: int = 6,
+) -> list[str]:
+    """Distill a full accessibility tree into lossless sequential chunks.
+
+    For short/medium observations whose distilled form fits within
+    *chunk_chars*, returns a single-element list identical to
+    :func:`distill_observation`. For oversized 25KB+ ServiceNow/WebArena pages,
+    preserves substantive sections across up to *max_chunks* self-contained
+    chunks (repeating page title / hoisted errors on continuation chunks) so
+    no form fields, table rows, modals, or tail alerts are silently dropped.
+    """
+    text = (observation or "").strip()
+    if not text:
+        return [""]
+    cap = max(256, int(chunk_chars))
+    limit = max(1, int(max_chunks))
+    if limit == 1:
+        return [distill_observation(text, max_chars=cap)]
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) <= 1:
+        cleaned_single = _clean_a11y_line(text) or text
+        if len(cleaned_single) <= cap:
+            return [cleaned_single]
+        return [
+            cleaned_single[start : start + cap]
+            for start in range(0, min(len(cleaned_single), cap * limit), cap)
+        ]
+
+    titles, pre_main, main_body, main_idx, pre_main_expanded = _collect_distilled_sections(lines)
     if main_idx is None:
         ordered = titles + main_body
     elif pre_main_expanded:
         ordered = titles + pre_main + main_body
     else:
         ordered = titles + main_body + pre_main
-    result = _join_with_error_preservation(ordered, max_chars)
-    return result if result else text[:max_chars]
+    if not ordered:
+        return [text[:cap]]
+
+    full_joined = " | ".join(ordered)
+    if len(full_joined) <= cap:
+        return [full_joined]
+
+    # Hoist critical errors/env-kv and active interactive overlays so they stay
+    # visible even if an extreme DOM exceeds cap * max_chunks.
+    overlays = [ln for ln in main_body if _INTERACTIVE_OVERLAY_RE.match(ln)]
+    hoisted_errors = [
+        ln[:240]
+        for ln in ordered
+        if not _NOISE_ERROR_LINE_RE.match(ln)
+        and (_ERROR_CUE_RE.search(ln) or _ENV_KV_RE.search(ln))
+    ][:3]
+    header_parts = list(dict.fromkeys([*titles[:1], *hoisted_errors]))
+    header = " | ".join(header_parts)[: min(400, cap // 4)]
+
+    # Ensure overlays appear even if they sit beyond the chunk ceiling.
+    max_total_chars = cap * limit
+    if len(full_joined) > max_total_chars and overlays:
+        promoted_set = set(header_parts)
+        tail_overlays = [ov for ov in overlays if ov not in promoted_set][:6]
+        promoted_set.update(tail_overlays)
+        ordered = [
+            *header_parts,
+            *tail_overlays,
+            *[ln for ln in ordered if ln not in promoted_set and ln[:240] not in promoted_set],
+        ]
+    chunks = _pack_distilled_segments(
+        ordered,
+        header=header,
+        chunk_chars=cap,
+        max_chunks=limit,
+    )
+    return chunks if chunks else [distill_observation(text, max_chars=cap)]
 
 
 def _parse_step_fields(body: str) -> tuple[str, str, str]:
@@ -626,6 +1001,18 @@ def _parse_step_fields(body: str) -> tuple[str, str, str]:
     return action, thought, raw_obs
 
 
+def _extract_visual_annotations(text: str) -> tuple[str, tuple[str, ...]]:
+    """Extract screenshot path and visual/OCR cue strings from a trajectory slice."""
+    shot_match = _SCREENSHOT_FIELD_RE.search(text)
+    screenshot = shot_match.group(1).strip() if shot_match else ""
+    cues: list[str] = []
+    for match in _VISUAL_CUE_FIELD_RE.finditer(text):
+        cue = match.group(1).strip()
+        if cue and cue not in cues:
+            cues.append(cue[:300])
+    return screenshot, tuple(cues[:4])
+
+
 def _parse_single_slice(
     chunk: str,
     *,
@@ -634,7 +1021,8 @@ def _parse_single_slice(
     default_goal: str,
     default_outcome: str,
     step_index: int,
-) -> TrajectorySlice:
+    prev_raw_obs: str = "",
+) -> tuple[TrajectorySlice, str]:
     tid = default_tid
     location = ""
     body = chunk.strip()
@@ -645,17 +1033,28 @@ def _parse_single_slice(
         body = state_match.group("body").strip()
 
     action, thought, raw_obs = _parse_step_fields(body)
-    return TrajectorySlice(
-        trajectory_id=tid or "traj",
-        environment=default_env,
-        goal=default_goal,
-        outcome=default_outcome,
-        step_index=step_index,
-        location=location,
-        action=action,
-        thought=thought,
-        observation=distill_observation(raw_obs),
-        raw_text=chunk.strip(),
+    enriched_action = enrich_action_with_bids(
+        action,
+        prev_raw_obs or raw_obs,
+        fallback_obs=raw_obs if prev_raw_obs else "",
+    )
+    screenshot, visual_cues = _extract_visual_annotations(body)
+    return (
+        TrajectorySlice(
+            trajectory_id=tid or "traj",
+            environment=default_env,
+            goal=default_goal,
+            outcome=default_outcome,
+            step_index=step_index,
+            location=location,
+            action=enriched_action,
+            thought=thought,
+            observation=distill_observation(raw_obs),
+            raw_text=chunk.strip(),
+            screenshot=screenshot,
+            visual_cues=visual_cues,
+        ),
+        raw_obs,
     )
 
 
@@ -682,6 +1081,7 @@ def slice_trajectory_states(text: str) -> list[TrajectorySlice]:
     default_outcome = outcome_m.group(1).strip() if outcome_m else ""
 
     slices: list[TrajectorySlice] = []
+    prev_raw_obs = ""
     for chunk in raw_chunks:
         if (
             len(raw_chunks) > 1
@@ -690,16 +1090,17 @@ def slice_trajectory_states(text: str) -> list[TrajectorySlice]:
             and not _STRUCTURED_FIELD_RE.search(chunk)
         ):
             continue
-        slices.append(
-            _parse_single_slice(
-                chunk,
-                default_tid=default_tid,
-                default_env=default_env,
-                default_goal=default_goal,
-                default_outcome=default_outcome,
-                step_index=len(slices),
-            )
+        parsed_slice, raw_obs = _parse_single_slice(
+            chunk,
+            default_tid=default_tid,
+            default_env=default_env,
+            default_goal=default_goal,
+            default_outcome=default_outcome,
+            step_index=len(slices),
+            prev_raw_obs=prev_raw_obs,
         )
+        slices.append(parsed_slice)
+        prev_raw_obs = raw_obs
     return slices
 
 
@@ -769,14 +1170,26 @@ def _build_procedure_function(
                 parts.append(f"action={sl.action[:200]}")
             if sl.thought:
                 parts.append(f"thought={sl.thought[:600]}")
+            if sl.visual_cues:
+                parts.append(f"visual={'; '.join(sl.visual_cues)[:400]}")
             if sl.observation:
                 parts.append(f"obs={sl.observation[:5200]}")
             if parts:
                 steps.append(" ".join(parts))
+            # Preserve continuation chunks for oversized inline observations (>5600 chars)
+            # so directly written 25KB+ accessibility trees do not lose tail content.
+            if len(sl.raw_text) > 6400:
+                _act, _tho, raw_obs = _parse_step_fields(sl.raw_text)
+                obs_chunks = distill_observation_chunks(raw_obs, chunk_chars=5200, max_chunks=4)
+                for cont in obs_chunks[1:]:
+                    prefix = f"@ {compact_loc} " if compact_loc else ""
+                    steps.append(f"{prefix}obs={cont[:5200]}")
 
     if not steps and not first.goal:
         return None
 
+    screenshot_refs = list(dict.fromkeys(sl.screenshot for sl in slices if sl.screenshot))[:8]
+    visual_cues = list(dict.fromkeys(cue for sl in slices for cue in sl.visual_cues))[:8]
     page_hint = _extract_page_hint(first.observation)
     label_hint = (
         first.goal[:80]
@@ -802,7 +1215,7 @@ def _build_procedure_function(
         if trigger_parts
         else []
     )
-    actions = [FieldValue(desc=step[:5600], source_method="trajectory_extractor") for step in steps[:8]]
+    actions = [FieldValue(desc=step[:5600], source_method="trajectory_extractor") for step in steps[:12]]
     benefits = (
         [FieldValue(desc=f"Outcome: {first.outcome}"[:400], source_method="trajectory_extractor")]
         if first.outcome
@@ -823,6 +1236,8 @@ def _build_procedure_function(
             "trajectory_kind": "procedure",
             "trajectory_id": first.trajectory_id,
             **({"environment": first.environment} if first.environment else {}),
+            **({"screenshot_refs": "; ".join(screenshot_refs)} if screenshot_refs else {}),
+            **({"visual_cues": " | ".join(visual_cues)} if visual_cues else {}),
         },
         created_at=now,
         updated_at=now,
@@ -838,8 +1253,8 @@ def _extract_error_snippet(sl: TrajectorySlice) -> str | None:
     for candidate in (sl.thought, sl.observation, sl.action):
         if not candidate:
             continue
-        for piece in re.split(r"[|\n]+", candidate):
-            stripped = re.sub(r"\bOutcome:\s*\S+\s*$", "", piece, flags=re.IGNORECASE).strip()
+        for piece in _SEG_SPLIT_RE.split(candidate):
+            stripped = _OUTCOME_TAIL_RE.sub("", piece).strip()
             if not stripped or _NOISE_ERROR_LINE_RE.match(stripped):
                 continue
             if _ERROR_CUE_RE.search(stripped):
@@ -848,6 +1263,180 @@ def _extract_error_snippet(sl: TrajectorySlice) -> str | None:
         return None
     unique = list(dict.fromkeys(segments))
     return " ; ".join(unique[:4])[:900]
+
+
+def _make_gotcha_function(
+    *,
+    sl: TrajectorySlice,
+    snippet: str,
+    recovery: str,
+    cue_kind: str,
+    source: SourceDocument,
+    para_ids: list[str],
+    now: str,
+    seen_hashes: set[str],
+) -> Function | None:
+    seed = f"gotcha|{sl.trajectory_id}|{sl.location}|{sl.action}|{snippet}"
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+    if digest in seen_hashes:
+        return None
+    seen_hashes.add(digest)
+    name = f"{cue_kind} [{sl.trajectory_id}#{digest[:6]}]: {snippet[:64]}"[:120]
+    trigger_desc = " | ".join(
+        p
+        for p in (
+            f"url={_compact_url(sl.location)}" if sl.location else "",
+            f"action={sl.action[:160]}" if sl.action else "",
+            f"goal={sl.goal[:160]}" if sl.goal else "",
+        )
+        if p
+    )
+    action_desc = f"{cue_kind}: {snippet}{recovery}"[:1000]
+    return Function(
+        id=f"gotcha_{digest}",
+        name=name,
+        name_normalized=normalize_name(name),
+        domain="error-gotcha",
+        trigger=(
+            [FieldValue(desc=trigger_desc[:500], source_method="trajectory_extractor")]
+            if trigger_desc
+            else []
+        ),
+        action=[FieldValue(desc=action_desc, source_method="trajectory_extractor")],
+        source_type=source.source_type,
+        source_paragraphs=list(para_ids),
+        content_hash=digest,
+        namespace={
+            "trajectory_kind": "error_gotcha",
+            "trajectory_id": sl.trajectory_id,
+            "error_signature": snippet[:160],
+            **({"environment": sl.environment} if sl.environment else {}),
+            **({"screenshot_refs": sl.screenshot} if sl.screenshot else {}),
+        },
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _synthesize_backtrack_gotchas(
+    slices: list[TrajectorySlice],
+    source: SourceDocument,
+    para_ids: list[str],
+    now: str,
+    seen_hashes: set[str],
+) -> list[Function]:
+    synthesized: list[Function] = []
+    if len(slices) == 1:
+        sl = slices[0]
+        if sl.action and _RETRY_THOUGHT_RE.search(sl.thought or ""):
+            node = _make_gotcha_function(
+                sl=sl,
+                snippet=sl.thought[:240],
+                recovery=f" Recovery/Workaround: {sl.action[:240]}",
+                cue_kind="Runbook / Workaround",
+                source=source,
+                para_ids=para_ids,
+                now=now,
+                seen_hashes=seen_hashes,
+            )
+            if node is not None:
+                synthesized.append(node)
+        return synthesized
+
+    for idx, sl in enumerate(slices[:-1]):
+        is_backtrack = bool(
+            _RETRY_BACKTRACK_ACTION_RE.search(sl.action or "")
+            or _RETRY_THOUGHT_RE.search(sl.thought or "")
+        )
+        if not is_backtrack:
+            continue
+        nxt = slices[idx + 1]
+        if not nxt.action or nxt.action == sl.action:
+            continue
+        pitfall = (
+            sl.thought[:240]
+            if sl.thought
+            else f"Backtracked via {sl.action[:120]}"
+        )
+        recovery = f" Recovery/Workaround: {nxt.action[:240]}"
+        if nxt.location:
+            recovery += f" (@ {_compact_url(nxt.location)})"
+        node = _make_gotcha_function(
+            sl=sl,
+            snippet=pitfall,
+            recovery=recovery,
+            cue_kind="Runbook / Workaround",
+            source=source,
+            para_ids=para_ids,
+            now=now,
+            seen_hashes=seen_hashes,
+        )
+        if node is not None:
+            synthesized.append(node)
+    return synthesized
+
+
+def _synthesize_runbook_gotchas(
+    slices: list[TrajectorySlice],
+    source: SourceDocument,
+    para_ids: list[str],
+    now: str,
+    seen_hashes: set[str],
+) -> list[Function]:
+    """AgentRunbook-style failure autopsy, infeasibility, & backtrack-recovery synthesis."""
+    synthesized = _synthesize_backtrack_gotchas(slices, source, para_ids, now, seen_hashes)
+
+    # 2. Explicit report_infeasible actions capture environment-level blockers.
+    for sl in slices:
+        if not _INFEASIBLE_ACTION_RE.search(sl.action or ""):
+            continue
+        snippet = " ; ".join(
+            p
+            for p in (
+                f"Infeasible action={sl.action[:240]}",
+                f"context={sl.thought[:240]}" if sl.thought else "",
+            )
+            if p
+        )[:700]
+        node = _make_gotcha_function(
+            sl=sl,
+            snippet=snippet,
+            recovery="",
+            cue_kind="Failure Autopsy / Gotcha",
+            source=source,
+            para_ids=para_ids,
+            now=now,
+            seen_hashes=seen_hashes,
+        )
+        if node is not None:
+            synthesized.append(node)
+
+    # 3. Terminal failure autopsy for trajectories whose outcome is failure/crash/timeout.
+    last = slices[-1]
+    if _FAILURE_OUTCOME_RE.search(last.outcome or "") and (last.action or last.location):
+        prev_thought = (
+            last.thought
+            or (slices[-2].thought if len(slices) >= 2 else "")
+        )
+        autopsy_parts = [
+            f"Trajectory ended with outcome={last.outcome.strip()}",
+            f"terminal action={last.action[:200]}" if last.action else "",
+            f"context={prev_thought[:240]}" if prev_thought else "",
+        ]
+        snippet = " ; ".join(p for p in autopsy_parts if p)[:700]
+        node = _make_gotcha_function(
+            sl=last,
+            snippet=snippet,
+            recovery="",
+            cue_kind="Failure Autopsy / Gotcha",
+            source=source,
+            para_ids=para_ids,
+            now=now,
+            seen_hashes=seen_hashes,
+        )
+        if node is not None:
+            synthesized.append(node)
+    return synthesized
 
 
 def _build_gotcha_functions(
@@ -869,48 +1458,22 @@ def _build_gotcha_functions(
                 recovery = f" Recovery/Next step: {nxt.action[:240]}"
                 if nxt.location:
                     recovery += f" (@ {_compact_url(nxt.location)})"
-        seed = f"gotcha|{sl.trajectory_id}|{sl.location}|{sl.action}|{snippet}"
-        digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
-        if digest in seen_hashes:
-            continue
-        seen_hashes.add(digest)
         cue_kind = "DO NOT / Gotcha" if _FORBIDDEN_CUE_RE.search(snippet) else "Error / Pitfall"
-        name = f"{cue_kind} [{sl.trajectory_id}#{digest[:6]}]: {snippet[:64]}"[:120]
-        trigger_desc = " | ".join(
-            p
-            for p in (
-                f"url={_compact_url(sl.location)}" if sl.location else "",
-                f"action={sl.action[:160]}" if sl.action else "",
-                f"goal={sl.goal[:160]}" if sl.goal else "",
-            )
-            if p
+        node = _make_gotcha_function(
+            sl=sl,
+            snippet=snippet,
+            recovery=recovery,
+            cue_kind=cue_kind,
+            source=source,
+            para_ids=para_ids,
+            now=now,
+            seen_hashes=seen_hashes,
         )
-        action_desc = f"{cue_kind}: {snippet}{recovery}"[:1000]
-        gotchas.append(
-            Function(
-                id=f"gotcha_{digest}",
-                name=name,
-                name_normalized=normalize_name(name),
-                domain="error-gotcha",
-                trigger=(
-                    [FieldValue(desc=trigger_desc[:500], source_method="trajectory_extractor")]
-                    if trigger_desc
-                    else []
-                ),
-                action=[FieldValue(desc=action_desc, source_method="trajectory_extractor")],
-                source_type=source.source_type,
-                source_paragraphs=list(para_ids),
-                content_hash=digest,
-                namespace={
-                    "trajectory_kind": "error_gotcha",
-                    "trajectory_id": sl.trajectory_id,
-                    "error_signature": snippet[:160],
-                    **({"environment": sl.environment} if sl.environment else {}),
-                },
-                created_at=now,
-                updated_at=now,
-            )
-        )
+        if node is not None:
+            gotchas.append(node)
+    gotchas.extend(
+        _synthesize_runbook_gotchas(slices, source, para_ids, now, seen_hashes)
+    )
     return gotchas[:8]
 
 
@@ -997,6 +1560,81 @@ def _make_env_fact(
     )
 
 
+def _extract_env_facts_from_segment(
+    segment: str,
+    sl: TrajectorySlice,
+    source: SourceDocument,
+    para_ids: list[str],
+    now: str,
+) -> list[Fact]:
+    found: list[Fact] = []
+    cleaned_seg = _SEG_ROLE_PREFIX_RE.sub(r"\1", segment).strip()
+    if _ENV_TRANSITION_HINT_RE.search(cleaned_seg):
+        for match in _ENV_TRANSITION_RE.finditer(cleaned_seg):
+            verb = _MULTI_SPACE_RE.sub(" ", match.group("verb")).strip().lower()
+            obj = _TRAILING_SENTENCE_RE.sub("", match.group("object")).rstrip("., ")
+            subj = match.group("subject")
+            if not _is_valid_transition_subject(subj, verb=verb, obj=obj):
+                continue
+            pred = (
+                "state"
+                if any(k in verb for k in ("to", "by", "now", "uses", "runs", "requires"))
+                else verb
+            )
+            fact = _make_env_fact(
+                subject=subj,
+                predicate=pred,
+                obj=obj,
+                sl=sl,
+                source=source,
+                para_ids=para_ids,
+                now=now,
+            )
+            if fact is not None:
+                found.append(fact)
+
+    if not cleaned_seg.isascii() and _ENV_ZH_TRANSITION_HINT_RE.search(cleaned_seg):
+        for match in _ENV_ZH_TRANSITION_RE.finditer(cleaned_seg):
+            verb = match.group("verb").strip()
+            pred = "state" if match.group("object").strip() else verb
+            fact = _make_env_fact(
+                subject=match.group("subject"),
+                predicate=pred,
+                obj=match.group("object"),
+                sl=sl,
+                source=source,
+                para_ids=para_ids,
+                now=now,
+            )
+            if fact is not None:
+                found.append(fact)
+
+    if ("=" in cleaned_seg or ":" in cleaned_seg) and not _WIDGET_LABEL_RE.match(segment):
+        for match in _ENV_KV_RE.finditer(cleaned_seg):
+            raw_key = match.group("qkey") or match.group("bkey") or ""
+            key = raw_key.strip()
+            val = match.group("val").strip().rstrip(".,")
+            low_key = key.lower()
+            if _is_dom_or_query_key(low_key):
+                continue
+            if low_key in {"env", "environment"} and val == sl.environment:
+                continue
+            if low_key in _BARE_UI_KV_KEYS and val.lower() in _BARE_UI_KV_VALS:
+                continue
+            fact = _make_env_fact(
+                subject=key,
+                predicate="state",
+                obj=val,
+                sl=sl,
+                source=source,
+                para_ids=para_ids,
+                now=now,
+            )
+            if fact is not None:
+                found.append(fact)
+    return found
+
+
 def _extract_env_facts_from_slice(
     sl: TrajectorySlice,
     source: SourceDocument,
@@ -1009,100 +1647,106 @@ def _extract_env_facts_from_slice(
     segments = [
         seg.strip()
         for field_text in raw_fields
-        for seg in re.split(r"[|\n]+", field_text)
+        for seg in _SEG_SPLIT_RE.split(field_text)
         if seg.strip()
     ]
-
-    def _add(fact: Fact | None) -> None:
-        if fact is None:
-            return
-        dedup_key = (fact.namespace.get("env_slot", ""), fact.object_.lower())
-        if dedup_key in seen_slots:
-            return
-        seen_slots.add(dedup_key)
-        facts.append(fact)
-
     for segment in segments:
-        cleaned_seg = re.sub(
-            r'^(?:\[\d+\]\s*)?(?:StaticText|alert|status|heading|text)\s*["\']?(.*?)["\']?$',
-            r"\1",
-            segment,
-            flags=re.IGNORECASE,
-        ).strip()
-        for match in _ENV_TRANSITION_RE.finditer(cleaned_seg):
-            verb = re.sub(r"\s+", " ", match.group("verb")).strip().lower()
-            obj = re.sub(r"\.\s+.*$", "", match.group("object")).rstrip("., ")
-            subj = match.group("subject")
-            if not _is_valid_transition_subject(subj, verb=verb, obj=obj):
+        for fact in _extract_env_facts_from_segment(segment, sl, source, para_ids, now):
+            dedup_key = (fact.namespace.get("env_slot", ""), fact.object_.lower())
+            if dedup_key in seen_slots:
                 continue
-            pred = (
-                "state"
-                if any(k in verb for k in ("to", "by", "now", "uses", "runs", "requires"))
-                else verb
-            )
-            _add(
-                _make_env_fact(
-                    subject=subj,
-                    predicate=pred,
-                    obj=obj,
-                    sl=sl,
-                    source=source,
-                    para_ids=para_ids,
-                    now=now,
-                )
-            )
-
-        for match in _ENV_ZH_TRANSITION_RE.finditer(cleaned_seg):
-            verb = match.group("verb").strip()
-            pred = "state" if match.group("object").strip() else verb
-            _add(
-                _make_env_fact(
-                    subject=match.group("subject"),
-                    predicate=pred,
-                    obj=match.group("object"),
-                    sl=sl,
-                    source=source,
-                    para_ids=para_ids,
-                    now=now,
-                )
-            )
-
-        if _WIDGET_LABEL_RE.match(segment):
-            continue
-        for match in _ENV_KV_RE.finditer(cleaned_seg):
-            raw_key = match.group("qkey") or match.group("bkey") or ""
-            key = raw_key.strip()
-            val = match.group("val").strip().rstrip(".,")
-            low_key = key.lower()
-            if _is_dom_or_query_key(low_key):
-                continue
-            if low_key in {"env", "environment"} and val == sl.environment:
-                continue
-            if low_key in _BARE_UI_KV_KEYS and val.lower() in _BARE_UI_KV_VALS:
-                continue
-            _add(
-                _make_env_fact(
-                    subject=key,
-                    predicate="state",
-                    obj=val,
-                    sl=sl,
-                    source=source,
-                    para_ids=para_ids,
-                    now=now,
-                )
-            )
+            seen_slots.add(dedup_key)
+            facts.append(fact)
     return facts
+
+
+def _vision_cues_from_payload(vision: dict[str, Any] | None) -> tuple[str, ...]:
+    if not isinstance(vision, dict):
+        return ()
+    cues: list[str] = []
+    if vision.get("page_type"):
+        cues.append(f"page_type={vision['page_type']}")
+    if vision.get("layout"):
+        cues.append(f"layout={vision['layout']}")
+    for comp in vision.get("components") or ():
+        if not isinstance(comp, dict):
+            continue
+        label = str(comp.get("label") or comp.get("function") or "").strip()
+        ctype = str(comp.get("type") or "").strip()
+        data = comp.get("data")
+        if label:
+            entry = f"{ctype}:{label}" if ctype else label
+            if data:
+                entry = f"{entry} ({data})"
+            cues.append(entry[:160])
+    return tuple(dict.fromkeys(cues))[:8]
+
+
+def _enrich_slices_with_visual_cues(
+    slices: list[TrajectorySlice],
+    *,
+    vision: dict[str, Any] | None = None,
+    image_extractor: Any | None = None,
+    screenshot_root: str | None = None,
+) -> list[TrajectorySlice]:
+    """Attach caller vision cues and natively indexed local screenshot cues to trajectory slices."""
+    from memplex.processing.multimodal import extract_screenshot_visual_cues
+
+    extra_visual = _vision_cues_from_payload(vision)
+    enriched: list[TrajectorySlice] = []
+    for idx, sl in enumerate(slices):
+        native_cues: tuple[str, ...] = ()
+        if sl.screenshot:
+            native_cues = extract_screenshot_visual_cues(
+                sl.screenshot,
+                image_extractor=image_extractor,
+                screenshot_root=screenshot_root,
+                location=sl.location,
+            )
+        caller_cues = extra_visual if idx == 0 else ()
+        if not native_cues and not caller_cues:
+            enriched.append(sl)
+            continue
+        merged_cues = tuple(dict.fromkeys((*sl.visual_cues, *caller_cues, *native_cues)))[:8]
+        enriched.append(
+            TrajectorySlice(
+                trajectory_id=sl.trajectory_id,
+                environment=sl.environment,
+                goal=sl.goal,
+                outcome=sl.outcome,
+                step_index=sl.step_index,
+                location=sl.location,
+                action=sl.action,
+                thought=sl.thought,
+                observation=sl.observation,
+                raw_text=sl.raw_text,
+                screenshot=sl.screenshot,
+                visual_cues=merged_cues,
+            )
+        )
+    return enriched
 
 
 def extract_trajectory_memories(
     text: str,
     source: SourceDocument,
     paragraphs: list[Paragraph] | None = None,
+    *,
+    vision: dict[str, Any] | None = None,
+    image_extractor: Any | None = None,
+    screenshot_root: str | None = None,
 ) -> TrajectoryExtraction:
     """Extract Procedure, Error/Gotcha, and Env State nodes from an agent trajectory."""
     slices = slice_trajectory_states(text)
     if not slices:
         return TrajectoryExtraction()
+
+    slices = _enrich_slices_with_visual_cues(
+        slices,
+        vision=vision,
+        image_extractor=image_extractor,
+        screenshot_root=screenshot_root,
+    )
 
     now = datetime.now(UTC).isoformat()
     para_ids = _source_para_ids(paragraphs or [], source)

@@ -509,26 +509,22 @@ def _relaxed_tsquery_expr(text: str) -> str | None:
 
 
 def _lexical_union_sql(tsquery_fn: str, *, include_preferences: bool = False) -> str:
-    """Build the bounded, ACL-scoped Function + Fact (+ Preference) lexical UNION SQL."""
+    """Build the bounded, ACL-scoped Function + Fact (+ Preference) lexical UNION SQL.
+
+    Uses stored generated ``search_tsv`` columns backed by GIN indexes across
+    all three tables (Functions from 0001; Facts and Preferences from 0009).
+    """
     pref_branch = ""
     if include_preferences:
         pref_branch = f"""
                 UNION ALL
                 (
                     SELECT pref.id, pref.data,
-                           ts_rank(lexical_pref.search_tsv, query.terms) AS score,
+                           ts_rank(pref.search_tsv, query.terms) AS score,
                            'preference' AS row_kind
                     FROM memplex_preferences pref CROSS JOIN query
-                    CROSS JOIN LATERAL (
-                        SELECT to_tsvector('simple', COALESCE(
-                            NULLIF(btrim(concat_ws(' ',
-                                pref.data->>'name', pref.data->>'aspect',
-                                pref.data->>'preference'
-                            )), ''), ''
-                        )) AS search_tsv
-                    ) lexical_pref
                     WHERE {_acl_scope_sql('pref')}
-                      AND lexical_pref.search_tsv @@ query.terms
+                      AND pref.search_tsv @@ query.terms
                       AND NOT EXISTS (
                           SELECT 1 FROM memplex_functions shadow
                           WHERE shadow.id = pref.id AND {_acl_scope_sql('shadow')}
@@ -555,19 +551,11 @@ def _lexical_union_sql(tsquery_fn: str, *, include_preferences: bool = False) ->
                 UNION ALL
                 (
                     SELECT fact.id, fact.data,
-                           ts_rank(lexical.search_tsv, query.terms) AS score,
+                           ts_rank(fact.search_tsv, query.terms) AS score,
                            'fact' AS row_kind
                     FROM memplex_facts fact CROSS JOIN query
-                    CROSS JOIN LATERAL (
-                        SELECT to_tsvector('simple', COALESCE(
-                            NULLIF(btrim(concat_ws(' ',
-                                fact.data->>'subject', fact.data->>'predicate',
-                                COALESCE(fact.data->>'object', fact.data->>'object_')
-                            )), ''), fact.data->>'name', ''
-                        )) AS search_tsv
-                    ) lexical
                     WHERE {_acl_scope_sql('fact')}
-                      AND lexical.search_tsv @@ query.terms
+                      AND fact.search_tsv @@ query.terms
                       AND NOT EXISTS (
                           SELECT 1 FROM memplex_functions shadow
                           WHERE shadow.id = fact.id AND {_acl_scope_sql('shadow')}
@@ -581,15 +569,63 @@ def _lexical_union_sql(tsquery_fn: str, *, include_preferences: bool = False) ->
             """
 
 
-def _vector_union_sql(*, include_preferences: bool = False) -> str:
-    """Build the bounded, ACL-scoped native pgvector cosine UNION SQL (Migration 0008)."""
+def _format_pgvector_literal(vec: Any, expected_dim: int) -> str | None:
+    """Safely format a list/sequence/ndarray vector into a pgvector literal string."""
+    if vec is None or expected_dim <= 0 or not hasattr(vec, "__len__"):
+        return None
+    if len(vec) != expected_dim:
+        return None
+    try:
+        vals = [float(x) for x in vec]
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(x) for x in vals):
+        return None
+    return str(vals)
+
+
+def _quote_pg_ident(ident: str) -> str:
+    """Safely double-quote a PostgreSQL schema or type identifier."""
+    return '"' + ident.replace('"', '""') + '"'
+
+
+def _vector_union_sql(
+    *,
+    include_preferences: bool = False,
+    vector_schema: str | None = None,
+    halfvec_schema: str | None = None,
+    halfvec_dim: int | None = None,
+) -> str:
+    """Build the bounded, ACL-scoped native pgvector cosine UNION SQL (Migrations 0008/0009)."""
+    use_halfvec = (
+        bool(halfvec_schema)
+        and isinstance(halfvec_dim, int)
+        and 2000 < halfvec_dim <= 4000
+    )
+    if use_halfvec and halfvec_schema is not None and halfvec_dim is not None:
+        quoted = _quote_pg_ident(halfvec_schema)
+        hv_type = f"{quoted}.halfvec({halfvec_dim})"
+
+        def _dist(alias: str) -> str:
+            return f"({alias}.embedding::{hv_type}) OPERATOR({quoted}.<=>) %s::{hv_type}"
+    elif vector_schema:
+        quoted = _quote_pg_ident(vector_schema)
+
+        def _dist(alias: str) -> str:
+            return f"{alias}.embedding OPERATOR({quoted}.<=>) %s::{quoted}.vector"
+    else:
+
+        def _dist(alias: str) -> str:
+            return f"{alias}.embedding <=> %s::vector"
+
     pref_branch = ""
     if include_preferences:
+        pref_dist = _dist("pref")
         pref_branch = f"""
                 UNION ALL
                 (
                     SELECT pref.id, pref.data,
-                           1 - (pref.embedding <=> %s::vector) AS score,
+                           1 - ({pref_dist}) AS score,
                            'preference' AS row_kind
                     FROM memplex_preferences pref
                     WHERE {_acl_scope_sql('pref')}
@@ -602,25 +638,27 @@ def _vector_union_sql(*, include_preferences: bool = False) -> str:
                           SELECT 1 FROM memplex_facts shadow_fact
                           WHERE shadow_fact.id = pref.id AND {_acl_scope_sql('shadow_fact')}
                       )
-                    ORDER BY pref.embedding <=> %s::vector, pref.id
+                    ORDER BY {pref_dist}
                     LIMIT %s
                 )"""
+    fn_dist = _dist("f")
+    fact_dist = _dist("fact")
     return f"""
             SELECT id, data, score, row_kind FROM (
                 (
                     SELECT f.id, f.data,
-                           1 - (f.embedding <=> %s::vector) AS score,
+                           1 - ({fn_dist}) AS score,
                            'function' AS row_kind
                     FROM memplex_functions f
                     WHERE {_acl_scope_sql('f')}
                       AND f.embedding IS NOT NULL
-                    ORDER BY f.embedding <=> %s::vector, f.id
+                    ORDER BY {fn_dist}
                     LIMIT %s
                 )
                 UNION ALL
                 (
                     SELECT fact.id, fact.data,
-                           1 - (fact.embedding <=> %s::vector) AS score,
+                           1 - ({fact_dist}) AS score,
                            'fact' AS row_kind
                     FROM memplex_facts fact
                     WHERE {_acl_scope_sql('fact')}
@@ -629,7 +667,7 @@ def _vector_union_sql(*, include_preferences: bool = False) -> str:
                           SELECT 1 FROM memplex_functions shadow
                           WHERE shadow.id = fact.id AND {_acl_scope_sql('shadow')}
                       )
-                    ORDER BY fact.embedding <=> %s::vector, fact.id
+                    ORDER BY {fact_dist}
                     LIMIT %s
                 ){pref_branch}
             ) vector_matches
@@ -758,6 +796,8 @@ class PostgresMemoryStore:
         self._pool_manager = ready_pool.manager
         self._vector_dim = ready_pool.effective_dim
         self._embedder = embedder  # optional: object with .embed(text) -> list[float]
+        self._vector_schema_cache: str | None = None
+        self._halfvec_schema_cache: str | None = None
         self._typed_vec_lock = threading.Lock()
         self._typed_vec_cache: dict[tuple[str, str], list[float]] = {}
         self._require_authorization = require_authorization
@@ -1165,8 +1205,7 @@ class PostgresMemoryStore:
                 for fv in role if fv.status == "active"
             )
             vec = self._embedder.embed(text)
-            if vec and len(vec) == self._vector_dim:
-                return str(list(vec))
+            return _format_pgvector_literal(vec, self._vector_dim)
         except Exception as exc:  # noqa: BLE001 - logged degradation path
             logger.debug("pgvector embed failed for %s, storing NULL: %s", func.id, exc)
         return None
@@ -1708,8 +1747,7 @@ class PostgresMemoryStore:
             if not body:
                 return None
             vec = self._embedder.embed(body)
-            if vec and len(vec) == self._vector_dim:
-                return str(list(vec))
+            return _format_pgvector_literal(vec, self._vector_dim)
         except Exception as exc:  # noqa: BLE001 - logged degradation path
             logger.debug(
                 "pgvector embed failed for %s, storing NULL: %s",
@@ -1854,7 +1892,7 @@ class PostgresMemoryStore:
                 identity = self._row_identity_values(
                     context, visibility=visibility or "workspace"
                 )
-                payload_dict = {
+                payload_dict: dict[str, Any] = {
                     "raw_text": raw_text,
                     "capture_document_id": document_id,
                     "trust_tier": int(trust_tier),
@@ -1863,6 +1901,8 @@ class PostgresMemoryStore:
                     "last_observed_at": now_iso,
                     "observation_count": 1,
                 }
+                if getattr(para, "is_trajectory", False):
+                    payload_dict["is_trajectory"] = True
                 if self._sync_capture_policy.mode == "required":
                     cur.execute(
                         f"SELECT data FROM memplex_paragraphs "
@@ -2429,16 +2469,39 @@ class PostgresMemoryStore:
     def _cjk_lexical_fallback(
         self, text: str, fetch_limit: int, *, include_preferences: bool
     ) -> list[tuple[Any, ...]]:
-        """Bounded, ACL-scoped CJK bigram ILIKE + BM25 fallback when tsvector returns 0 hits."""
+        """Bounded, ACL-scoped CJK bigram ILIKE + BM25 fallback when tsvector returns 0 hits.
+
+        Expressions mirror Migration 0009's optional ``*_trgm_idx`` GIN trigram
+        indexes so PostgreSQL uses index scans when ``pg_trgm`` is installed.
+        """
         patterns = _cjk_like_patterns(text)
         if not patterns:
             return []
-        like_clause_f = " OR ".join("f.data::text ILIKE %s" for _ in patterns)
-        like_clause_fact = " OR ".join("fact.data::text ILIKE %s" for _ in patterns)
+        fn_expr = (
+            "(coalesce(f.data->>'name', '') || ' ' || coalesce(f.data->>'domain', '') || ' ' || "
+            "coalesce(f.data->>'trigger_text', '') || ' ' || coalesce(f.data->>'action_text', ''))"
+        )
+        fact_expr = (
+            "(coalesce(fact.data->>'subject', '') || ' ' || coalesce(fact.data->>'predicate', '') || ' ' || "
+            "coalesce(fact.data->>'object', fact.data->>'object_', '') || ' ' || coalesce(fact.data->>'name', ''))"
+        )
+        pref_expr = (
+            "(coalesce(pref.data->>'name', '') || ' ' || coalesce(pref.data->>'aspect', '') || ' ' || "
+            "coalesce(pref.data->>'preference', ''))"
+        )
+        like_clause_f = " OR ".join(f"{fn_expr} ILIKE %s" for _ in patterns)
+        raw_like_clause_f = " OR ".join("f.data::text ILIKE %s" for _ in patterns)
+        like_clause_fact = " OR ".join(f"{fact_expr} ILIKE %s" for _ in patterns)
         sql_parts = [
             (
                 f"(SELECT f.id, f.data, 0.0::float AS score, 'function' AS row_kind "
                 f"FROM memplex_functions f WHERE {_acl_scope_sql('f')} AND ({like_clause_f}) "
+                "ORDER BY f.updated_at DESC NULLS LAST, f.id LIMIT %s)"
+            ),
+            (
+                f"(SELECT f.id, f.data, 0.0::float AS score, 'function' AS row_kind "
+                f"FROM memplex_functions f WHERE {_acl_scope_sql('f')} "
+                f"AND NOT (f.data ? 'trigger_text') AND ({raw_like_clause_f}) "
                 "ORDER BY f.updated_at DESC NULLS LAST, f.id LIMIT %s)"
             ),
             (
@@ -2449,9 +2512,16 @@ class PostgresMemoryStore:
                 "ORDER BY fact.updated_at DESC NULLS LAST, fact.id LIMIT %s)"
             ),
         ]
-        params: list[Any] = [*patterns, fetch_limit, *patterns, fetch_limit]
+        params: list[Any] = [
+            *patterns,
+            fetch_limit,
+            *patterns,
+            fetch_limit,
+            *patterns,
+            fetch_limit,
+        ]
         if include_preferences:
-            like_clause_pref = " OR ".join("pref.data::text ILIKE %s" for _ in patterns)
+            like_clause_pref = " OR ".join(f"{pref_expr} ILIKE %s" for _ in patterns)
             sql_parts.append(
                 f"(SELECT pref.id, pref.data, 0.0::float AS score, 'preference' AS row_kind "
                 f"FROM memplex_preferences pref WHERE {_acl_scope_sql('pref')} AND ({like_clause_pref}) "
@@ -2532,6 +2602,62 @@ class PostgresMemoryStore:
                 logger.debug("CJK lexical fallback failed: %s", exc)
         return tsv_rows
 
+    def _detect_vector_schema(self) -> str:
+        """Probe pgvector's installed schema once so cosine SQL works under confined search_path."""
+        if self._vector_dim <= 0:
+            return ""
+        if self._vector_schema_cache is not None:
+            return self._vector_schema_cache
+        try:
+            cur = self._execute(
+                """
+                SELECT ns.nspname
+                FROM pg_catalog.pg_extension AS ext
+                JOIN pg_catalog.pg_namespace AS ns ON ns.oid = ext.extnamespace
+                JOIN pg_catalog.pg_type AS typ
+                  ON typ.typnamespace = ext.extnamespace AND typ.typname = 'vector'
+                WHERE ext.extname = 'vector'
+                """,
+                (),
+                commit=False,
+            )
+            row = cur.fetchone()
+            cur.close()
+            schema = str(row[0]) if row and row[0] else ""
+        except Exception as exc:  # noqa: BLE001 - fail-soft fallback to unqualified vector cast
+            logger.debug("vector schema probe failed, using unqualified vector cast: %s", exc)
+            return ""
+        self._vector_schema_cache = schema
+        return schema
+
+    def _detect_halfvec_schema(self) -> str:
+        """Probe pgvector >= 0.7 ``halfvec`` schema once for high-dim (2000 < D <= 4000)."""
+        if not (2000 < self._vector_dim <= 4000):
+            return ""
+        if self._halfvec_schema_cache is not None:
+            return self._halfvec_schema_cache
+        try:
+            cur = self._execute(
+                """
+                SELECT ns.nspname
+                FROM pg_catalog.pg_extension AS ext
+                JOIN pg_catalog.pg_namespace AS ns ON ns.oid = ext.extnamespace
+                JOIN pg_catalog.pg_type AS typ
+                  ON typ.typnamespace = ext.extnamespace AND typ.typname = 'halfvec'
+                WHERE ext.extname = 'vector'
+                """,
+                (),
+                commit=False,
+            )
+            row = cur.fetchone()
+            cur.close()
+            schema = str(row[0]) if row and row[0] else ""
+        except Exception as exc:  # noqa: BLE001 - fail-soft fallback to vector cast
+            logger.debug("halfvec capability probe failed, using vector cast: %s", exc)
+            return ""
+        self._halfvec_schema_cache = schema
+        return schema
+
     def _run_native_vector_leg(
         self, text: str, fetch_limit: int, *, include_preferences: bool
     ) -> tuple[list[tuple[Any, ...]], Sequence[float] | None]:
@@ -2542,15 +2668,22 @@ class PostgresMemoryStore:
         try:
             embed_query = getattr(self._embedder, "embed_query", None)
             qvec = embed_query(text) if callable(embed_query) else self._embedder.embed(text)
-            if qvec and len(qvec) == self._vector_dim:
-                vec_lit = str(list(qvec))
+            vec_lit = _format_pgvector_literal(qvec, self._vector_dim)
+            if vec_lit is not None:
+                halfvec_schema = self._detect_halfvec_schema() or None
+                vector_schema = None if halfvec_schema else (self._detect_vector_schema() or None)
                 params: tuple[Any, ...] = (
                     (vec_lit, vec_lit, fetch_limit, vec_lit, vec_lit, fetch_limit, vec_lit, vec_lit, fetch_limit, fetch_limit)
                     if include_preferences
                     else (vec_lit, vec_lit, fetch_limit, vec_lit, vec_lit, fetch_limit, fetch_limit)
                 )
                 cur = self._execute(
-                    _vector_union_sql(include_preferences=include_preferences),
+                    _vector_union_sql(
+                        include_preferences=include_preferences,
+                        vector_schema=vector_schema,
+                        halfvec_schema=halfvec_schema,
+                        halfvec_dim=self._vector_dim if halfvec_schema else None,
+                    ),
                     params,
                     commit=False,
                 )
@@ -2566,6 +2699,178 @@ class PostgresMemoryStore:
         except Exception as exc:  # noqa: BLE001 - logged degradation path
             logger.debug("pgvector search leg failed, using tsv only: %s", exc)
         return [], qvec
+
+    @staticmethod
+    def _backfill_text_for_row(kind: str, raw_data: Any) -> str:
+        """Build the canonical embedding text for a Function, Fact, or Preference row."""
+        data = raw_data if isinstance(raw_data, dict) else json.loads(raw_data)
+        if not isinstance(data, dict):
+            return ""
+        if kind == "function":
+            func = Function.from_dict(data)
+            return (
+                f"{func.name} {func.domain or ''} "
+                + " ".join(
+                    fv.desc
+                    for role in (func.trigger, func.condition, func.action, func.benefit)
+                    for fv in role
+                    if fv.status == "active"
+                )
+            ).strip()
+        if kind == "fact":
+            return _fact_search_text(Fact.from_dict(data)).strip()
+        if kind == "preference":
+            return _preference_search_text(Preference.from_dict(data)).strip()
+        return ""
+
+    def _embed_backfill_items(self, items: list[tuple[str, str]]) -> dict[str, str]:
+        """Embed a batch of ``(row_id, text)`` pairs into pgvector text literals."""
+        embedder = self._embedder
+        if embedder is None or not items or self._vector_dim <= 0:
+            return {}
+        embed_batch = getattr(embedder, "embed_documents", None) or (
+            getattr(embedder, "embed_batch", None)
+            if getattr(embedder, "is_dense", False)
+            else None
+        )
+        encoded: dict[str, str] = {}
+        if callable(embed_batch):
+            try:
+                vecs = embed_batch([body for _, body in items])
+                if vecs is not None and hasattr(vecs, "__len__") and len(vecs) == len(items):
+                    for (row_id, _), vec in zip(items, vecs):
+                        vec_lit = _format_pgvector_literal(vec, self._vector_dim)
+                        if vec_lit is not None:
+                            encoded[row_id] = vec_lit
+                    return encoded
+            except Exception as exc:  # noqa: BLE001 - fall back to per-item embed
+                logger.debug("batch backfill embedding failed, retrying per-row: %s", exc)
+        for row_id, body in items:
+            try:
+                vec = embedder.embed(body)
+                vec_lit = _format_pgvector_literal(vec, self._vector_dim)
+                if vec_lit is not None:
+                    encoded[row_id] = vec_lit
+            except Exception as exc:  # noqa: BLE001 - best-effort per-row backfill
+                logger.debug("backfill embed failed for %s: %s", row_id, exc)
+        return encoded
+
+    def _backfill_table_batch(
+        self,
+        *,
+        kind: str,
+        count_key: str,
+        table_name: str,
+        batch_limit: int,
+        context: AuthorizationContext,
+        counts: dict[str, int],
+    ) -> tuple[int, int]:
+        """Backfill up to *batch_limit* NULL-embedding rows for one table.
+
+        Returns ``(rows_scanned, rows_updated)``.
+        """
+        cur = self._execute(
+            f"SELECT t.id, t.data FROM {table_name} t "
+            f"WHERE {_acl_scope_sql('t')} AND t.embedding IS NULL "
+            "ORDER BY t.updated_at DESC NULLS LAST, t.id LIMIT %s",
+            (batch_limit,),
+            commit=False,
+        )
+        rows = list(cur.fetchall())
+        cur.close()
+        if not rows:
+            return 0, 0
+        counts["scanned"] += len(rows)
+        items: list[tuple[str, str]] = []
+        for row_id, raw_data in rows:
+            try:
+                body = self._backfill_text_for_row(kind, raw_data)
+            except Exception as exc:  # noqa: BLE001 - skip malformed row safely
+                logger.debug("backfill text extraction failed for %s/%s: %s", kind, row_id, exc)
+                counts["failed"] += 1
+                continue
+            if body:
+                items.append((str(row_id), body))
+        if not items:
+            return len(rows), 0
+        vectors = self._embed_backfill_items(items)
+        counts["failed"] += len(items) - len(vectors)
+        if not vectors:
+            return len(rows), 0
+        vector_schema = self._detect_vector_schema()
+        vec_cast = f"{_quote_pg_ident(vector_schema)}.vector" if vector_schema else "vector"
+        updated = 0
+        with self._pool_manager.transaction(self._bind_transaction_scope, context) as (_, wcur):
+            for row_id, vec_lit in vectors.items():
+                wcur.execute(
+                    f"UPDATE {table_name} SET embedding = %s::{vec_cast} "
+                    f"WHERE {_acl_scope_sql(table_name)} "
+                    "AND id = %s AND embedding IS NULL",
+                    (vec_lit, row_id),
+                )
+                if getattr(wcur, "rowcount", 0) > 0:
+                    updated += 1
+        counts["updated"] += updated
+        counts[count_key] += updated
+        return len(rows), updated
+
+    def backfill_missing_embeddings(self, limit: int = 100) -> dict[str, int]:
+        """Re-embed ACL-visible rows whose ``embedding IS NULL`` (e.g., post-inbound sync).
+
+        Updates ONLY the ``embedding`` column without enabling local sync
+        capture, so backfilling inbound-synced rows never triggers echo outbox
+        events. Uses fair two-pass scheduling across Functions, Facts, and
+        Preferences so un-embeddable rows in one table cannot starve others.
+        """
+        counts = {
+            "scanned": 0,
+            "updated": 0,
+            "functions": 0,
+            "facts": 0,
+            "preferences": 0,
+            "failed": 0,
+        }
+        if self._vector_dim <= 0 or self._embedder is None or limit <= 0:
+            return counts
+        context = self._authorization_context()
+        remaining = int(limit)
+        table_specs = (
+            ("function", "functions", "memplex_functions"),
+            ("fact", "facts", "memplex_facts"),
+            ("preference", "preferences", "memplex_preferences"),
+        )
+        # Pass 1: fair share per table so empty/failing rows in one table never starve others.
+        saturated: list[tuple[str, str, str]] = []
+        for idx, (kind, count_key, table_name) in enumerate(table_specs):
+            if remaining <= 0:
+                break
+            tables_left = len(table_specs) - idx
+            share = max(1, (remaining + tables_left - 1) // tables_left)
+            scanned, updated = self._backfill_table_batch(
+                kind=kind,
+                count_key=count_key,
+                table_name=table_name,
+                batch_limit=share,
+                context=context,
+                counts=counts,
+            )
+            remaining -= scanned
+            if scanned == share and updated > 0:
+                saturated.append((kind, count_key, table_name))
+        # Pass 2: spend leftover budget on tables that hit their Pass 1 share and made progress.
+        for kind, count_key, table_name in saturated:
+            if remaining <= 0:
+                break
+            scanned, _updated = self._backfill_table_batch(
+                kind=kind,
+                count_key=count_key,
+                table_name=table_name,
+                batch_limit=remaining,
+                context=context,
+                counts=counts,
+            )
+            remaining -= scanned
+        return counts
 
     def vector_search(self, text: str, top_k: int = 5) -> list[SearchResult]:
         """Hybrid search: tsvector/CJK full-text + native pgvector cosine.
@@ -3440,7 +3745,13 @@ class PostgresMemoryStore:
             if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
                 row["provenance"]["source_document_id"] = digest
             passages.append(row)
-        return rank_session_passages(text, passages, top_k, conversations_only=conversations_only)
+        return rank_session_passages(
+            text,
+            passages,
+            top_k,
+            conversations_only=conversations_only,
+            embedder=self._embedder,
+        )
 
     def read_context_nodes(
         self, memory_ids: Sequence[str]

@@ -392,3 +392,150 @@ def test_state_transition_queries_trigger_source_dates():
     assert needs_source_dates("数据库后来换成什么了？")
     assert needs_source_dates("服务状态变更成什么样了？")
     assert not needs_source_dates("How does the retry backoff work?")
+
+
+def test_rank_session_passages_fuses_dense_embeddings_for_zero_overlap_paraphrase():
+    from memplex.retrieval.session_evidence import rank_session_passages
+
+    class _SemanticStubEmbedder:
+        is_dense = True
+
+        def embed_query(self, text: str) -> list[float]:
+            low = text.lower()
+            if "workout" in low or "gym" in low or "fitness" in low:
+                return [1.0, 0.0, 0.0]
+            return [0.0, 1.0, 0.0]
+
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            out = []
+            for t in texts:
+                low = t.lower()
+                if "riverside fitness" in low or "ironhaus" in low:
+                    out.append([1.0, 0.0, 0.0])
+                else:
+                    out.append([0.0, 1.0, 0.0])
+            return out
+
+    rows = [
+        {
+            "id": "p1",
+            "raw_text": "User: First session at Riverside Fitness with the new membership.",
+            "origin_session": "s1",
+            "trust_tier": 4,
+        },
+        {
+            "id": "p2",
+            "raw_text": "User: Cooked pasta with basil and garlic for dinner.",
+            "origin_session": "s2",
+            "trust_tier": 4,
+        },
+    ]
+    # Pure lexical BM25 misses zero-overlap query "Which gym do I go to?".
+    lexical_hits = rank_session_passages(
+        "Which gym do I go to?", rows, limit=2, conversations_only=False, embedder=None
+    )
+    assert lexical_hits == []
+
+    # Dense semantic fusion recovers the zero-overlap paraphrase session.
+    dense_hits = rank_session_passages(
+        "Which gym do I go to?",
+        rows,
+        limit=2,
+        conversations_only=False,
+        embedder=_SemanticStubEmbedder(),
+    )
+    assert len(dense_hits) == 1
+    assert dense_hits[0].func_id == "p1"
+    assert "Riverside Fitness" in dense_hits[0].summary
+
+
+def test_lite_store_set_embedder_wires_dense_session_evidence_and_caches(tmp_path):
+    """LiteMemoryStore.set_embedder activates dense session recall (NumPy-safe & cached)."""
+    import numpy as np
+
+    from memplex.models import Paragraph
+    from memplex.storage.lite.store import LiteMemoryStore
+
+    doc_embed_calls = {"n": 0}
+
+    class _NumpyDenseEmbedder:
+        is_dense = True
+
+        def embed_query(self, text: str):
+            low = text.lower()
+            if "gym" in low or "workout" in low:
+                return np.array([1.0, 0.0, 0.0], dtype=np.float32)
+            return np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+        def embed_documents(self, texts: list[str]):
+            doc_embed_calls["n"] += len(texts)
+            vecs = []
+            for t in texts:
+                low = t.lower()
+                if "riverside fitness" in low:
+                    vecs.append([1.0, 0.0, 0.0])
+                else:
+                    vecs.append([0.0, 1.0, 0.0])
+            return np.array(vecs, dtype=np.float32)
+
+    store = LiteMemoryStore(path=tmp_path / "lite_dense_sess.json")
+    store.persist_paragraphs(
+        [
+            Paragraph(
+                id="p1",
+                source="sess-1",
+                section="",
+                raw_text="User: First session at Riverside Fitness with the new membership.",
+            )
+        ],
+        trust_tier=4,
+        source_hint="sess-1",
+    )
+    store.persist_paragraphs(
+        [
+            Paragraph(
+                id="p2",
+                source="sess-2",
+                section="",
+                raw_text="User: Cooked pasta with basil and garlic for dinner.",
+            )
+        ],
+        trust_tier=4,
+        source_hint="sess-2",
+    )
+
+    # Without dense embedder, zero-overlap lexical search returns nothing.
+    assert (
+        store.search_session_evidence(
+            "Which gym do I go to?",
+            top_k=2,
+            conversations_only=False,
+            eligible=lambda _row: True,
+        )
+        == []
+    )
+
+    # After set_embedder, LiteMemoryStore forwards the dense embedder into rank_session_passages.
+    embedder = _NumpyDenseEmbedder()
+    store.set_embedder(embedder)
+    hits1 = store.search_session_evidence(
+        "Which gym do I go to?",
+        top_k=2,
+        conversations_only=False,
+        eligible=lambda _row: True,
+    )
+    assert len(hits1) == 1
+    assert "Riverside Fitness" in hits1[0].summary
+    calls_after_first = doc_embed_calls["n"]
+    assert calls_after_first > 0
+
+    # Second query hits the bounded per-embedder LRU cache (zero redundant document embeds).
+    hits2 = store.search_session_evidence(
+        "Which workout club do I visit?",
+        top_k=2,
+        conversations_only=False,
+        eligible=lambda _row: True,
+    )
+    assert len(hits2) == 1
+    assert "Riverside Fitness" in hits2[0].summary
+    assert doc_embed_calls["n"] == calls_after_first

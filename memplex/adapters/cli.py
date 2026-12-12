@@ -1363,6 +1363,44 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         raw_service.stop()
 
 
+def cmd_embedding(args: argparse.Namespace) -> int:
+    """Inspect or bootstrap local dense semantic embedding runtimes."""
+    from memplex.config import load_config
+    from memplex.retrieval.onnx_bootstrap import (
+        DEFAULT_ONNX_PRESET,
+        bootstrap_dense_embedding,
+        inspect_embedding_runtime,
+    )
+
+    action = getattr(args, "embedding_command", None) or "status"
+    cfg = load_config(getattr(args, "config", None))
+    cache_dir = getattr(args, "cache_dir", None)
+    if action == "status":
+        report = inspect_embedding_runtime(
+            config_model=cfg.embedding.model,
+            dimension=cfg.embedding.dimension,
+            cache_dir=cache_dir,
+        )
+        print(_fmt(report, args.output))
+        return 0
+    if action == "setup":
+        try:
+            result = bootstrap_dense_embedding(
+                backend=getattr(args, "backend", "auto"),
+                preset=getattr(args, "preset", DEFAULT_ONNX_PRESET),
+                cache_dir=cache_dir,
+                endpoint=getattr(args, "endpoint", None),
+                force=bool(getattr(args, "force", False)),
+            )
+        except Exception as exc:  # noqa: BLE001 - surface clean operator error
+            print(_fmt({"status": "error", "error": str(exc)}, args.output))
+            return 1
+        print(_fmt(result, args.output))
+        return 0
+    print(_fmt({"error": f"Unknown embedding subcommand: {action}"}, args.output))
+    return 1
+
+
 def cmd_scope(args: argparse.Namespace) -> int:
     """Visibility-first scope commands."""
     from memplex.product import scope_catalog, scope_explain, scope_preview
@@ -1920,6 +1958,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_sync_parsers(sub)
     _add_storage_parsers(sub)
     _add_operations_parsers(sub)
+    _add_embedding_parsers(sub)
     _add_benchmark_parsers(sub)
 
     return parser
@@ -2301,6 +2340,53 @@ def _add_operations_parsers(sub: argparse._SubParsersAction) -> None:
     operations_sub.add_parser("alerts-check", help="Verify packaged Prometheus alert rules")
 
 
+def _add_embedding_parsers(sub: argparse._SubParsersAction) -> None:
+    """embedding (nested: status / setup) -- zero-PyTorch local dense embedding bootstrap."""
+    from memplex.retrieval.onnx_bootstrap import DEFAULT_ONNX_PRESET
+
+    p_emb = sub.add_parser("embedding", help="Inspect or bootstrap local dense embeddings")
+    emb_sub = p_emb.add_subparsers(dest="embedding_command", help="Embedding command")
+
+    p_emb_status = emb_sub.add_parser(
+        "status", help="Show active embedding backend and local dense cache readiness"
+    )
+    p_emb_status.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Override local ONNX cache directory (default: ~/.cache/memplex/onnx)",
+    )
+
+    p_emb_setup = emb_sub.add_parser(
+        "setup", help="Download/warm a local zero-PyTorch dense embedding model"
+    )
+    p_emb_setup.add_argument(
+        "--preset",
+        default=DEFAULT_ONNX_PRESET,
+        help="Curated preset (bge-small-en|bge-small-zh|minilm|e5-small) or HuggingFace org/repo",
+    )
+    p_emb_setup.add_argument(
+        "--backend",
+        choices=["auto", "local-onnx", "fastembed"],
+        default="auto",
+        help="Dense backend to bootstrap (default: auto)",
+    )
+    p_emb_setup.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Cache directory for downloaded ONNX/fastembed weights",
+    )
+    p_emb_setup.add_argument(
+        "--endpoint",
+        default=None,
+        help="HuggingFace-compatible HTTPS base URL or mirror (also: HF_ENDPOINT)",
+    )
+    p_emb_setup.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-download even when cached model and manifest already match",
+    )
+
+
 def _add_benchmark_parsers(sub: argparse._SubParsersAction) -> None:
     """benchmark (nested: list / run) -- evaluation harness, source checkout only."""
     p_bench = sub.add_parser("benchmark", help="Benchmarks (available from the source checkout)")
@@ -2384,6 +2470,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "sync": cmd_sync,
         "storage": cmd_storage,
         "operations": cmd_operations,
+        "embedding": cmd_embedding,
         "benchmark": cmd_benchmark,
         "setup": cmd_setup,
         "install": cmd_setup,

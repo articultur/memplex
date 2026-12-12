@@ -1788,7 +1788,7 @@ def test_migration_plan_and_dry_run_on_empty_schema_are_read_only(migration_dsn)
     plan = runner.plan()
     dry_run = runner.apply(dry_run=True)
 
-    assert [item.version for item in plan.pending] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert [item.version for item in plan.pending] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     assert dry_run == plan
     assert not _migration_table_exists(migration_dsn, "memplex_schema_migrations")
 
@@ -1837,6 +1837,8 @@ def test_recognised_pre_g002_catalogue_upgrades_atomically(migration_dsn):
         (6, "executed"),
         (7, "executed"),
         (8, "executed"),
+        (9, "executed"),
+        (10, "executed"),
     ]
     conn = psycopg2.connect(migration_dsn)
     try:
@@ -1865,7 +1867,7 @@ def test_recognised_post_g002_catalogue_adopts_then_applies_integrity(migration_
     runner = PostgresMigrationRunner(migration_dsn)
     plan = runner.plan()
     assert plan.current_version == 2
-    assert [migration.version for migration in plan.pending] == [3, 4, 5, 6, 7, 8]
+    assert [migration.version for migration in plan.pending] == [3, 4, 5, 6, 7, 8, 9, 10]
     assert not _migration_table_exists(migration_dsn, "memplex_schema_migrations")
 
     result = runner.apply()
@@ -1880,6 +1882,8 @@ def test_recognised_post_g002_catalogue_adopts_then_applies_integrity(migration_
         (6, "executed"),
         (7, "executed"),
         (8, "executed"),
+        (9, "executed"),
+        (10, "executed"),
     ]
     assert _migration_table_exists(migration_dsn, "feedback")
 
@@ -1905,9 +1909,9 @@ def test_v3_catalogue_upgrades_to_v4_with_function_and_virtual_edge_targets(migr
 
     plan = PostgresMigrationRunner(migration_dsn).plan()
     assert plan.current_version == 3
-    assert [migration.version for migration in plan.pending] == [4, 5, 6, 7, 8]
+    assert [migration.version for migration in plan.pending] == [4, 5, 6, 7, 8, 9, 10]
     assert PostgresMigrationRunner(migration_dsn).apply().state == "ready"
-    assert _ledger_rows(migration_dsn)[-1] == (8, "executed")
+    assert _ledger_rows(migration_dsn)[-1] == (10, "executed")
     assert _admin_query(
         migration_dsn,
         "SELECT edge_type, target_function FROM memplex_edges ORDER BY edge_type",
@@ -1927,6 +1931,8 @@ def test_v4_upgrades_atomically_to_reliable_sync_v5(migration_dsn):
         (6, "executed"),
         (7, "executed"),
         (8, "executed"),
+        (9, "executed"),
+        (10, "executed"),
     ]
     assert _admin_query(
         migration_dsn,
@@ -4421,7 +4427,7 @@ def test_0004_runner_reads_hidden_typed_domains_with_python_runtime_semantics(mi
             ("memplex_edges", True),
             ("memplex_functions", True),
         ]
-        assert _ledger_rows(migration_dsn)[-1] == (8, "executed")
+        assert _ledger_rows(migration_dsn)[-1] == (10, "executed")
     finally:
         _restore_v3_catalogue_owner_and_drop_role(migration_dsn, role, original_owner)
 
@@ -4784,6 +4790,8 @@ def test_two_runners_converge_to_one_contiguous_ledger(migration_dsn):
         (6, "executed"),
         (7, "executed"),
         (8, "executed"),
+        (9, "executed"),
+        (10, "executed"),
     ]
 
 
@@ -4806,6 +4814,8 @@ def test_second_apply_preserves_catalogue_ledger_modes_and_applied_at(migration_
         (6, "executed"),
         (7, "executed"),
         (8, "executed"),
+        (9, "executed"),
+        (10, "executed"),
     ]
 
 
@@ -4998,7 +5008,7 @@ def test_exact_runtime_v1_catalogue_is_a_known_upgrade_baseline(migration_dsn, w
     runner = PostgresMigrationRunner(migration_dsn)
     plan = runner.plan()
     assert plan.current_version == 2
-    assert [migration.version for migration in plan.pending] == [3, 4, 5, 6, 7, 8]
+    assert [migration.version for migration in plan.pending] == [3, 4, 5, 6, 7, 8, 9, 10]
     assert runner.status() == plan
     assert runner.apply(dry_run=True) == plan
     assert runner.apply().state == "ready"
@@ -5127,7 +5137,7 @@ def test_runner_confines_a_quoted_target_schema_before_reading_ledger(pg_dsn):
         runner = PostgresMigrationRunner(pg_dsn, connection_factory=target_then_source_factory)
         plan = runner.plan()
         assert plan.current_version == 2
-        assert [migration.version for migration in plan.pending] == [3, 4, 5, 6, 7, 8]
+        assert [migration.version for migration in plan.pending] == [3, 4, 5, 6, 7, 8, 9, 10]
         assert runner.apply().state == "ready"
         assert _migration_ledger_digest(pg_dsn, source_factory) == source_before
         assert PostgresMigrationRunner(pg_dsn, connection_factory=source_factory).status().state == "ready"
@@ -5997,6 +6007,14 @@ def test_managed_partition_child_fails_closed_for_every_runner_mode(migration_ds
             visibility TEXT NOT NULL,
             source_agent TEXT NOT NULL,
             source_session TEXT NOT NULL,
+            search_tsv TSVECTOR GENERATED ALWAYS AS (
+                to_tsvector('simple',
+                    coalesce(data->>'subject', '') || ' ' ||
+                    coalesce(data->>'predicate', '') || ' ' ||
+                    coalesce(data->>'object', data->>'object_', '') || ' ' ||
+                    coalesce(data->>'name', '')
+                )
+            ) STORED,
             PRIMARY KEY (tenant_id, id)
         ) PARTITION BY LIST (id);
         ALTER TABLE g003_partition_parent
@@ -10284,11 +10302,11 @@ def test_migration_0008_upgrades_v7_pgvector_schema_to_typed_vectors_and_hnsw(
     before = runner.status()
     assert before.state == "upgrade_required"
     assert before.current_version == 7
-    assert [m.version for m in before.pending] == [8]
+    assert [m.version for m in before.pending] == [8, 9, 10]
 
     after = runner.apply()
     assert after.state == "ready"
-    assert after.current_version == 8
+    assert after.current_version == 10
     assert after.pending == ()
     assert runner.status().state == "ready"
 
@@ -10451,3 +10469,500 @@ def test_migration_0008_cjk_unnamed_function_and_clears_stale_typed_embedding(
         assert "fact-stale-vec" not in [h.func_id for h in alice.vector_search("vienna", top_k=5)]
     finally:
         resources.close()
+
+
+def test_migration_0009_typed_search_tsv_gin_v8_upgrade_and_null_embedding_backfill(
+    pg_function_dsn,
+):
+    """Migration 0009 live PG verification:
+    1) Live v8+pgvector -> v9 upgrade mounts stored search_tsv + GIN indexes
+       (fts_facts_idx, fts_preferences_idx) while preserving embedding columns.
+    2) backfill_missing_embeddings() re-embeds ACL-visible NULL-embedding rows
+       (functions/facts/preferences) without emitting outbox echo events or
+       leaking across tenants."""
+    if not _vector_extension_is_available(pg_function_dsn):
+        pytest.skip("pgvector is unavailable in this PostgreSQL build")
+
+    from memplex.models import Fact, Function, Preference, SourceDocument
+    from memplex.storage.postgres_sync import SyncCapturePolicy
+
+    migrations = discover_migrations()
+    for migration in migrations[:8]:
+        _migration_execute(pg_function_dsn, _body_for_execution(migration).decode("utf-8"))
+    values = ",\n".join(
+        "("
+        + ", ".join(
+            (
+                str(migration.version),
+                repr(migration.name),
+                repr(migration.checksum),
+                "CURRENT_TIMESTAMP",
+                "'executed'",
+                "NULL",
+            )
+        )
+        + ")"
+        for migration in migrations[:8]
+    )
+    vector_digest = hashlib.sha256(b"pgvector:4").hexdigest()
+    _migration_execute(
+        pg_function_dsn,
+        f"""
+        CREATE TABLE memplex_schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            checksum TEXT NOT NULL,
+            applied_at TIMESTAMPTZ NOT NULL,
+            execution_mode TEXT NOT NULL,
+            baseline_fingerprint TEXT
+        );
+        INSERT INTO memplex_schema_migrations
+            (version, name, checksum, applied_at, execution_mode, baseline_fingerprint)
+        VALUES {values};
+        CREATE EXTENSION IF NOT EXISTS vector;
+        ALTER TABLE memplex_functions ADD COLUMN embedding vector(4);
+        ALTER TABLE memplex_facts ADD COLUMN embedding vector(4);
+        ALTER TABLE memplex_preferences ADD COLUMN embedding vector(4);
+        CREATE INDEX memplex_facts_embedding_hnsw_idx ON memplex_facts USING hnsw (embedding vector_cosine_ops);
+        CREATE INDEX memplex_preferences_embedding_hnsw_idx ON memplex_preferences USING hnsw (embedding vector_cosine_ops);
+        INSERT INTO memplex_schema_capabilities
+            (capability_name, parameter_digest, applied_at)
+        VALUES ('pgvector_embedding', '{vector_digest}', CURRENT_TIMESTAMP);
+        """,
+    )
+
+    runner = PostgresMigrationRunner(pg_function_dsn)
+    before = runner.status()
+    assert before.state == "upgrade_required"
+    assert [m.version for m in before.pending] == [9, 10]
+    after = runner.apply()
+    assert after.state == "ready"
+    assert after.current_version == 10
+    assert runner.status().state == "ready"
+
+    conn = psycopg2.connect(pg_function_dsn)
+    try:
+        cur = conn.cursor()
+        for idx_name in (
+            "fts_facts_idx",
+            "fts_preferences_idx",
+            "memplex_functions_embedding_hnsw_idx",
+        ):
+            cur.execute("SELECT to_regclass(%s)", (idx_name,))
+            assert cur.fetchone()[0] is not None, f"v8->v10 missed {idx_name}"
+        cur.execute("SELECT memplex_configure_sync_local_identity('node-backfill')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    class _Dim4Embedder:
+        def embed(self, text: str) -> list[float]:
+            low = text.lower()
+            return [
+                1.0 if "quasar" in low else 0.0,
+                1.0 if "nebulon" in low else 0.0,
+                1.0 if "solaris" in low else 0.0,
+                0.05,
+            ]
+
+        def embed_query(self, text: str) -> list[float]:
+            return self.embed(text)
+
+    resources = _ready_resources(pg_function_dsn, 4)
+    try:
+        store = PostgresMemoryStore(
+            dsn=pg_function_dsn,
+            ready_pool=resources.ready_pool,
+            embedder=_Dim4Embedder(),
+            sync_capture_policy=SyncCapturePolicy(mode="required", local_node_id="node-backfill"),
+        )
+        ctx_a = _authorization(tenant="t-backfill-a", subject="alice", workspace="w1", session="s1")
+        ctx_b = _authorization(tenant="t-backfill-b", subject="bob", workspace="w2", session="s2")
+        alice = store.authorized(ctx_a)
+        bob = store.authorized(ctx_b)
+
+        alice.add(
+            Function(id="fn-bf", name="Quasar Protocol", name_normalized="quasar protocol"),
+            SourceDocument(type="test"),
+        )
+        alice.add_fact(
+            Fact(id="fact-bf", name="Nebulon Fact", subject="Nebulon", predicate="runs", object_="pg16")
+        )
+        alice.add_preference(
+            Preference(id="pref-bf", name="Solaris Pref", aspect="theme", preference="Solaris dark")
+        )
+        bob.add_fact(
+            Fact(id="fact-bob", name="Bob Fact", subject="Nebulon", predicate="uses", object_="other")
+        )
+
+        # Verify Migration 0009 GIN-backed lexical search on stored search_tsv.
+        assert "fact-bf" in [h.func_id for h in alice.fts_search("Nebulon", top_k=5)]
+        assert "pref-bf" in [h.func_id for h in alice.fts_search("Solaris", top_k=5)]
+
+        # Simulate inbound sync clearing embedding = NULL across all 3 tables.
+        _migration_execute(
+            pg_function_dsn,
+            """
+            UPDATE memplex_functions SET embedding = NULL WHERE id = 'fn-bf';
+            UPDATE memplex_facts SET embedding = NULL WHERE id IN ('fact-bf', 'fact-bob');
+            UPDATE memplex_preferences SET embedding = NULL WHERE id = 'pref-bf';
+            """,
+        )
+        outbox_before = _admin_query(
+            pg_function_dsn, "SELECT COUNT(*) FROM memplex_sync_outbox"
+        )[0][0]
+
+        stats = alice.backfill_missing_embeddings(limit=50)
+        assert stats["scanned"] == 3
+        assert stats["updated"] == 3
+        assert stats["functions"] == 1
+        assert stats["facts"] == 1
+        assert stats["preferences"] == 1
+        assert stats["failed"] == 0
+
+        # Outbox must NOT have gained echo events from embedding backfill!
+        outbox_after = _admin_query(
+            pg_function_dsn, "SELECT COUNT(*) FROM memplex_sync_outbox"
+        )[0][0]
+        assert outbox_after == outbox_before
+
+        # Tenant B's fact must still have embedding IS NULL (ACL isolation!).
+        assert _admin_query(
+            pg_function_dsn,
+            "SELECT embedding IS NULL FROM memplex_facts WHERE id = 'fact-bob'",
+        ) == [(True,)]
+        assert _admin_query(
+            pg_function_dsn,
+            "SELECT embedding IS NOT NULL FROM memplex_facts WHERE id = 'fact-bf'",
+        ) == [(True,)]
+        # Semantic search recovers the backfilled rows.
+        assert "fn-bf" in [h.func_id for h in alice.vector_search("quasar", top_k=5)]
+        assert "fact-bf" in [h.func_id for h in alice.vector_search("nebulon", top_k=5)]
+        assert "pref-bf" in [h.func_id for h in alice.vector_search("solaris", top_k=5)]
+
+        # Regressions:
+        # 1) NumPy 2.x float32 ndarray batch embedder backfills cleanly without ValueError/repr bugs.
+        # 2) Un-embeddable empty Functions never starve Facts/Preferences in backfill_missing_embeddings.
+        # 3) Inbound-synced unnamed CJK Function without trigger_text/action_text still matches CJK fallback.
+        import numpy as np
+
+        class _NumpyBatchEmbedder:
+            is_dense = True
+
+            def embed(self, text: str):
+                return np.array([0.2, 0.4, 0.6, 0.8], dtype=np.float32)
+
+            def embed_documents(self, texts: list[str]):
+                return np.array([[0.2, 0.4, 0.6, 0.8] for _ in texts], dtype=np.float32)
+
+        _migration_execute(
+            pg_function_dsn,
+            """
+            INSERT INTO memplex_functions
+                (tenant_id, id, data, owner_subject, workspace, visibility, source_agent, source_session, embedding)
+            VALUES
+                ('t-backfill-a', 'fn-empty-1', '{"id": "fn-empty-1", "name": ""}'::jsonb, 'alice', 'w1', 'workspace', '', '', NULL),
+                ('t-backfill-a', 'fn-empty-2', '{"id": "fn-empty-2", "name": ""}'::jsonb, 'alice', 'w1', 'workspace', '', '', NULL),
+                ('t-backfill-a', 'fn-cjk-inbound', '{"id": "fn-cjk-inbound", "name": "", "trigger": [{"desc": "部署量子集群失败"}], "action": [{"desc": "回滚配置"}]}'::jsonb, 'alice', 'w1', 'workspace', '', '', NULL);
+            UPDATE memplex_facts SET embedding = NULL WHERE id = 'fact-bf';
+            """,
+        )
+        store.set_embedder(_NumpyBatchEmbedder())
+        # Inbound-synced CJK Function lacking trigger_text must still be recalled by CJK fallback.
+        cjk_hits = [h.func_id for h in alice.fts_search("量子集群", top_k=5)]
+        assert "fn-cjk-inbound" in cjk_hits
+
+        # With limit=4 and 2 un-embeddable empty Functions, fair pass-1 still backfills fact-bf & fn-cjk-inbound.
+        fair_stats = alice.backfill_missing_embeddings(limit=4)
+        assert fair_stats["facts"] == 1
+        assert fair_stats["updated"] >= 1
+        assert _admin_query(
+            pg_function_dsn,
+            "SELECT embedding IS NOT NULL FROM memplex_facts WHERE id = 'fact-bf'",
+        ) == [(True,)]
+    finally:
+        resources.close()
+
+
+def test_pgvector_confined_search_path_excludes_public_for_search_and_backfill(
+    pg_server_dsn,
+):
+    """Live PG16 confined-schema probe: when pgvector is installed in public (or any
+    schema outside the tenant's confined search_path), low-dim (D <= 2000) native
+    pgvector cosine search AND backfill_missing_embeddings both succeed via
+    schema-qualified OPERATOR("schema".<=>) and %s::"schema".vector."""
+    if not _vector_extension_is_available(pg_server_dsn):
+        pytest.skip("pgvector is unavailable in this PostgreSQL build")
+
+    from memplex.models import Fact, Function, Preference, SourceDocument
+
+    confined_schema = f"g003_confined_vec_{uuid.uuid4().hex}"
+    created_ext_in_public = False
+    ext_schema = ""
+
+    admin_conn = psycopg2.connect(pg_server_dsn)
+    try:
+        cur = admin_conn.cursor()
+        cur.execute(
+            """
+            SELECT ns.nspname
+            FROM pg_catalog.pg_extension AS ext
+            JOIN pg_catalog.pg_namespace AS ns ON ns.oid = ext.extnamespace
+            WHERE ext.extname = 'vector'
+            """
+        )
+        row = cur.fetchone()
+        if row and row[0]:
+            ext_schema = str(row[0])
+        else:
+            cur.execute("CREATE EXTENSION vector SCHEMA public")
+            ext_schema = "public"
+            created_ext_in_public = True
+        cur.execute(pg_sql.SQL("CREATE SCHEMA {}").format(pg_sql.Identifier(confined_schema)))
+        admin_conn.commit()
+        cur.close()
+    finally:
+        admin_conn.close()
+
+    confined_dsn = psycopg2.extensions.make_dsn(
+        pg_server_dsn, options=f"-c search_path={confined_schema}"
+    )
+    assert ext_schema and ext_schema != confined_schema
+
+    class _ZeroOverlap4DEmbedder:
+        def embed(self, text: str) -> list[float]:
+            low = text.lower()
+            return [
+                1.0 if any(w in low for w in ("phoenix", "bird")) else 0.0,
+                1.0 if any(w in low for w in ("aurora", "sky")) else 0.0,
+                1.0 if any(w in low for w in ("matcha", "beverage")) else 0.0,
+                0.05,
+            ]
+
+        def embed_query(self, text: str) -> list[float]:
+            return self.embed(text)
+
+    resources = None
+    try:
+        resources = _ready_resources(confined_dsn, 4)
+        store = PostgresMemoryStore(
+            dsn=confined_dsn,
+            ready_pool=resources.ready_pool,
+            embedder=_ZeroOverlap4DEmbedder(),
+        )
+        ctx = _authorization(
+            tenant="t-confined", subject="alice", workspace="w-confined", session="s1"
+        )
+        alice = store.authorized(ctx)
+        alice.add(
+            Function(id="fn-phoenix", name="Phoenix", name_normalized="phoenix"),
+            SourceDocument(type="test"),
+        )
+        alice.add_fact(
+            Fact(
+                id="fact-aurora",
+                name="Aurora",
+                subject="Aurora",
+                predicate="is",
+                object_="northern lights",
+            )
+        )
+        alice.add_preference(
+            Preference(
+                id="pref-matcha",
+                name="Matcha",
+                aspect="drink",
+                preference="Matcha tea",
+            )
+        )
+
+        # Confirm search_path truly excludes the pgvector extension schema.
+        probe_conn = psycopg2.connect(confined_dsn)
+        try:
+            probe_cur = probe_conn.cursor()
+            probe_cur.execute("SHOW search_path")
+            assert ext_schema not in str(probe_cur.fetchone()[0])
+            probe_cur.close()
+        finally:
+            probe_conn.close()
+
+        # Zero lexical overlap queries must rank the semantically matching row first via native pgvector.
+        fn_hits = [h.func_id for h in alice.vector_search("bird", top_k=5)]
+        fact_hits = [h.func_id for h in alice.vector_search("sky", top_k=5)]
+        pref_hits = [h.func_id for h in alice.vector_search("beverage", top_k=5)]
+        assert store._vector_schema_cache == ext_schema
+        assert fn_hits and fn_hits[0] == "fn-phoenix"
+        assert fact_hits and fact_hits[0] == "fact-aurora"
+        assert pref_hits and pref_hits[0] == "pref-matcha"
+
+        # Backfill under confined search_path must qualify %s::"schema".vector and recover all 3 rows.
+        _migration_execute(
+            confined_dsn,
+            """
+            UPDATE memplex_functions SET embedding = NULL WHERE id = 'fn-phoenix';
+            UPDATE memplex_facts SET embedding = NULL WHERE id = 'fact-aurora';
+            UPDATE memplex_preferences SET embedding = NULL WHERE id = 'pref-matcha';
+            """,
+        )
+        stats = alice.backfill_missing_embeddings(limit=20)
+        assert stats["scanned"] == 3
+        assert stats["updated"] == 3
+        assert stats["functions"] == 1
+        assert stats["facts"] == 1
+        assert stats["preferences"] == 1
+        assert stats["failed"] == 0
+        assert alice.vector_search("sky", top_k=5)[0].func_id == "fact-aurora"
+
+        # Live EXPLAIN check: OPERATOR("schema".<=>) with single-key inner ORDER BY
+        # must remain eligible for the HNSW index scan under confined search_path.
+        from memplex.storage.postgres import _vector_union_sql
+
+        explain_conn = psycopg2.connect(confined_dsn)
+        try:
+            explain_cur = explain_conn.cursor()
+            explain_cur.execute(
+                pg_sql.SQL(
+                    """
+                    INSERT INTO memplex_facts
+                        (id, data, embedding, tenant_id, owner_subject, workspace,
+                         visibility, source_agent, source_session)
+                    SELECT
+                        'fact-hnsw-' || gs,
+                        '{{}}'::jsonb,
+                        ('[' || ((gs * 17) % 100) / 100.0 || ',' || ((gs * 31) % 100) / 100.0
+                         || ',' || ((gs * 47) % 100) / 100.0 || ',0.10]')::{}.vector,
+                        't-confined', 'alice', 'w-confined', 'user', 'a', 's1'
+                    FROM generate_series(1, 800) AS gs
+                    """
+                ).format(pg_sql.Identifier(ext_schema))
+            )
+            explain_conn.commit()
+            explain_cur.execute("ANALYZE memplex_facts")
+            explain_cur.execute(
+                """
+                SELECT
+                    set_config('memplex.tenant_id', 't-confined', false),
+                    set_config('memplex.subject_id', 'alice', false),
+                    set_config('memplex.workspace_id', 'w-confined', false),
+                    set_config('memplex.agent_id', 'a', false),
+                    set_config('memplex.session_id', 's1', false)
+                """
+            )
+            q_vec = "[0.0, 1.0, 0.0, 0.05]"
+            explain_cur.execute(
+                "EXPLAIN " + _vector_union_sql(include_preferences=False, vector_schema=ext_schema),
+                (q_vec, q_vec, 10, q_vec, q_vec, 10, 10),
+            )
+            plan = "\n".join(str(row[0]) for row in explain_cur.fetchall())
+            assert "memplex_facts_embedding_hnsw_idx" in plan, (
+                f"Expected HNSW index scan under OPERATOR({ext_schema}.<=>), got plan:\n{plan}"
+            )
+            explain_cur.close()
+        finally:
+            explain_conn.close()
+    finally:
+        if resources is not None and resources.state == "READY":
+            resources.close()
+        cleanup_conn = psycopg2.connect(pg_server_dsn)
+        try:
+            cleanup_cur = cleanup_conn.cursor()
+            cleanup_cur.execute(
+                pg_sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
+                    pg_sql.Identifier(confined_schema)
+                )
+            )
+            if created_ext_in_public:
+                cleanup_cur.execute("DROP EXTENSION IF EXISTS vector")
+            cleanup_conn.commit()
+            cleanup_cur.close()
+        finally:
+            cleanup_conn.close()
+
+
+def test_migration_0010_upgrades_v9_pgvector_mounts_functions_hnsw_and_fails_closed_on_drop(
+    pg_function_dsn,
+):
+    """Migration 0010 live PG verification:
+    1) Live v9+pgvector(D<=2000) -> v10 upgrade mounts memplex_functions_embedding_hnsw_idx
+       and passes verify_storage_readiness.
+    2) Dropping memplex_functions_embedding_hnsw_idx on a v10 low-dim schema fails closed."""
+    if not _vector_extension_is_available(pg_function_dsn):
+        pytest.skip("pgvector is unavailable in this PostgreSQL build")
+
+    from memplex.storage.migrations.runner import VectorCapabilityRequest
+
+    migrations = discover_migrations()
+    for migration in migrations[:9]:
+        _migration_execute(pg_function_dsn, _body_for_execution(migration).decode("utf-8"))
+    values = ",\n".join(
+        "("
+        + ", ".join(
+            (
+                str(migration.version),
+                repr(migration.name),
+                repr(migration.checksum),
+                "CURRENT_TIMESTAMP",
+                "'executed'",
+                "NULL",
+            )
+        )
+        + ")"
+        for migration in migrations[:9]
+    )
+    vector_digest = hashlib.sha256(b"pgvector:4").hexdigest()
+    _migration_execute(
+        pg_function_dsn,
+        f"""
+        CREATE TABLE memplex_schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            checksum TEXT NOT NULL,
+            applied_at TIMESTAMPTZ NOT NULL,
+            execution_mode TEXT NOT NULL,
+            baseline_fingerprint TEXT
+        );
+        INSERT INTO memplex_schema_migrations
+            (version, name, checksum, applied_at, execution_mode, baseline_fingerprint)
+        VALUES {values};
+        CREATE EXTENSION IF NOT EXISTS vector;
+        ALTER TABLE memplex_functions ADD COLUMN embedding vector(4);
+        ALTER TABLE memplex_facts ADD COLUMN embedding vector(4);
+        ALTER TABLE memplex_preferences ADD COLUMN embedding vector(4);
+        CREATE INDEX memplex_facts_embedding_hnsw_idx ON memplex_facts USING hnsw (embedding vector_cosine_ops);
+        CREATE INDEX memplex_preferences_embedding_hnsw_idx ON memplex_preferences USING hnsw (embedding vector_cosine_ops);
+        INSERT INTO memplex_schema_capabilities
+            (capability_name, parameter_digest, applied_at)
+        VALUES ('pgvector_embedding', '{vector_digest}', CURRENT_TIMESTAMP);
+        """,
+    )
+
+    runner = PostgresMigrationRunner(pg_function_dsn)
+    target = runner.inspect_target()
+    before = runner.status()
+    assert before.state == "upgrade_required"
+    assert before.current_version == 9
+    assert [m.version for m in before.pending] == [10]
+
+    after = runner.apply(expected_target=target)
+    assert after.state == "ready"
+    assert after.current_version == 10
+    verified = runner.verify_storage_readiness(
+        VectorCapabilityRequest(dim=4, policy="required"),
+        "production",
+        expected_target=target,
+    )
+    assert verified.state == "ready"
+
+    conn = psycopg2.connect(pg_function_dsn)
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT to_regclass('memplex_functions_embedding_hnsw_idx')")
+        assert cur.fetchone()[0] is not None
+        # Tampering/dropping the v10 HNSW index must fail closed on status()/readiness.
+        cur.execute("DROP INDEX memplex_functions_embedding_hnsw_idx")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(MigrationIntegrityError, match="does not match"):
+        runner.status()

@@ -659,3 +659,85 @@ def test_graph_search_enriches_neighbor_summary_and_prefills_vectors():
     rich_hit = next(h for h in hits if h.func_id == "rich")
     assert "systemctl reload nginx" in rich_hit.summary
     assert rich_hit.vector_cache == embedder.embed_query(rich_hit.summary)
+
+
+def test_graph_search_bounded_ppr_ranks_weighted_multihop_convergence_above_weak_leaves(tmp_path):
+    """Bounded PPR uses real EdgeType enums and ranks weighted multi-hop convergence above weak leaves."""
+    from memplex.models import EdgeType, Function, GraphData, GraphEdge, SourceDocument
+    from memplex.storage.lite.store import LiteMemoryStore
+
+    seed1 = _sr("seed1", 0.9)
+    seed2 = _sr("seed2", 0.85)
+    weak_leaf = _node("weak_leaf")
+    hub_mid = _node("hub_mid")
+    bridge = _node("bridge")
+    three_hop_target = _node("three_hop_target")
+
+    class _PprGraphStore(_BfsStore):
+        def __init__(self, adjacency, edges, **kwargs):
+            super().__init__(adjacency, **kwargs)
+            self._edges = edges
+
+        def get_graph(self, func_ids=None):
+            id_set = set(func_ids or [])
+            return GraphData(
+                nodes=[],
+                edges=[
+                    e for e in self._edges if e.source in id_set and e.target in id_set
+                ],
+            )
+
+    adjacency = {
+        "seed1": [weak_leaf, hub_mid],
+        "seed2": [bridge],
+        "hub_mid": [bridge],
+        "bridge": [three_hop_target],
+    }
+    edges = [
+        GraphEdge(source="seed1", target="weak_leaf", edge_type=EdgeType.ASSOCIATED_WITH, weight=0.3),
+        GraphEdge(source="seed1", target="hub_mid", edge_type=EdgeType.DEPENDS_ON, weight=1.0),
+        GraphEdge(source="hub_mid", target="bridge", edge_type=EdgeType.DEPENDS_ON, weight=1.0),
+        GraphEdge(source="seed2", target="bridge", edge_type=EdgeType.IMPLEMENTS, weight=1.0),
+        GraphEdge(source="bridge", target="three_hop_target", edge_type=EdgeType.REFERENCES, weight=1.0),
+    ]
+    # Prove _compute_bounded_ppr actually processes real EdgeType enums (not dead code).
+    ppr_raw = MultiPathRetriever._compute_bounded_ppr(
+        [seed1, seed2],
+        {"weak_leaf", "hub_mid", "bridge", "three_hop_target"},
+        edges,
+    )
+    assert ppr_raw
+    assert ppr_raw["bridge"] > ppr_raw["weak_leaf"]
+
+    store = _PprGraphStore(adjacency, edges, vector_hits=[seed1, seed2])
+    hits = MultiPathRetriever(store).graph_search("q", top_k=10, max_hops=3)
+    by_id = {h.func_id: h for h in hits}
+    assert "three_hop_target" in by_id
+    assert by_id["bridge"].relevance_score > by_id["weak_leaf"].relevance_score
+    assert hits.index(by_id["bridge"]) < hits.index(by_id["weak_leaf"])
+    assert store.seen_hops == [3, 3]
+
+    # End-to-end over a real LiteMemoryStore with real graph edges.
+    lite = LiteMemoryStore(path=tmp_path / "ppr_lite.json")
+    src = SourceDocument(type="text", content="ppr")
+    for fid, name in (
+        ("s1", "Quasar Gateway"),
+        ("weak", "Loom Fabric"),
+        ("strong", "Cobalt Cipher"),
+        ("hop2", "Nimbus Mint"),
+    ):
+        lite.add(Function(id=fid, name=name, name_normalized=name.lower()), src)
+    lite.merge(
+        GraphData(
+            nodes=[],
+            edges=[
+                GraphEdge(source="s1", target="weak", edge_type=EdgeType.ASSOCIATED_WITH.value, weight=0.2),
+                GraphEdge(source="s1", target="strong", edge_type=EdgeType.DEPENDS_ON.value, weight=1.0),
+                GraphEdge(source="strong", target="hop2", edge_type=EdgeType.REFERENCES.value, weight=1.0),
+            ],
+        )
+    )
+    lite_hits = MultiPathRetriever(lite).graph_search("Quasar Gateway", top_k=6, max_hops=2)
+    lite_by_id = {h.func_id: h for h in lite_hits}
+    assert "strong" in lite_by_id and "weak" in lite_by_id and "hop2" in lite_by_id
+    assert lite_by_id["strong"].relevance_score > lite_by_id["weak"].relevance_score

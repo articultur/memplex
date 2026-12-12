@@ -18,12 +18,67 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import random
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_SQLITE_BUSY_MAX_RETRIES = 5
+_SQLITE_BUSY_ERRORCODES = frozenset({5, 6})  # SQLITE_BUSY, SQLITE_LOCKED
+_VALID_CHECKPOINT_MODES = frozenset({"PASSIVE", "FULL", "RESTART", "TRUNCATE"})
+_DEFAULT_WAL_SOFT_LIMIT_BYTES = 32 * 1024 * 1024  # 32 MiB passive checkpoint watermark
+_AUTO_CHECKPOINT_COOLDOWN_COMMITS = 16
+
+_READ_METRICS_LOCK = threading.Lock()
+_READ_METRICS: dict[str, int] = {
+    "reads_total": 0,
+    "busy_retries_total": 0,
+    "failures_total": 0,
+}
+
+
+def read_authority_metrics() -> dict[str, int]:
+    """Return process-wide SQLite v2 read-side contention counters."""
+    with _READ_METRICS_LOCK:
+        return dict(_READ_METRICS)
+
+
+def _wal_soft_limit_bytes() -> int:
+    raw = os.environ.get("MEMPLEX_LITE_SQLITE_WAL_MAX_BYTES", "").strip()
+    if not raw:
+        return _DEFAULT_WAL_SOFT_LIMIT_BYTES
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return _DEFAULT_WAL_SOFT_LIMIT_BYTES
+    return max(0, parsed)
+
+
+def _file_size_or_zero(path: Path) -> int:
+    try:
+        return int(path.stat().st_size)
+    except OSError:
+        return 0
+
+
+def _is_transient_sqlite_busy(exc: BaseException) -> bool:
+    """Return True only for retryable SQLite lock/busy OperationalErrors."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and (code & 0xFF) in _SQLITE_BUSY_ERRORCODES:
+        return True
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _busy_backoff_seconds(attempt: int) -> float:
+    return 0.01 * (2**attempt) + random.uniform(0.0, 0.01)
 
 _SCHEMA_PATH = Path(__file__).with_name("sqlite_v2_schema.sql")
 
@@ -239,26 +294,46 @@ _KIND_TO_MEMORY_KEY = {
 }
 
 
-def read_authoritative_pair(db_path: Path, *, fail_closed: bool = False) -> Any:
-    """``fail_closed`` (the durability caller passes it when the process
-    runs under rw authority): an unreadable store raises instead of
-    falling back - under rw the JSON snapshot is stale by contract, so
-    the fallback would silently rewind committed state."""
-    """Reconstruct a LitePair-shaped memory payload from the SQLite store.
+def _load_snapshot_rows(
+    conn: sqlite3.Connection,
+    memory: dict[str, Any],
+    *,
+    authority_mode: str,
+) -> bool:
+    """Populate *memory* from one active read transaction; return False to abort mirror read."""
+    verify_hashes = authority_mode == "rw"
+    for kind, payload_json, row_hash in conn.execute(
+        "SELECT kind, payload_json, content_hash FROM memories"
+    ):
+        if verify_hashes and _content_hash(payload_json) != row_hash:
+            raise SQLiteAuthorityError("content_hash mismatch in authoritative store")
+        key = _KIND_TO_MEMORY_KEY.get(kind)
+        if key is None:
+            if verify_hashes:
+                # A write-authoritative store carrying an unknown kind is schema
+                # divergence on the authority itself: falling back to the stale
+                # JSON snapshot would silently rewind committed state.
+                raise SQLiteAuthorityError(
+                    f"unknown record kind in authoritative store: {kind!r}"
+                )
+            return False  # mirror: refuse rather than drop rows
+        memory[key].append(json.loads(payload_json))
+    for payload_json, row_hash in conn.execute(
+        "SELECT payload_json, content_hash FROM graph_edges"
+    ):
+        if verify_hashes and _content_hash(payload_json) != row_hash:
+            raise SQLiteAuthorityError("content_hash mismatch in authoritative store")
+        memory["edges"].append(json.loads(payload_json))
+    return True
 
-    B1 of the Phase-B blueprint: the read-authority experiment. Returns
-    a dict shaped like ``_raw_memory()`` output plus the changelog list
-    and generation, or None when the store is missing/empty/unreadable
-    (the caller then falls back to the JSON pair unchanged). Row-level
-    integrity is the caller's existing pair validation, which runs on
-    the reconstructed payload exactly as on a JSON load.
-    """
-    if not db_path.exists():
-        return None
+
+def _read_authoritative_pair_once(db_path: Path) -> Any:
+    """Read meta, memories, graph_edges, and change_log inside one MVCC snapshot."""
+    conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
     try:
-        conn = sqlite3.connect(str(db_path), timeout=30.0)
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("BEGIN DEFERRED")
         try:
-            conn.execute("PRAGMA busy_timeout=30000")
             meta: dict[str, str] = dict(conn.execute("SELECT key, value FROM meta"))
             memory: dict[str, Any] = {
                 "schema_version": 2,
@@ -271,39 +346,8 @@ def read_authoritative_pair(db_path: Path, *, fail_closed: bool = False) -> Any:
                 "sync": {},
             }
             authority_mode = meta.get("authority_mode", "")
-            if authority_mode == "rw":
-                # Integrity contract of a write-authoritative store:
-                # every payload must still hash to its content_hash. A
-                # mismatch means tampering or corruption - fail closed
-                # rather than load unverified bytes.
-                for row_json, row_hash in conn.execute(
-                    "SELECT payload_json, content_hash FROM memories"
-                ).fetchall() + conn.execute(
-                    "SELECT payload_json, content_hash FROM graph_edges"
-                ).fetchall():
-                    if _content_hash(row_json) != row_hash:
-                        raise SQLiteAuthorityError(
-                            "content_hash mismatch in authoritative store"
-                        )
-            for kind, payload_json, _hash in conn.execute(
-                "SELECT kind, payload_json, content_hash FROM memories"
-            ):
-                key = _KIND_TO_MEMORY_KEY.get(kind)
-                if key is None:
-                    if authority_mode == "rw":
-                        # A write-authoritative store carrying an unknown
-                        # kind is schema divergence on the authority itself:
-                        # falling back to the stale JSON snapshot would
-                        # silently rewind committed state.
-                        raise SQLiteAuthorityError(
-                            f"unknown record kind in authoritative store: {kind!r}"
-                        )
-                    return None  # mirror: refuse rather than drop rows
-                memory[key].append(json.loads(payload_json))
-            for payload_json, _hash in conn.execute(
-                "SELECT payload_json, content_hash FROM graph_edges"
-            ):
-                memory["edges"].append(json.loads(payload_json))
+            if not _load_snapshot_rows(conn, memory, authority_mode=authority_mode):
+                return None
             events = [
                 json.loads(row[0])
                 for row in conn.execute("SELECT event_json FROM change_log ORDER BY seq")
@@ -312,7 +356,7 @@ def read_authoritative_pair(db_path: Path, *, fail_closed: bool = False) -> Any:
             if "sync_state" in meta:
                 memory["sync"] = json.loads(meta["sync_state"])
             if not any(memory[k] for k in _KIND_TO_MEMORY_KEY.values()):
-                if meta.get("authority_mode") == "rw":
+                if authority_mode == "rw":
                     # A write-authoritative store deleted to empty IS the
                     # truth: returning None would resurrect the last JSON
                     # snapshot (the stale-snapshot fallback window).
@@ -320,19 +364,59 @@ def read_authoritative_pair(db_path: Path, *, fail_closed: bool = False) -> Any:
                 return None  # mirror lag: not authoritative over any JSON pair
             return {"memory": memory, "changelog": events, "generation": generation}
         finally:
-            conn.close()
-    except SQLiteAuthorityError:
-        raise
-    except Exception as exc:  # unreadable store falls back to JSON
-        if fail_closed:
-            # The process runs under rw authority: the JSON snapshot is
-            # stale by contract, so falling back would silently rewind
-            # committed state (the corruption resurrection case).
-            raise SQLiteAuthorityError(
-                f"unreadable authoritative store: {exc}"
-            ) from exc
-        logger.warning("sqlite authority read failed, falling back to JSON: %s", exc)
+            try:
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+            except sqlite3.Error:
+                pass
+    finally:
+        conn.close()
+
+
+def read_authoritative_pair(db_path: Path, *, fail_closed: bool = False) -> Any:
+    """Reconstruct a LitePair-shaped memory payload from the SQLite store.
+
+    ``fail_closed`` (passed when running under ``rw`` authority): an unreadable
+    store raises :class:`SQLiteAuthorityError` instead of falling back to the
+    stale JSON snapshot. Transient ``SQLITE_BUSY`` / ``SQLITE_LOCKED`` errors
+    are retried with bounded jittered backoff before failing or falling back.
+    """
+    if not db_path.exists():
         return None
+    for attempt in range(_SQLITE_BUSY_MAX_RETRIES + 1):
+        try:
+            result = _read_authoritative_pair_once(db_path)
+            with _READ_METRICS_LOCK:
+                _READ_METRICS["reads_total"] += 1
+            return result
+        except SQLiteAuthorityError:
+            with _READ_METRICS_LOCK:
+                _READ_METRICS["failures_total"] += 1
+            raise
+        except Exception as exc:
+            if _is_transient_sqlite_busy(exc) and attempt < _SQLITE_BUSY_MAX_RETRIES:
+                with _READ_METRICS_LOCK:
+                    _READ_METRICS["busy_retries_total"] += 1
+                logger.debug(
+                    "sqlite authority read transient busy (attempt %d/%d): %s",
+                    attempt + 1,
+                    _SQLITE_BUSY_MAX_RETRIES,
+                    exc,
+                )
+                time.sleep(_busy_backoff_seconds(attempt))
+                continue
+            with _READ_METRICS_LOCK:
+                _READ_METRICS["failures_total"] += 1
+            if fail_closed:
+                # The process runs under rw authority: the JSON snapshot is
+                # stale by contract, so falling back would silently rewind
+                # committed state (the corruption resurrection case).
+                raise SQLiteAuthorityError(
+                    f"unreadable authoritative store: {exc}"
+                ) from exc
+            logger.warning("sqlite authority read failed, falling back to JSON: %s", exc)
+            return None
+    return None
 
 
 def collect_nodes_by_kind(store: Any) -> dict[str, list[dict[str, Any]]]:
@@ -410,16 +494,62 @@ class AuthoritativeWriter:
         self._path = db_path
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
+        self._conn_stat: tuple[int, int] | None = None
+        self._commits_total = 0
+        self._full_sync_commits_total = 0
+        self._delta_commits_total = 0
+        self._busy_retries_total = 0
+        self._busy_failures_total = 0
+        self._connection_resets_total = 0
+        self._checkpoints_total = 0
+        self._auto_checkpoints_total = 0
+        self._last_auto_checkpoint_commit = 0
+        self._last_commit_latency_ms = 0.0
+        self._max_commit_latency_ms = 0.0
+        self._last_checkpoint_result: tuple[int, int, int] | None = None
+
+    def _reset_connection(self) -> None:
+        conn = self._conn
+        self._conn = None
+        self._conn_stat = None
+        if conn is not None:
+            self._connection_resets_total += 1
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
 
     def _connection(self) -> sqlite3.Connection:
+        if self._conn is not None:
+            try:
+                st = self._path.stat()
+                current_stat = (st.st_dev, st.st_ino)
+            except OSError:
+                current_stat = None
+            if current_stat != self._conn_stat or self._conn.in_transaction:
+                self._reset_connection()
         if self._conn is None:
             conn = sqlite3.connect(str(self._path), timeout=30.0, check_same_thread=False)
-            conn.execute("PRAGMA busy_timeout=30000")
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=FULL")
-            conn.isolation_level = None  # explicit BEGIN IMMEDIATE
-            conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
-            _ensure_composite_memories_pk(conn)
+            try:
+                conn.execute("PRAGMA busy_timeout=30000")
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=FULL")
+                conn.execute("PRAGMA wal_autocheckpoint=1000")
+                conn.execute("PRAGMA temp_store=MEMORY")
+                conn.isolation_level = None  # explicit BEGIN IMMEDIATE
+                conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
+                _ensure_composite_memories_pk(conn)
+            except Exception:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+                raise
+            try:
+                st = self._path.stat()
+                self._conn_stat = (st.st_dev, st.st_ino)
+            except OSError:
+                self._conn_stat = None
             self._conn = conn
         return self._conn
 
@@ -585,67 +715,278 @@ class AuthoritativeWriter:
 
         Falls back to atomic full synchronization whenever SQLite is newly
         bootstrapped (e.g. JSON -> ``rw`` promotion), behind ``base_generation``,
-        or explicitly replacing state (e.g. ``restore_backup``).
+        or explicitly replacing state (e.g. ``restore_backup``). Transient
+        ``SQLITE_BUSY`` / ``SQLITE_LOCKED`` contention errors are retried with
+        bounded jittered backoff after resetting the connection cleanly.
         """
         with self._lock:
-            conn = self._connection()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute(
-                    "SELECT value FROM meta WHERE key = ?", ("generation",)
-                ).fetchone()
-                stored_gen = int(row[0]) if row is not None and str(row[0]).isdigit() else None
-                need_full_sync = (
-                    replace_all
-                    or stored_gen is None
-                    or (base_generation is not None and stored_gen != base_generation)
-                )
-                if need_full_sync:
-                    self._replace_all_in_tx(conn, target_memory, target_events)
-                else:
-                    self._apply_delta_in_tx(
-                        conn, base_memory, base_events, target_memory, target_events
-                    )
-                conn.execute(
-                    "INSERT INTO meta (key, value) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    ("generation", str(generation)),
-                )
-                conn.execute(
-                    "INSERT INTO meta (key, value) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    ("authority_mode", "rw"),
-                )
-                if "sync" in target_memory:
-                    conn.execute(
-                        "INSERT INTO meta (key, value) VALUES (?, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                        (
-                            "sync_state",
-                            json.dumps(
-                                target_memory["sync"],
-                                default=str,
-                                sort_keys=True,
-                                allow_nan=False,
-                            ),
-                        ),
-                    )
-                else:
-                    conn.execute("DELETE FROM meta WHERE key = ?", ("sync_state",))
-                conn.execute("COMMIT")
-                return True
-            except Exception:
+            t0 = time.monotonic()
+            for attempt in range(_SQLITE_BUSY_MAX_RETRIES + 1):
+                conn: sqlite3.Connection | None = None
                 try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                raise
+                    conn = self._connection()
+                    conn.execute("BEGIN IMMEDIATE")
+                    row = conn.execute(
+                        "SELECT value FROM meta WHERE key = ?", ("generation",)
+                    ).fetchone()
+                    stored_gen = int(row[0]) if row is not None and str(row[0]).isdigit() else None
+                    need_full_sync = (
+                        replace_all
+                        or stored_gen is None
+                        or (base_generation is not None and stored_gen != base_generation)
+                    )
+                    if need_full_sync:
+                        self._replace_all_in_tx(conn, target_memory, target_events)
+                    else:
+                        self._apply_delta_in_tx(
+                            conn, base_memory, base_events, target_memory, target_events
+                        )
+                    self._write_commit_meta(conn, generation, target_memory)
+                    conn.execute("COMMIT")
+                    elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    self._record_commit_success(
+                        conn, need_full_sync=need_full_sync, elapsed_ms=elapsed_ms
+                    )
+                    return True
+                except Exception as exc:
+                    if conn is not None:
+                        try:
+                            if conn.in_transaction:
+                                conn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                    self._reset_connection()
+                    if _is_transient_sqlite_busy(exc) and attempt < _SQLITE_BUSY_MAX_RETRIES:
+                        self._busy_retries_total += 1
+                        logger.debug(
+                            "sqlite authoritative commit transient busy (attempt %d/%d): %s",
+                            attempt + 1,
+                            _SQLITE_BUSY_MAX_RETRIES,
+                            exc,
+                        )
+                        time.sleep(_busy_backoff_seconds(attempt))
+                        continue
+                    if _is_transient_sqlite_busy(exc):
+                        self._busy_failures_total += 1
+                    raise
+            return False
+
+    @staticmethod
+    def _write_commit_meta(
+        conn: sqlite3.Connection,
+        generation: int,
+        target_memory: dict[str, Any],
+    ) -> None:
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            ("generation", str(generation)),
+        )
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            ("authority_mode", "rw"),
+        )
+        if "sync" in target_memory:
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (
+                    "sync_state",
+                    json.dumps(
+                        target_memory["sync"],
+                        default=str,
+                        sort_keys=True,
+                        allow_nan=False,
+                    ),
+                ),
+            )
+        else:
+            conn.execute("DELETE FROM meta WHERE key = ?", ("sync_state",))
+
+    def _record_commit_success(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        need_full_sync: bool,
+        elapsed_ms: float,
+    ) -> None:
+        self._commits_total += 1
+        if need_full_sync:
+            self._full_sync_commits_total += 1
+        else:
+            self._delta_commits_total += 1
+        self._last_commit_latency_ms = round(elapsed_ms, 3)
+        if elapsed_ms > self._max_commit_latency_ms:
+            self._max_commit_latency_ms = round(elapsed_ms, 3)
+        self._maybe_passive_wal_checkpoint(conn)
+
+    def _maybe_passive_wal_checkpoint(self, conn: sqlite3.Connection) -> None:
+        """Keep WAL bounded during high-concurrency soak workloads without blocking writers.
+
+        Runs a non-blocking ``PASSIVE`` checkpoint once WAL reaches the soft limit.
+        When all frames checkpoint cleanly (``busy == 0`` and ``checkpointed == log``),
+        attempts a zero-wait ``TRUNCATE`` (``busy_timeout=0``) so the ``-wal`` file
+        actually shrinks on disk instead of staying above the watermark and firing
+        a checkpoint on every subsequent commit. Under sustained reader snapshots,
+        a commit cooldown bounds checkpoint frequency.
+        """
+        limit = _wal_soft_limit_bytes()
+        if limit <= 0:
+            return
+        wal_path = self._path.with_name(f"{self._path.name}-wal")
+        if _file_size_or_zero(wal_path) < limit:
+            return
+        if (
+            self._auto_checkpoints_total > 0
+            and (self._commits_total - self._last_auto_checkpoint_commit)
+            < _AUTO_CHECKPOINT_COOLDOWN_COMMITS
+        ):
+            return
+        self._last_auto_checkpoint_commit = self._commits_total
+        try:
+            row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            if row is None:
+                return
+            result = (int(row[0]), int(row[1]), int(row[2]))
+            if result[0] == 0 and result[1] == result[2]:
+                # Non-blocking truncate: immediately returns busy=1 if any reader
+                # holds an old snapshot instead of blocking for busy_timeout.
+                try:
+                    conn.execute("PRAGMA busy_timeout=0")
+                    trow = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    if trow is not None and int(trow[0]) == 0:
+                        result = (int(trow[0]), int(trow[1]), int(trow[2]))
+                finally:
+                    try:
+                        conn.execute("PRAGMA busy_timeout=30000")
+                    except sqlite3.Error:
+                        pass
+            self._checkpoints_total += 1
+            self._auto_checkpoints_total += 1
+            self._last_checkpoint_result = result
+        except sqlite3.Error as exc:
+            logger.debug("auto passive WAL checkpoint skipped: %s", exc)
+
+    def checkpoint(self, mode: str = "PASSIVE") -> tuple[int, int, int] | None:
+        """Issue one bounded WAL checkpoint (PASSIVE|FULL|RESTART|TRUNCATE)."""
+        upper = mode.upper()
+        if upper not in _VALID_CHECKPOINT_MODES:
+            raise ValueError(f"unsupported SQLite checkpoint mode: {mode!r}")
+        with self._lock:
+            for attempt in range(_SQLITE_BUSY_MAX_RETRIES + 1):
+                try:
+                    conn = self._connection()
+                    row = conn.execute(f"PRAGMA wal_checkpoint({upper})").fetchone()
+                    result = (
+                        (int(row[0]), int(row[1]), int(row[2])) if row is not None else None
+                    )
+                    if result is not None:
+                        self._checkpoints_total += 1
+                        self._last_checkpoint_result = result
+                    return result
+                except Exception as exc:
+                    self._reset_connection()
+                    if _is_transient_sqlite_busy(exc) and attempt < _SQLITE_BUSY_MAX_RETRIES:
+                        self._busy_retries_total += 1
+                        time.sleep(_busy_backoff_seconds(attempt))
+                        continue
+                    if _is_transient_sqlite_busy(exc):
+                        self._busy_failures_total += 1
+                    raise
+            return None
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Return bounded write-authority concurrency & WAL telemetry.
+
+        Intentionally omits filesystem paths so payloads can be safely
+        surfaced by diagnostic/health endpoints without path disclosure.
+        """
+        with self._lock:
+            wal_path = self._path.with_name(f"{self._path.name}-wal")
+            return {
+                "db_bytes": _file_size_or_zero(self._path),
+                "wal_bytes": _file_size_or_zero(wal_path),
+                "wal_soft_limit_bytes": _wal_soft_limit_bytes(),
+                "commits_total": self._commits_total,
+                "full_sync_commits_total": self._full_sync_commits_total,
+                "delta_commits_total": self._delta_commits_total,
+                "busy_retries_total": self._busy_retries_total,
+                "busy_failures_total": self._busy_failures_total,
+                "connection_resets_total": self._connection_resets_total,
+                "checkpoints_total": self._checkpoints_total,
+                "auto_checkpoints_total": self._auto_checkpoints_total,
+                "last_commit_latency_ms": self._last_commit_latency_ms,
+                "max_commit_latency_ms": self._max_commit_latency_ms,
+                "last_checkpoint_result": (
+                    list(self._last_checkpoint_result)
+                    if self._last_checkpoint_result is not None
+                    else None
+                ),
+            }
 
     def close(self) -> None:
         with self._lock:
-            if self._conn is not None:
-                self._conn.close()
-                self._conn = None
+            self._reset_connection()
+
+
+def inspect_sqlite_authority(db_path: Path, *, quick_check: bool = False) -> dict[str, Any]:
+    """Read-only inspection of SQLite authority health, WAL footprint, and metadata."""
+    wal_path = db_path.with_name(f"{db_path.name}-wal")
+    shm_path = db_path.with_name(f"{db_path.name}-shm")
+    info: dict[str, Any] = {
+        "exists": db_path.exists(),
+        "db_bytes": _file_size_or_zero(db_path),
+        "wal_bytes": _file_size_or_zero(wal_path),
+        "shm_bytes": _file_size_or_zero(shm_path),
+        "journal_mode": None,
+        "authority_mode": None,
+        "generation": None,
+        "memory_rows": 0,
+        "edge_rows": 0,
+        "changelog_rows": 0,
+        "quick_check": None,
+        "error": None,
+    }
+    if not db_path.exists():
+        return info
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA query_only=ON")
+        jm_row = conn.execute("PRAGMA journal_mode").fetchone()
+        info["journal_mode"] = str(jm_row[0]) if jm_row else None
+        conn.execute("BEGIN DEFERRED")
+        try:
+            meta = dict(conn.execute("SELECT key, value FROM meta"))
+            info["authority_mode"] = meta.get("authority_mode")
+            gen_raw = meta.get("generation")
+            info["generation"] = int(gen_raw) if gen_raw and str(gen_raw).isdigit() else None
+            info["memory_rows"] = int(conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
+            info["edge_rows"] = int(conn.execute("SELECT COUNT(*) FROM graph_edges").fetchone()[0])
+            info["changelog_rows"] = int(
+                conn.execute("SELECT COUNT(*) FROM change_log").fetchone()[0]
+            )
+        finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+            except sqlite3.Error:
+                pass
+        if quick_check:
+            qc_row = conn.execute("PRAGMA quick_check").fetchone()
+            info["quick_check"] = str(qc_row[0]) if qc_row else "unknown"
+    except Exception as exc:  # noqa: BLE001 - diagnostic helper never crashes health probe
+        # Expose only exception type (not raw message) to avoid leaking filesystem paths.
+        info["error"] = type(exc).__name__
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    return info
 
 
 def authority_write_enabled() -> bool:

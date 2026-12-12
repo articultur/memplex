@@ -16,6 +16,7 @@ from typing import Final, Literal
 _LEDGER_TABLE: Final[str] = "memplex_schema_migrations"
 _CAPABILITIES_TABLE: Final[str] = "memplex_schema_capabilities"
 _MAX_VECTOR_DIM: Final[int] = 16_000
+_MAX_HNSW_VECTOR_DIM: Final[int] = 2000
 _CORE_TABLES: Final[tuple[str, ...]] = (
     "memplex_functions",
     "memplex_edges",
@@ -129,6 +130,9 @@ _KNOWN_MEMPLEX_RELATION_KINDS: Final[dict[str, str]] = {
     "memplex_sync_ingress_principals_pkey": "i",
     "memplex_functions_tenant_updated_idx": "i",
     "memplex_functions_tenant_idx": "i",
+    "memplex_functions_embedding_hnsw_idx": "i",
+    "memplex_functions_embedding_halfvec_hnsw_idx": "i",
+    "memplex_functions_trgm_idx": "i",
     "memplex_edges_tenant_source_type_target_idx": "i",
     "memplex_edges_tenant_target_type_source_idx": "i",
     "memplex_edges_tenant_idx": "i",
@@ -136,8 +140,12 @@ _KNOWN_MEMPLEX_RELATION_KINDS: Final[dict[str, str]] = {
     "memplex_observations_tenant_idx": "i",
     "memplex_facts_tenant_idx": "i",
     "memplex_facts_embedding_hnsw_idx": "i",
+    "memplex_facts_embedding_halfvec_hnsw_idx": "i",
+    "memplex_facts_trgm_idx": "i",
     "memplex_preferences_tenant_idx": "i",
     "memplex_preferences_embedding_hnsw_idx": "i",
+    "memplex_preferences_embedding_halfvec_hnsw_idx": "i",
+    "memplex_preferences_trgm_idx": "i",
     "memplex_paragraphs_tenant_idx": "i",
     "memplex_changelog_tenant_idx": "i",
     "memplex_functions_workspace_normalized_name_key": "i",
@@ -172,6 +180,12 @@ _FEEDBACK_RUNTIME_V1_POLICY_DIGESTS: Final[tuple[str, str]] = (
 )
 _SEARCH_TSV_GENERATION_DIGEST: Final[str] = (
     "542630b9761cfc19062f8e4c97e4b75cdfabc0f715170d779c5d33c0ec6968d7"
+)
+_FACTS_SEARCH_TSV_GENERATION_DIGEST: Final[str] = (
+    "413c32db3bb2da42eec1a2f45f5a6e7a7171c76c741726ba4ea98c8169bf90af"
+)
+_PREFS_SEARCH_TSV_GENERATION_DIGEST: Final[str] = (
+    "73fadce2a2a982524683b8691392442d6cf8379a1ad326d3b33ddaa42435db5e"
 )
 
 
@@ -215,6 +229,8 @@ class SchemaVariantFeatures:
     has_reliable_sync: bool = False
     has_background_tasks: bool = False
     has_paragraph_sync: bool = False
+    has_typed_lexical: bool = False
+    has_functions_hnsw: bool = False
     vector_dim: int | None = None
 
     def display_name(self) -> str:
@@ -233,6 +249,10 @@ class SchemaVariantFeatures:
             name = f"{name}_background_tasks_v6"
         if self.has_paragraph_sync:
             name = f"{name}_paragraph_sync_v8"
+        if self.has_typed_lexical:
+            name = f"{name}_typed_lexical_v9"
+        if self.has_functions_hnsw:
+            name = f"{name}_functions_hnsw_v10"
         if self.vector_dim is not None:
             name = f"{name}_vector_{self.vector_dim}"
         return name

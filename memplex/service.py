@@ -1759,6 +1759,13 @@ class MemplexService:
 
             # Invalidate graph builder cache so next write sees new data
             self._graph_builder.invalidate_cache()
+            if self._config.graph.openie_enabled or os.environ.get(
+                "MEMPLEX_OPENIE_WRITE", ""
+            ).strip().lower() in {"1", "true", "yes"}:
+                try:
+                    self._run_openie_for_functions(store, extracted.functions)
+                except Exception as exc:  # noqa: BLE001 - optional OpenIE never blocks write
+                    logger.debug("write-time openie skipped: %s", exc)
 
         if factual_capture:
             persisted_ids.extend(self._augment_with_facts(
@@ -2529,7 +2536,7 @@ class MemplexService:
         # Version
         version = _package_version()
 
-        return {
+        payload: dict[str, Any] = {
             "status": status,
             "backend": self._config.storage.backend,
             "functions_total": functions_total,
@@ -2544,6 +2551,15 @@ class MemplexService:
             # and operator visibility into congestion).
             "sync": self._sync_health(),
         }
+        authority_status_fn = getattr(self.store, "sqlite_authority_status", None)
+        if callable(authority_status_fn):
+            try:
+                auth_status = authority_status_fn(quick_check=False)
+                if isinstance(auth_status, dict) and auth_status.get("mode") != "json":
+                    payload["sqlite_authority"] = auth_status
+            except Exception as exc:  # noqa: BLE001 - diagnostics never break health
+                logger.debug("health: sqlite_authority_status failed: %s", exc)
+        return payload
 
     def runtime_status(self) -> dict[str, object]:
         """Return a fixed, low-information runtime status for operators."""
@@ -2941,15 +2957,119 @@ class MemplexService:
         self._graph_builder.invalidate_cache()
         return report
 
+    def _resolve_sync_complete_fn(self) -> Callable[[str], str] | None:
+        provider = getattr(self._llm, "llm", None) if self._llm is not None else None
+        sub_providers = getattr(provider, "_providers", None)
+        is_rule_only = provider is None or isinstance(provider, RuleBasedProvider) or (
+            isinstance(sub_providers, (list, tuple))
+            and all(isinstance(p, RuleBasedProvider) for p in sub_providers)
+        )
+        raw_complete = None if is_rule_only else getattr(provider, "complete", None)
+        if not callable(raw_complete):
+            return None
+        raw_timeout = float(self._config.llm.enhancement_timeout_seconds)
+        timeout = raw_timeout if raw_timeout > 0.0 else 5.0
+
+        def _sync_complete(prompt: str) -> str:
+            return str(self._run_async(lambda: raw_complete(prompt), timeout=timeout))
+
+        return _sync_complete
+
+    def _run_openie_for_functions(self, store: Any, functions: list[Function]) -> None:
+        from memplex.processing.openie import build_openie_graph
+
+        report = build_openie_graph(
+            store,
+            self._resolve_sync_complete_fn(),
+            allow_deterministic=True,
+            persist_facts=True,
+            target_functions=functions,
+        )
+        if report.edges_created:
+            self._graph_builder.invalidate_cache()
+
+    def build_openie_graph(
+        self,
+        *,
+        authorization: AuthorizationContext | None = None,
+        complete_fn: Callable[[str], str] | None = None,
+        allow_deterministic: bool = True,
+        persist_facts: bool = True,
+        max_nodes: int = 200,
+    ) -> dict[str, Any]:
+        """Extract OpenIE entity-relation triples and materialize multi-hop graph bridges."""
+        from memplex.processing.openie import build_openie_graph as _build_openie_graph
+
+        context = self._require_authorization(authorization)
+        store = self._store_for(context)
+        fn = complete_fn if complete_fn is not None else self._resolve_sync_complete_fn()
+        report = _build_openie_graph(
+            store,
+            fn,
+            allow_deterministic=allow_deterministic,
+            persist_facts=persist_facts,
+            max_nodes=max_nodes,
+        )
+        if report.edges_created:
+            self._graph_builder.invalidate_cache()
+        return report.to_dict()
+
+    def reflect_trajectories(
+        self,
+        *,
+        authorization: AuthorizationContext | None = None,
+        complete_fn: Callable[[str], str] | None = None,
+        allow_deterministic: bool = True,
+        max_trajectories: int = 500,
+    ) -> dict[str, Any]:
+        """Run AgentRunbook-style cross-trajectory reflection & env-state reconciliation."""
+        from memplex.processing.runbook_reflection import (
+            reflect_trajectories as _reflect_trajectories,
+        )
+
+        context = self._require_authorization(authorization)
+        store = self._store_for(context)
+        fn = complete_fn if complete_fn is not None else self._resolve_sync_complete_fn()
+        report = _reflect_trajectories(
+            store,
+            fn,
+            allow_deterministic=allow_deterministic,
+            max_trajectories=max_trajectories,
+        )
+        if report.runbooks_created or report.env_superseded:
+            self._graph_builder.invalidate_cache()
+        return report.to_dict()
+
+    @staticmethod
+    def resolve_visual_attachments(
+        results: Sequence[SearchResult],
+        *,
+        max_images: int = 6,
+        screenshot_root: str | Path | None = None,
+        include_base64: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Resolve ranked multimodal screenshot attachments from query results."""
+        from memplex.processing.multimodal import (
+            resolve_visual_attachments as _resolve_visual_attachments,
+        )
+
+        return _resolve_visual_attachments(
+            list(results),
+            max_images=max_images,
+            screenshot_root=screenshot_root,
+            include_base64=include_base64,
+        )
+
     def build_entity_hubs(
         self,
         *,
         authorization: AuthorizationContext | None = None,
         complete_fn: Callable[[str], str] | None = None,
         force: bool = False,
+        allow_deterministic: bool = False,
     ) -> dict[str, Any]:
         """Materialize cross-session entity hubs for the authorized scope."""
-        from memplex.entity_hubs import HubReport
+        from memplex.entity_hubs import HubReport, _deterministic_mode_enabled
         from memplex.entity_hubs import build_entity_hubs as _build_entity_hubs
 
         context = self._require_authorization(authorization)
@@ -2963,20 +3083,44 @@ class MemplexService:
                 and all(isinstance(p, RuleBasedProvider) for p in sub_providers)
             )
             raw_complete = None if is_rule_only else getattr(provider, "complete", None)
-            if not callable(raw_complete):
+            if callable(raw_complete):
+                raw_timeout = float(self._config.llm.enhancement_timeout_seconds)
+                timeout = raw_timeout if raw_timeout > 0.0 else 5.0
+
+                def _sync_complete(prompt: str) -> str:
+                    return str(self._run_async(lambda: raw_complete(prompt), timeout=timeout))
+
+                fn = _sync_complete
+            elif not _deterministic_mode_enabled(allow_deterministic):
                 return HubReport(enabled=force, note="no real LLM provider available").to_dict()
-            raw_timeout = float(self._config.llm.enhancement_timeout_seconds)
-            timeout = raw_timeout if raw_timeout > 0.0 else 5.0
 
-            def _sync_complete(prompt: str) -> str:
-                return str(self._run_async(lambda: raw_complete(prompt), timeout=timeout))
-
-            fn = _sync_complete
-
-        report = _build_entity_hubs(store, fn, force=force)
+        report = _build_entity_hubs(
+            store, fn, force=force, allow_deterministic=allow_deterministic
+        )
         if report.created:
             self._graph_builder.invalidate_cache()
         return report.to_dict()
+
+    def backfill_embeddings(
+        self,
+        *,
+        limit: int = 100,
+        authorization: AuthorizationContext | None = None,
+    ) -> dict[str, int]:
+        """Re-embed ACL-visible rows missing stored vectors (e.g., after inbound PG sync)."""
+        context = self._require_authorization(authorization)
+        store = self._store_for(context)
+        backfill = getattr(store, "backfill_missing_embeddings", None)
+        if not callable(backfill):
+            return {
+                "scanned": 0,
+                "updated": 0,
+                "functions": 0,
+                "facts": 0,
+                "preferences": 0,
+                "failed": 0,
+            }
+        return dict(backfill(limit=limit))
 
     def compact(self, scope: str = "project") -> CompactionResult:
         """Run the compaction pipeline synchronously.

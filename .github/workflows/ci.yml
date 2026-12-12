@@ -85,6 +85,8 @@ jobs:
     env:
       MEMPLEX_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/memplex
       MEMPLEX_REQUIRE_PGVECTOR: "1"
+      MEMPLEX_REQUIRE_PGVECTOR_HALFVEC: "1"
+      MEMPLEX_REQUIRE_PG_TRGM: "1"
     services:
       postgres:
         image: pgvector/pgvector:0.8.6-pg16@sha256:a36250871de0833b8757561c72f2477ef1ddd1101afa4e617fb552e0de514c6b

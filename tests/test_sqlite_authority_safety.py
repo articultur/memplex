@@ -442,3 +442,238 @@ def test_T11_rw_cross_kind_same_id_and_legacy_pk_upgrade(tmp_path, monkeypatch):
     finally:
         writer.close()
     assert sqlite_v2_path_for(tmp_path / "custom.json") == tmp_path / "custom.shadow_v2.sqlite3"
+
+
+def test_T12_rw_transient_busy_retry_stale_inode_and_checkpoint(tmp_path, monkeypatch):
+    """Hardened AuthoritativeWriter & read_authoritative_pair:
+    1) Transient SQLITE_BUSY OperationalError retries with bounded backoff and succeeds.
+    2) External file replacement (inode change) invalidates cached connection cleanly.
+    3) WAL checkpoint executes cleanly and rejects invalid modes."""
+    import sqlite3 as sq
+
+    from memplex.storage.lite import sqlite_v2 as sv2
+
+    monkeypatch.setattr(sv2, "_busy_backoff_seconds", lambda _attempt: 0.0)
+    db_path = tmp_path / "hardened.sqlite3"
+    writer = sv2.AuthoritativeWriter(db_path)
+    try:
+        base = {"schema_version": 2, "functions": [], "edges": [], "observations": [], "facts": [], "preferences": [], "paragraphs": [], "sync": {}}
+        target1 = {
+            **base,
+            "functions": [{"id": "fn-1", "name": "One", "updated_at": "2026-01-01T00:00:00Z"}],
+        }
+        assert writer.commit(base, [], target1, [], generation=1, replace_all=True)
+
+        # 1. Inject 2 transient SQLITE_BUSY errors into commit -> must retry and succeed.
+        orig_conn = writer._connection
+        attempts = {"n": 0}
+
+        def _flaky_conn():
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise sq.OperationalError("database is locked")
+            return orig_conn()
+
+        monkeypatch.setattr(writer, "_connection", _flaky_conn)
+        target2 = {
+            **base,
+            "functions": [
+                {"id": "fn-1", "name": "One", "updated_at": "2026-01-01T00:00:00Z"},
+                {"id": "fn-2", "name": "Two", "updated_at": "2026-01-02T00:00:00Z"},
+            ],
+        }
+        assert writer.commit(target1, [], target2, [], generation=2, base_generation=1)
+        assert attempts["n"] == 3
+        monkeypatch.setattr(writer, "_connection", orig_conn)
+
+        # 2. Inject 2 transient SQLITE_BUSY errors into read_authoritative_pair(fail_closed=True).
+        read_attempts = {"n": 0}
+        orig_read_once = sv2._read_authoritative_pair_once
+
+        def _flaky_read(path):
+            read_attempts["n"] += 1
+            if read_attempts["n"] <= 2:
+                raise sq.OperationalError("database is locked")
+            return orig_read_once(path)
+
+        monkeypatch.setattr(sv2, "_read_authoritative_pair_once", _flaky_read)
+        loaded = sv2.read_authoritative_pair(db_path, fail_closed=True)
+        assert read_attempts["n"] == 3
+        assert loaded["generation"] == 2
+        assert {f["id"] for f in loaded["memory"]["functions"]} == {"fn-1", "fn-2"}
+        monkeypatch.setattr(sv2, "_read_authoritative_pair_once", orig_read_once)
+
+        # 3. External atomic file replacement (new inode) must not write into unlinked inode.
+        old_conn = writer._connection()
+        replacement = tmp_path / "replacement.sqlite3"
+        replacement.write_bytes(db_path.read_bytes())
+        replacement.replace(db_path)
+        new_conn = writer._connection()
+        assert new_conn is not old_conn
+
+        # 4. WAL checkpoint succeeds and validates mode.
+        ckpt = writer.checkpoint("PASSIVE")
+        assert ckpt is not None and len(ckpt) == 3
+        with pytest.raises(ValueError, match="unsupported SQLite checkpoint mode"):
+            writer.checkpoint("INVALID")
+
+        # 5. Extended SQLite busy error code (SQLITE_BUSY_RECOVERY=261) is classified transient.
+        ext_err = sq.OperationalError("custom message")
+        ext_err.sqlite_errorcode = 261
+        assert sv2._is_transient_sqlite_busy(ext_err) is True
+
+        # 6. Concurrent WAL writer + MVCC reader never observes a torn (generation, rows, changelog) pair.
+        import threading
+
+        stop = threading.Event()
+        writer_errors: list[BaseException] = []
+        torn_reads: list[tuple[int, int, int]] = []
+
+        def _commit_loop():
+            try:
+                prev_mem = target2
+                prev_ev: list[dict] = []
+                for gen in range(3, 35):
+                    next_mem = {
+                        **base,
+                        "functions": [
+                            {
+                                "id": f"fn-{i}",
+                                "name": f"N{i}",
+                                "updated_at": f"2026-01-01T00:00:{i:02d}Z",
+                            }
+                            for i in range(1, gen + 1)
+                        ],
+                    }
+                    next_ev = [{"id": i, "action": "add"} for i in range(1, gen + 1)]
+                    writer.commit(prev_mem, prev_ev, next_mem, next_ev, generation=gen, base_generation=gen - 1)
+                    prev_mem = next_mem
+                    prev_ev = next_ev
+            except BaseException as exc:  # noqa: BLE001
+                writer_errors.append(exc)
+            finally:
+                stop.set()
+
+        t = threading.Thread(target=_commit_loop)
+        t.start()
+        try:
+            while not stop.is_set():
+                snap = sv2.read_authoritative_pair(db_path, fail_closed=True)
+                assert snap is not None
+                gen = snap["generation"]
+                fn_count = len(snap["memory"]["functions"])
+                ev_count = len(snap["changelog"])
+                # For gen >= 3, fn_count == gen and ev_count == gen atomically in the MVCC snapshot.
+                if gen >= 3 and (fn_count != gen or ev_count != gen):
+                    torn_reads.append((gen, fn_count, ev_count))
+        finally:
+            t.join()
+        assert not writer_errors
+        assert not torn_reads
+    finally:
+        writer.close()
+
+
+def test_T11_rw_authority_diagnostics_wal_watermark_and_service_health(tmp_path, monkeypatch):
+    """ADR-012 soak readiness instrumentation: AuthoritativeWriter tracks
+    commits/retries/resets/latencies, enforces soft WAL auto-checkpoint watermark,
+    and LiteMemoryStore / MemplexService.health expose non-mutating diagnostics
+    while leaving default JSON authority untouched."""
+    from memplex.config import MemplexConfig
+    from memplex.models import Function, SourceDocument, SourceType
+    from memplex.service import MemplexService
+    from memplex.storage.lite import sqlite_v2 as sv2
+    from memplex.storage.lite.store import LiteMemoryStore
+
+    # 1. Default JSON mode remains untouched and does not inject sqlite_authority into health.
+    monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
+    monkeypatch.delenv("MEMPLEX_LITE_SQLITE_SHADOW", raising=False)
+    cfg_json = MemplexConfig()
+    cfg_json.storage.backend = "lite"
+    cfg_json.storage.path = str(tmp_path / "json_default")
+    cfg_json.llm.query_enhancement = False
+    svc_json = MemplexService(config=cfg_json)
+    try:
+        assert svc_json.store.sqlite_authority_status()["mode"] == "json"
+        assert "sqlite_authority" not in svc_json.health()
+    finally:
+        svc_json.stop()
+
+    # 2. Under rw + tiny WAL watermark, writes record delta/full-sync telemetry and auto-checkpoint.
+    monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    monkeypatch.setenv("MEMPLEX_LITE_SQLITE_WAL_MAX_BYTES", "1")
+    cfg_rw = MemplexConfig()
+    cfg_rw.storage.backend = "lite"
+    cfg_rw.storage.path = str(tmp_path / "rw_diag")
+    cfg_rw.llm.query_enhancement = False
+    svc_rw = MemplexService(config=cfg_rw)
+    try:
+        src = SourceDocument(type="diag", source_type=SourceType.WIKI)
+        for i in range(4):
+            svc_rw.store.add(
+                Function(id=f"d-{i}", name=f"Diag {i}", name_normalized=f"diag_{i}"),
+                src,
+            )
+        status = svc_rw.store.sqlite_authority_status(quick_check=True)
+        assert status["mode"] == "rw"
+        assert status["default_authority"] == "json"
+        writer_diag = status["writer"]
+        assert writer_diag is not None
+        assert writer_diag["commits_total"] >= 4
+        assert writer_diag["full_sync_commits_total"] >= 1
+        assert writer_diag["delta_commits_total"] >= 3
+        assert writer_diag["auto_checkpoints_total"] >= 1
+        assert writer_diag["checkpoints_total"] >= 1
+        assert writer_diag["max_commit_latency_ms"] >= 0.0
+        insp = status["inspection"]
+        assert insp["exists"] is True
+        assert insp["authority_mode"] == "rw"
+        assert insp["journal_mode"] == "wal"
+        assert insp["memory_rows"] >= 4
+        assert insp["quick_check"] == "ok"
+        assert insp["error"] is None
+
+        health = svc_rw.health()
+        assert "sqlite_authority" in health
+        assert health["sqlite_authority"]["mode"] == "rw"
+        assert str(tmp_path) not in json.dumps(status)
+        assert str(tmp_path) not in json.dumps(health)
+
+        # 3. Direct read_authority_metrics tracks reads cleanly.
+        reopened = LiteMemoryStore(tmp_path / "rw_diag" / "memory.json")
+        assert len(reopened.list_functions()) == 4
+        assert sv2.read_authority_metrics()["reads_total"] >= 1
+    finally:
+        svc_rw.stop()
+
+
+def test_T12_rw_wal_checkpoint_truncates_without_storm_and_mode_matches_env(tmp_path, monkeypatch):
+    """Auto-checkpoint truncates WAL cleanly (avoiding per-commit checkpoint storms)
+    and sqlite_authority_status agrees with exact authority_write_enabled() semantics."""
+    from memplex.models import Function, SourceDocument, SourceType
+    from memplex.storage.lite.store import LiteMemoryStore
+
+    # Uppercase 'RW' is NOT active under authority_write_enabled() -> telemetry must report 'json'.
+    monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "RW")
+    monkeypatch.delenv("MEMPLEX_LITE_SQLITE_SHADOW", raising=False)
+    store_uc = LiteMemoryStore(tmp_path / "uc_mode.json")
+    assert store_uc.sqlite_authority_status()["mode"] == "json"
+
+    # Under rw with a modest WAL watermark, 40 commits must NOT fire 40 checkpoints.
+    monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    monkeypatch.setenv("MEMPLEX_LITE_SQLITE_WAL_MAX_BYTES", "16384")
+    store_rw = LiteMemoryStore(tmp_path / "wal_storm.json")
+    src = SourceDocument(type="storm", source_type=SourceType.WIKI)
+    for i in range(40):
+        store_rw.add(
+            Function(id=f"s-{i}", name=f"Storm {i}", name_normalized=f"storm_{i}"),
+            src,
+        )
+    diag = store_rw.sqlite_authority_status(quick_check=True)
+    writer_diag = diag["writer"]
+    assert writer_diag is not None
+    assert writer_diag["commits_total"] == 40
+    assert 1 <= writer_diag["auto_checkpoints_total"] < 10
+    assert diag["inspection"]["quick_check"] == "ok"
+    assert diag["inspection"]["generation"] == 40
+    assert diag["inspection"]["memory_rows"] == 40

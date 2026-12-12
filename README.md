@@ -181,7 +181,7 @@ The embedding fallback is also local. To force that path explicitly:
 MEMPLEX_EMBEDDING_MODEL=tfidf memplex query "local memory"
 ```
 
-To enhance semantic recall with a local model and no network downloads:
+To enhance semantic recall with a local zero-PyTorch ONNX model and no network downloads:
 
 ```bash
 python -m pip install "memplex[local-onnx]"
@@ -190,11 +190,31 @@ export MEMPLEX_LOCAL_ONNX_TOKENIZER=/models/bge-small/tokenizer.json
 memplex query "local semantic memory"
 ```
 
+Under `MEMPLEX_EMBEDDING_MODEL=default`, Memplex also auto-discovers ONNX
+weights (`model_quantized.onnx`, `model_int8.onnx`, or `model.onnx` alongside
+`tokenizer.json`) placed in `MEMPLEX_LOCAL_ONNX_DIR` or `~/.cache/memplex/onnx`
+(set `MEMPLEX_LOCAL_ONNX_DISABLE=1` to skip `~/.cache/memplex/onnx`
+auto-discovery).
 `MEMPLEX_EMBEDDING_MODEL=local-onnx` or
 `MEMPLEX_EMBEDDING_MODEL=local-onnx:/models/bge-small/model.onnx` opts in
 explicitly and reports configuration errors. With the default auto-enhancement
 path, a missing local ONNX runtime or model keeps the SQLite
 FTS5/BM25+trigram retrieval path alive and falls back to local embedding.
+
+For a managed zero-PyTorch ONNX dense model via `fastembed` (installed
+separately rather than in locked `pyproject.toml` extras so Python 3.13 lock
+resolution remains portable):
+
+```bash
+python -m pip install fastembed
+MEMPLEX_EMBEDDING_MODEL=fastembed memplex query "local semantic memory"
+# Or pick a specific model alias / HuggingFace ONNX repo:
+MEMPLEX_EMBEDDING_MODEL=fastembed:e5-small memplex query "中文语义记忆"
+```
+
+Explicit `fastembed` / `fastembed:<model>` fails closed if `fastembed` is not
+installed (configure defaults via `MEMPLEX_FASTEMBED_MODEL` and
+`MEMPLEX_FASTEMBED_CACHE_DIR`).
 
 Opt into HuggingFace only when the environment can reach it or the model is
 already cached:

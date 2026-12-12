@@ -840,6 +840,7 @@ class LiteMemoryStore:
         # via set_embedder; vectors are a lazy in-memory cache, never a
         # source of truth.
         self._vector_index = VectorSearchIndex()
+        self._embedder: Any = None
         self._durability.set_semantic_validator(self._decode_pair)
         self._load()
         from memplex.storage.lite.sync_repository import LiteSyncRepository
@@ -1380,7 +1381,7 @@ class LiteMemoryStore:
                 existing["last_observed_at"] = now
                 touched_ids.append(row_id)
                 continue
-            self._paragraphs[row_id] = {
+            row_payload: dict[str, Any] = {
                 **identity,
                 "id": row_id,
                 "raw_text": raw_text,
@@ -1390,6 +1391,9 @@ class LiteMemoryStore:
                 "observation_count": 1,
                 "last_observed_at": now,
             }
+            if getattr(para, "is_trajectory", False):
+                row_payload["is_trajectory"] = True
+            self._paragraphs[row_id] = row_payload
             touched_ids.append(row_id)
         self._enforce_tier2_paragraph_cap()
         # ADR-013 Stage 3: paragraph writes ride the sync change capture
@@ -2051,6 +2055,7 @@ class LiteMemoryStore:
         construction, so swapping the embedding model drops cached
         vectors from the previous model.
         """
+        self._embedder = embedder
         self._vector_index.set_embedder(embedder)
 
     def _historical_source_paragraphs(self) -> set[str]:
@@ -3677,6 +3682,35 @@ class LiteMemoryStore:
         self._committed_pair = pair
         self._committed_record = None
 
+    def sqlite_authority_status(self, *, quick_check: bool = False) -> dict[str, Any]:
+        """Return non-mutating ADR-012 SQLite authority/shadow telemetry & WAL health."""
+        from memplex.storage.lite.sqlite_v2 import (
+            inspect_sqlite_authority,
+            read_authority_metrics,
+            shadow_enabled,
+            sqlite_v2_path_for,
+        )
+
+        raw_authority = os.environ.get("MEMPLEX_LITE_SQLITE_AUTHORITY", "")
+        if raw_authority == "rw":
+            mode = "rw"
+        elif raw_authority == "read":
+            mode = "read"
+        elif shadow_enabled():
+            mode = "shadow"
+        else:
+            mode = "json"
+        db_path = sqlite_v2_path_for(self._path)
+        writer = getattr(self, "_authority_writer", None)
+        writer_diag = writer.diagnostics() if writer is not None else None
+        return {
+            "mode": mode,
+            "default_authority": "json",
+            "writer": writer_diag,
+            "reader": read_authority_metrics(),
+            "inspection": inspect_sqlite_authority(db_path, quick_check=quick_check),
+        }
+
     def _authority_stat(self) -> tuple[int, ...]:
         """(mtime_ns, size) of the SQLite authority DB, or (0, 0).
 
@@ -3951,7 +3985,13 @@ class LiteMemoryStore:
         rows = (row for pid, row in self._paragraphs.items()
                 if pid not in historical and not row.get("premise_superseded") and not row.get("consolidated_into")
                 and row.get("trust_tier", 3) >= 3 and eligible(row))
-        return rank_session_passages(text, rows, top_k, conversations_only=conversations_only)
+        return rank_session_passages(
+            text,
+            rows,
+            top_k,
+            conversations_only=conversations_only,
+            embedder=getattr(self, "_embedder", None),
+        )
 
     def _search_facts_preferences(self, text: str, top_k: int) -> list[SearchResult]:
         """Search Fact/Preference content via SQLite FTS5 with BM25 fallback.

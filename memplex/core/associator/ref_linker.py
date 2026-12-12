@@ -7,11 +7,16 @@ from typing import ClassVar
 class RefLinker:
     """Extracts and resolves cross-document references."""
 
-    # Reference patterns
+    # Reference patterns (anchored and bounded to guarantee O(N) scan time)
     CROSS_DOC_PATTERNS: ClassVar[list[str]] = [
-        r"详见[《\"]?(.+?)[》文档手册]",
-        r"参见[《\"]?(.+?)[》\]]",
-        r"[《\"]?(.+?)[》\]]\s*[第见]?\s*([0-9.]+)[章]?",
+        r"详见《([^《》\r\n]{1,80})》",
+        r'详见"([^"\r\n]{1,80})"',
+        r"详见([^\s《》\"，。；、：\[\]|]{1,40}?(?:文档|手册))",
+        r"参见《([^《》\r\n]{1,80})》",
+        r'参见"([^"\r\n]{1,80})"',
+        r"参见\[([^\[\]\r\n]{1,80})\]",
+        r"《([^《》\r\n]{1,80})》[ \t]{0,4}(?:[第见][ \t]{0,4})?([0-9]{1,6}(?:\.[0-9]{1,6}){0,4})[章]?",
+        r"\[([^\[\]\r\n]{1,80})\][ \t]{0,4}(?:[第见][ \t]{0,4})?([0-9]{1,6}(?:\.[0-9]{1,6}){0,4})[章]?",
         r"如上所述",
         r"如前所述",
         r"前述",
@@ -29,10 +34,10 @@ class RefLinker:
     ]
 
     SECTION_PATTERNS: ClassVar[list[str]] = [
-        r"见第?([0-9.]+)节?",
-        r"如图?([0-9]+(?:\.[0-9]+)?)",
-        r"参考第?([0-9.]+)节",
-        r"第([一二三四五六七八九十零]+)章",
+        r"见第?([0-9]{1,6}(?:\.[0-9]{1,6}){0,4})节?",
+        r"如图?([0-9]{1,6}(?:\.[0-9]{1,6})?)",
+        r"参考第?([0-9]{1,6}(?:\.[0-9]{1,6}){0,4})节",
+        r"第([一二三四五六七八九十零]{1,12})章",
     ]
 
     CN_DIGIT_MAP: ClassVar[dict[str, int]] = {
@@ -63,6 +68,20 @@ class RefLinker:
         "前述",
     ]
 
+    _COMPILED_CROSS_DOC_PATTERNS: ClassVar[tuple[re.Pattern[str], ...]] = tuple(
+        re.compile(pattern) for pattern in CROSS_DOC_PATTERNS
+    )
+    _COMPILED_SECTION_PATTERNS: ClassVar[tuple[re.Pattern[str], ...]] = tuple(
+        re.compile(pattern) for pattern in SECTION_PATTERNS
+    )
+    _COMPILED_SEQUENTIAL_PATTERNS: ClassVar[tuple[re.Pattern[str], ...]] = tuple(
+        re.compile(pattern) for pattern in SEQUENTIAL_PATTERNS
+    )
+    _COMPILED_URL_PATTERN: ClassVar[re.Pattern[str]] = re.compile(URL_PATTERN)
+    _BACK_REFERENCE_SET: ClassVar[frozenset[str]] = frozenset(BACK_REFERENCE_PATTERNS)
+    _CN_SECTION_RE: ClassVar[re.Pattern[str]] = re.compile(r"^[一-\u9fff]+$")
+    _RFC_RE: ClassVar[re.Pattern[str]] = re.compile(r"RFC-?(\d+)", re.IGNORECASE)
+
     def extract_references(self, text: str) -> list[dict]:
         """
         Extract all types of references from text.
@@ -72,14 +91,14 @@ class RefLinker:
         """
         references = []
 
-        for pattern in self.CROSS_DOC_PATTERNS:
-            for match in re.finditer(pattern, text):
+        for pattern in self._COMPILED_CROSS_DOC_PATTERNS:
+            for match in pattern.finditer(text):
                 target = (
                     match.group(1).strip()
                     if match.lastindex and match.group(1)
                     else match.group(0).strip()
                 )
-                ref_type = "implicit" if target in self.BACK_REFERENCE_PATTERNS else "cross_doc"
+                ref_type = "implicit" if target in self._BACK_REFERENCE_SET else "cross_doc"
                 references.append(
                     {
                         "type": ref_type,
@@ -89,8 +108,8 @@ class RefLinker:
                     }
                 )
 
-        for pattern in self.SEQUENTIAL_PATTERNS:
-            for match in re.finditer(pattern, text):
+        for pattern in self._COMPILED_SEQUENTIAL_PATTERNS:
+            for match in pattern.finditer(text):
                 references.append(
                     {
                         "type": "sequential",
@@ -100,10 +119,10 @@ class RefLinker:
                     }
                 )
 
-        for pattern in self.SECTION_PATTERNS:
-            for match in re.finditer(pattern, text):
+        for pattern in self._COMPILED_SECTION_PATTERNS:
+            for match in pattern.finditer(text):
                 section = match.group(1)
-                if re.match(r"^[一-鿿]+$", section):
+                if self._CN_SECTION_RE.match(section):
                     section_num = 0
                     if "十" in section:
                         parts = section.split("十")
@@ -127,7 +146,7 @@ class RefLinker:
                     }
                 )
 
-        for match in re.finditer(self.URL_PATTERN, text):
+        for match in self._COMPILED_URL_PATTERN.finditer(text):
             references.append(
                 {
                     "type": "url",
@@ -164,7 +183,7 @@ class RefLinker:
         ref_type = ref.get("type", "")
         confidence = ref.get("confidence", 0.5)
 
-        if target in self.BACK_REFERENCE_PATTERNS:
+        if target in self._BACK_REFERENCE_SET:
             if context and "previous_entity" in context:
                 prev = context["previous_entity"]
                 if prev in known_entities:
@@ -174,7 +193,7 @@ class RefLinker:
                 return known_entities[first_key][0], 0.6
             return None, 0.0
 
-        rfc_match = re.match(r"RFC-?(\d+)", target, re.IGNORECASE)
+        rfc_match = self._RFC_RE.match(target)
         if rfc_match:
             rfc_num = rfc_match.group(1)
             for name, ids in known_entities.items():

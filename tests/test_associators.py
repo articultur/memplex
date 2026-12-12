@@ -114,6 +114,51 @@ class TestRefLinker:
         # May or may not find refs depending on keyword match
         assert isinstance(refs, list)
 
+    def test_extract_quoted_and_chapter_cross_doc_references(self):
+        text = (
+            '详见《用户手册》，详见"API指南"，详见操作手册，详见API文档和B文档，'
+            '参见《设计规范》，参见[接口手册]，参见登录模块，'
+            "《系统架构》第3.2章，[安全规范] 2.1，第十二章。"
+        )
+        refs = self.linker.extract_references(text)
+        cross_targets = {r["target"] for r in refs if r["type"] == "cross_doc"}
+        section_targets = {r["target"] for r in refs if r["type"] == "section"}
+        assert "用户手册" in cross_targets
+        assert "API指南" in cross_targets
+        assert "操作手册" in cross_targets
+        assert "API文档" in cross_targets
+        assert "API文档和B文档" not in cross_targets
+        assert "设计规范" in cross_targets
+        assert "接口手册" in cross_targets
+        assert "登录模块" in cross_targets
+        assert "系统架构" in cross_targets
+        assert "安全规范" in cross_targets
+        assert "section_12" in section_targets
+
+    def test_extract_references_linear_time_no_redos(self):
+        """Regression: unbounded (.+?) + optional prefix caused O(N^2) backtracking on single lines with ']'."""
+        import time
+
+        assert len(RefLinker._COMPILED_CROSS_DOC_PATTERNS) == len(RefLinker.CROSS_DOC_PATTERNS)
+        # Warm up once to avoid cold-start noise.
+        self.linker.extract_references("warmup [a]")
+
+        payloads = [
+            "a" * 10_000 + "]",
+            ("[traj_1 @ https://example.com/app] " + " | ".join(["button 'Save'"] * 700) + "]")[:10_050],
+            "[" * 10_000 + "]",
+            "[abc]" + " " * 10_000 + "x",
+            "详见" * 5_000,
+            "详见文档" * 2_500,
+            "参见《" * 3_400,
+        ]
+        for payload in payloads:
+            start = time.perf_counter()
+            refs = self.linker.extract_references(payload)
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            assert isinstance(refs, list)
+            assert elapsed_ms < 20.0, f"extract_references took {elapsed_ms:.2f}ms on len={len(payload)}"
+
     # -- resolve_reference --
 
     def test_resolve_exact_match(self):
