@@ -1370,6 +1370,7 @@ def cmd_embedding(args: argparse.Namespace) -> int:
         DEFAULT_ONNX_PRESET,
         bootstrap_dense_embedding,
         inspect_embedding_runtime,
+        probe_local_onnx,
     )
 
     action = getattr(args, "embedding_command", None) or "status"
@@ -1381,8 +1382,17 @@ def cmd_embedding(args: argparse.Namespace) -> int:
             dimension=cfg.embedding.dimension,
             cache_dir=cache_dir,
         )
+        previous = getattr(args, "previous_space_sha256", None)
+        if getattr(args, "probe", False) or previous is not None:
+            report["probe"] = (
+                probe_local_onnx(
+                    Path(report["cached_onnx_model"]), cfg.embedding.dimension, previous_space=previous,
+                )
+                if report["local_onnx_ready"]
+                else {"status": "unavailable", "reason": report["recommended_action"]}
+            )
         print(_fmt(report, args.output))
-        return 0
+        return int(report.get("probe", {}).get("status", "pass") != "pass")
     if action == "setup":
         try:
             result = bootstrap_dense_embedding(
@@ -2342,13 +2352,19 @@ def _add_operations_parsers(sub: argparse._SubParsersAction) -> None:
 
 def _add_embedding_parsers(sub: argparse._SubParsersAction) -> None:
     """embedding (nested: status / setup) -- zero-PyTorch local dense embedding bootstrap."""
-    from memplex.retrieval.onnx_bootstrap import DEFAULT_ONNX_PRESET
+    from memplex.retrieval.onnx_bootstrap import DEFAULT_ONNX_PRESET, ONNX_MODEL_PRESETS
 
     p_emb = sub.add_parser("embedding", help="Inspect or bootstrap local dense embeddings")
     emb_sub = p_emb.add_subparsers(dest="embedding_command", help="Embedding command")
 
     p_emb_status = emb_sub.add_parser(
-        "status", help="Show active embedding backend and local dense cache readiness"
+        "status", help="Show embedding configuration and local dense cache readiness"
+    )
+    p_emb_status.add_argument(
+        "--probe", action="store_true", help="Test local ONNX query and document inference offline",
+    )
+    p_emb_status.add_argument(
+        "--previous-space-sha256", help="Compare against the fingerprint used for persisted embeddings (implies --probe)",
     )
     p_emb_status.add_argument(
         "--cache-dir",
@@ -2362,7 +2378,7 @@ def _add_embedding_parsers(sub: argparse._SubParsersAction) -> None:
     p_emb_setup.add_argument(
         "--preset",
         default=DEFAULT_ONNX_PRESET,
-        help="Curated preset (bge-small-en|bge-small-zh|minilm|e5-small) or HuggingFace org/repo",
+        help=f"Curated preset ({'|'.join(ONNX_MODEL_PRESETS)}) or HuggingFace org/repo",
     )
     p_emb_setup.add_argument(
         "--backend",

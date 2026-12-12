@@ -5,7 +5,7 @@ Quantifies the lexical-vs-semantic gap: seeds the paraphrase dataset
 throwaway lite-backend store, runs every paraphrase query through
 ``MemplexService.query``, and reports recall@k (k=1,5,10) overall and
 stratified by lexical-overlap level (high/medium/low). Run with the
-default ``MEMPLEX_EMBEDDING_MODEL`` for the pure lexical baseline, or a
+explicit ``MEMPLEX_EMBEDDING_MODEL=hashed`` for the pure lexical baseline, or a
 semantic model id for the hybrid stack; the report labels which one ran.
 
 Usage::
@@ -42,6 +42,7 @@ if __package__ in (None, ""):  # direct `python benchmarks/paraphrase_eval.py`
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from benchmarks.paraphrase_data import DATASET_VERSION, FACTS, OVERLAP_LEVELS, QUERIES
+from benchmarks.protocol import digest, embedding_identity, source_identity
 from memplex.config import load_config
 from memplex.models.memory import Function
 from memplex.models.source import SourceDocument, SourceType
@@ -236,23 +237,9 @@ def build_service(storage_path: str) -> Any:
     return MemplexService(config=config)
 
 
-def _retriever_description() -> str:
-    """Describe the actual retrieval stack the run used.
-
-    The embedding model is read from the environment (MEMPLEX_EMBEDDING_MODEL)
-    so a semantic run can never be mislabelled as the TF-IDF default and
-    vice versa -- the report must describe what ran, not what usually runs.
-    """
-    model = os.environ.get("MEMPLEX_EMBEDDING_MODEL", "default")
-    if model in {"default", "tfidf", "offline", "lite", "local"}:
-        return (
-            "default lexical stack (TF-IDF embedder + FTS5/BM25 sidecar); "
-            "no semantic embedding model"
-        )
-    return (
-        f"hybrid stack: FTS5/BM25 + semantic vector leg "
-        f"(MEMPLEX_EMBEDDING_MODEL={model})"
-    )
+def _retriever_description(backend: str) -> str:
+    """Report the resolved implementation, including silent fallbacks."""
+    return f"FTS5/BM25 + {backend}"
 
 
 def build_report(
@@ -260,6 +247,8 @@ def build_report(
     latency_ms: dict[str, float],
     num_distractors: int,
     ks: Sequence[int] = TOP_KS,
+    *,
+    embedding_backend: str = "unknown",
 ) -> dict[str, Any]:
     """Assemble the JSON-serializable baseline report."""
     metrics = compute_recall(records, ks)
@@ -267,7 +256,8 @@ def build_report(
         "dataset": "paraphrase_robustness",
         "dataset_version": DATASET_VERSION,
         "backend": "lite",
-        "retriever": _retriever_description(),
+        "retriever": _retriever_description(embedding_backend),
+        "embedding_backend": embedding_backend,
         "num_facts": len(FACTS),
         "num_queries": len(QUERIES),
         "num_distractors": num_distractors,
@@ -319,10 +309,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 {**q, "fact_id": fact_id_map[q["fact_id"]]} for q in QUERIES
             ]
             run = run_queries(service, queries, top_k=args.top_k)
+            backend = service._embedding_service.backend_kind
+            embedding = embedding_identity(service._embedding_service)
         finally:
             service.stop()
 
-    report = build_report(run["records"], run["latency_ms"], len(distractors))
+    report = build_report(
+        run["records"], run["latency_ms"], len(distractors), embedding_backend=backend
+    )
+    report["protocol"] = {
+        "source": source_identity(), "embedding": embedding, "top_k": args.top_k,
+        "corpus_sha256": digest([fact_docs, distractors]), "queries_sha256": digest(queries),
+    }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with open(args.output, "w", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2, ensure_ascii=False)

@@ -4,6 +4,7 @@ ChangelogStore append/get_timeline, vector_search / fts_search."""
 import logging
 import os
 import sqlite3
+from contextlib import closing
 
 os.environ.setdefault("MEMPLEX_STORAGE_BACKEND", "lite")
 
@@ -387,7 +388,7 @@ class TestLiteMemoryStoreVectorSearch:
         assert results[0].func_id == "func_sqlite"
         sidecar = tmp_path / "memory.json.fts5.db"
         assert sidecar.exists()
-        with sqlite3.connect(str(sidecar)) as conn:
+        with closing(sqlite3.connect(str(sidecar))) as conn:
             indexed = conn.execute("SELECT count(*) FROM memplex_fts").fetchone()[0]
         assert indexed == 1
 

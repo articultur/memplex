@@ -25,6 +25,7 @@ This module provides a pure, zero-dependency extractor that:
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -1140,6 +1141,16 @@ def _extract_page_hint(observation: str) -> str:
     return ""
 
 
+class TrajectoryActionDocument(SourceDocument):
+    """A source for a secondary, action-centric index of an immutable trace.
+
+    Identical single-step controls within a trajectory share one search
+    result and a representative screenshot. Retain the original source
+    for page-level lookup. Use ordinary SourceDocument instances for
+    independent observations in a live store.
+    """
+
+
 def _build_procedure_function(
     slices: list[TrajectorySlice],
     source: SourceDocument,
@@ -1199,6 +1210,15 @@ def _build_procedure_function(
         or first.trajectory_id
     )
     seed = f"proc|{first.trajectory_id}|{first.step_index}|{'|'.join(steps[:6])}"
+    # Independently ingested states can all have step_index=0 and identical
+    # controls. Their page and screenshot still identify distinct observations.
+    # Preserve legacy IDs for text-only entries without location or images.
+    action_view = isinstance(source, TrajectoryActionDocument) and len(slices) == 1
+    if not action_view and any(sl.location or sl.screenshot for sl in slices):
+        seed = json.dumps(
+            [seed, [(sl.location, sl.screenshot) for sl in slices], steps[6:]],
+            ensure_ascii=False, separators=(",", ":"),
+        )
     digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
     name = f"Procedure [{first.trajectory_id}#{digest[:6]}]: {label_hint}"[:120]
     trigger_parts = [

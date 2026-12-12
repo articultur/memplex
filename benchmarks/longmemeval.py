@@ -508,10 +508,7 @@ class LongMemEvalRunner(BenchmarkRunner):
             focused = service.query(focused_query, top_k=min(20, len(summaries_extra) + 5), explain=False)
         except Exception:  # noqa: BLE001 - refinement is best-effort
             return summaries + summaries_extra
-        focused_ids = set()
-        for fr in focused.results:
-            marker = fr.func_id.rsplit("-", 1)[-1]
-            focused_ids.add(fr.func_id)
+        focused_ids = {fr.func_id for fr in focused.results}
         refined = [
             text
             for text in summaries_extra
@@ -597,7 +594,6 @@ class LongMemEvalRunner(BenchmarkRunner):
         term_docs = getattr(self, "_turn_term_docs", {})
         if not all_turns:
             return []
-        prefix = f"lme-{sample.id}-g"
         query_terms = {
             t for t in _normalise(query).split() if len(t) >= 4 and t in term_docs
         }

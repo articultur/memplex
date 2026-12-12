@@ -19,6 +19,7 @@ from memplex.models import domain_node_id
 # Data classes and the ledger-table constant live in ``_constants`` (the
 # dependency-free shared module for this migration cluster).
 from memplex.storage.migrations._constants import (
+    _CANONICAL_COLUMN_NOT_NULL_SQL,
     _LEDGER_TABLE,
     _MAX_HNSW_VECTOR_DIM,
     Migration,
@@ -102,15 +103,16 @@ def _read_ledger_if_present(cur: Any) -> tuple[_LedgerEntry, ...]:
     if cur.fetchone() != (True, True):
         raise MigrationIntegrityError("migration ledger has an unrecognised shape")
     cur.execute(
-        """
+        f"""
         SELECT con.contype, con.conname, pg_catalog.pg_get_constraintdef(con.oid),
                con.condeferrable, con.condeferred, con.convalidated,
                ARRAY_AGG(attribute.attname ORDER BY key.ordinality)
         FROM pg_catalog.pg_constraint AS con
-        CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS key(attnum, ordinality)
-        JOIN pg_catalog.pg_attribute AS attribute
+        LEFT JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS key(attnum, ordinality) ON true
+        LEFT JOIN pg_catalog.pg_attribute AS attribute
           ON attribute.attrelid = con.conrelid AND attribute.attnum = key.attnum
         WHERE con.conrelid = %s::regclass
+          AND ({_CANONICAL_COLUMN_NOT_NULL_SQL}) IS NOT TRUE
         GROUP BY con.oid, con.contype
         ORDER BY con.contype
         """,
@@ -266,6 +268,7 @@ def _validate_ledger_version_shape(current: int, fingerprint: SchemaFingerprint)
         (6, 5, _is_background_tasks_current_variant(variant)),
         (8, 6, _is_paragraph_sync_current_variant(variant)),
         (9, 8, _is_typed_lexical_current_variant(variant)),
+        (11, 1, bool(fingerprint.features and fingerprint.features.has_scope_indexes)),
     )
     for required_ver, lower_ver, present in version_gates:
         if current >= required_ver and not present:

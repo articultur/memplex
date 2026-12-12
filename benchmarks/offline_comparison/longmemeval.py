@@ -6,14 +6,12 @@ history/query fields, via chronological public service writes into a fresh bank.
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
 import hashlib
 import importlib.metadata
 import importlib.util
 import json
 import math
 import os
-from pathlib import Path
 import platform
 import re
 import statistics
@@ -21,6 +19,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter, defaultdict
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DATASET_SHA256 = 'd6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442'
@@ -213,7 +213,7 @@ def run_memplex(public, bank):
                 'storage_measure': 'on-disk Lite bank before shutdown',
                 'unmapped_results': unmapped, 'candidate_nodes_returned': len(result.results),
                 'ingest_sessions': ingested, 'ingest_path': 'MemplexService.write'}
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - record the failed sample and phase for offline recovery
         return {'status': 'error', 'phase': 'ingestion' if ingested < len(public['sessions']) else 'query',
                 'error_type': type(error).__name__, 'error': str(error),
                 'ingest_sessions': ingested, 'expected_sessions': len(public['sessions']),

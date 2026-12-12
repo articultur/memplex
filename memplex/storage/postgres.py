@@ -42,7 +42,7 @@ import re
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timezone
 from functools import wraps
@@ -595,6 +595,7 @@ def _vector_union_sql(
     vector_schema: str | None = None,
     halfvec_schema: str | None = None,
     halfvec_dim: int | None = None,
+    fill_filtered: bool = False,
 ) -> str:
     """Build the bounded, ACL-scoped native pgvector cosine UNION SQL (Migrations 0008/0009)."""
     use_halfvec = (
@@ -618,62 +619,55 @@ def _vector_union_sql(
         def _dist(alias: str) -> str:
             return f"{alias}.embedding <=> %s::vector"
 
-    pref_branch = ""
+    def branch(table: str, alias: str, kind: str, exclusions: str = "") -> str:
+        dist = _dist(alias)
+        scoped = f"""
+            SELECT {alias}.id, {alias}.data, 1 - ({dist}) AS score, '{kind}' AS row_kind
+            FROM {table} {alias}
+            WHERE {_acl_scope_sql(alias)}
+              AND {alias}.embedding IS NOT NULL
+              {exclusions}
+        """
+        nearest = f"{scoped} ORDER BY {dist} LIMIT %s"
+        if not fill_filtered:
+            return f"({nearest})"
+        # HNSW filters *after* scanning a finite global candidate list.
+        # If the visible branch underfills, re-rank only ACL-visible rows
+        # exactly. Ordering by score (with id for ties) avoids a second ANN
+        # scan. A one-time filter skips this path when the index filled k.
+        # Each branch has its own test so a busy table cannot hide another.
+        return f"""(
+            WITH nearest AS MATERIALIZED ({nearest}),
+                 capacity AS (SELECT count(*) >= %s AS filled FROM nearest)
+            SELECT * FROM nearest WHERE (SELECT filled FROM capacity)
+            UNION ALL
+            SELECT * FROM ({scoped} ORDER BY score DESC, {alias}.id LIMIT %s) AS exact_visible
+            WHERE NOT (SELECT filled FROM capacity)
+        )"""
+
+    def unshadowed(alias: str) -> str:
+        return f"""AND NOT EXISTS (
+            SELECT 1 FROM memplex_functions shadow
+            WHERE shadow.id = {alias}.id AND {_acl_scope_sql('shadow')}
+        )"""
+
+    branches = [
+        branch("memplex_functions", "f", "function"),
+        branch("memplex_facts", "fact", "fact", unshadowed("fact")),
+    ]
     if include_preferences:
-        pref_dist = _dist("pref")
-        pref_branch = f"""
-                UNION ALL
-                (
-                    SELECT pref.id, pref.data,
-                           1 - ({pref_dist}) AS score,
-                           'preference' AS row_kind
-                    FROM memplex_preferences pref
-                    WHERE {_acl_scope_sql('pref')}
-                      AND pref.embedding IS NOT NULL
-                      AND NOT EXISTS (
-                          SELECT 1 FROM memplex_functions shadow
-                          WHERE shadow.id = pref.id AND {_acl_scope_sql('shadow')}
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM memplex_facts shadow_fact
-                          WHERE shadow_fact.id = pref.id AND {_acl_scope_sql('shadow_fact')}
-                      )
-                    ORDER BY {pref_dist}
-                    LIMIT %s
-                )"""
-    fn_dist = _dist("f")
-    fact_dist = _dist("fact")
+        exclusions = unshadowed("pref") + f""" AND NOT EXISTS (
+            SELECT 1 FROM memplex_facts shadow_fact
+            WHERE shadow_fact.id = pref.id AND {_acl_scope_sql('shadow_fact')}
+        )"""
+        branches.append(branch("memplex_preferences", "pref", "preference", exclusions))
     return f"""
-            SELECT id, data, score, row_kind FROM (
-                (
-                    SELECT f.id, f.data,
-                           1 - ({fn_dist}) AS score,
-                           'function' AS row_kind
-                    FROM memplex_functions f
-                    WHERE {_acl_scope_sql('f')}
-                      AND f.embedding IS NOT NULL
-                    ORDER BY {fn_dist}
-                    LIMIT %s
-                )
-                UNION ALL
-                (
-                    SELECT fact.id, fact.data,
-                           1 - ({fact_dist}) AS score,
-                           'fact' AS row_kind
-                    FROM memplex_facts fact
-                    WHERE {_acl_scope_sql('fact')}
-                      AND fact.embedding IS NOT NULL
-                      AND NOT EXISTS (
-                          SELECT 1 FROM memplex_functions shadow
-                          WHERE shadow.id = fact.id AND {_acl_scope_sql('shadow')}
-                      )
-                    ORDER BY {fact_dist}
-                    LIMIT %s
-                ){pref_branch}
-            ) vector_matches
-            ORDER BY score DESC, id
-            LIMIT %s
-            """
+        SELECT id, data, score, row_kind FROM (
+            {" UNION ALL ".join(branches)}
+        ) vector_matches
+        ORDER BY score DESC, id
+        LIMIT %s
+    """
 
 
 def _preference_search_text(pref: Preference) -> str:
@@ -2271,6 +2265,34 @@ class PostgresMemoryStore:
         data = row[0] if isinstance(row[0], dict) else json.loads(row[0])
         return Preference.from_dict(data)
 
+    def list_state_slot_nodes(
+        self, slots: set[str], *, limit: int, personal: AuthorizationContext | None = None,
+    ) -> list[MemoryNode]:
+        """Limit after the same scoped SQL predicate as the typed list methods."""
+        if not slots or limit < 1:
+            return []
+        # Table names and decoders are fixed. Slot values are bound parameters.
+        decoders = {"functions": _func_from_json, "facts": Fact.from_dict, "preferences": Preference.from_dict}
+        condition = ""
+        params: tuple[Any, ...] = (sorted(slots),)
+        if personal is not None:
+            condition = " AND tenant_id = %s AND owner_subject = %s AND workspace = %s"
+            params += (personal.principal.tenant_id, personal.principal.subject_id, personal.workspace_id)
+        parts = [
+            f"SELECT '{kind}' AS kind, data FROM memplex_{kind} "
+            f"WHERE {_acl_scope_sql()} AND data->'namespace'->>'state_slot' = ANY(%s){condition}"
+            for kind in decoders
+        ]
+        cur = self._execute(
+            "SELECT kind, data FROM (" + " UNION ALL ".join(parts) + ") AS candidates "
+            "ORDER BY COALESCE(data->>'updated_at', data->>'created_at', '') DESC, data->>'id' DESC LIMIT %s",
+            (*params * len(parts), limit), commit=False,
+        )
+        try:
+            return [decoders[kind](row if isinstance(row, dict) else json.loads(row)) for kind, row in cur.fetchall()]
+        finally:
+            cur.close()
+
     def list_facts(
         self, offset: int = 0, limit: int = 1000, owner: str | None = None
     ) -> list[Fact]:
@@ -2658,6 +2680,38 @@ class PostgresMemoryStore:
         self._halfvec_schema_cache = schema
         return schema
 
+    def _scoped_vector_rows(self, sql: str, params: tuple[Any, ...], limit: int) -> list[tuple[Any, ...]]:
+        """Prefer exact visible rows to long iterative scans on selective ACLs."""
+        cursor = self._pool_manager.read_cursor(self._bind_transaction_scope, self._authorization_context())
+        with closing(cursor) as cur:
+            # pgvector 1.x defaults to strict iterative scans. Under a narrow
+            # ACL they can fill k with distant neighbors, preventing the exact
+            # branch of _vector_union_sql from running. The extension may not
+            # have registered its settings yet on a fresh connection. Check
+            # its version and retain explicit operator overrides in either case.
+            cur.execute(
+                """
+                SELECT pg_catalog.set_config(
+                    'hnsw.ef_search',
+                    greatest(nullif(pg_catalog.current_setting('hnsw.ef_search', true), '')::int,
+                             CASE WHEN v1 THEN %s ELSE %s END)::text,
+                    true
+                ), CASE
+                    WHEN v1
+                     AND (nullif(pg_catalog.current_setting('hnsw.iterative_scan', true), '') IS NULL
+                          OR EXISTS (SELECT FROM pg_catalog.pg_settings
+                                     WHERE name = 'hnsw.iterative_scan' AND source = 'default'
+                                       AND setting = 'strict_order'))
+                    THEN pg_catalog.set_config('hnsw.iterative_scan', 'off', true)
+                END
+                FROM (SELECT EXISTS (SELECT FROM pg_catalog.pg_extension
+                                     WHERE extname = 'vector' AND split_part(extversion, '.', 1) = '1') AS v1) ext
+                """,
+                (min(512, max(128, 8 * limit)), min(512, max(128, 4 * limit))),
+            )
+            cur.execute(sql, params)
+            return list(cur.fetchall())
+
     def _run_native_vector_leg(
         self, text: str, fetch_limit: int, *, include_preferences: bool
     ) -> tuple[list[tuple[Any, ...]], Sequence[float] | None]:
@@ -2668,33 +2722,29 @@ class PostgresMemoryStore:
         try:
             embed_query = getattr(self._embedder, "embed_query", None)
             qvec = embed_query(text) if callable(embed_query) else self._embedder.embed(text)
+            if qvec is not None and getattr(self._embedder, "is_dense", False) and not any(qvec):
+                return [], qvec
             vec_lit = _format_pgvector_literal(qvec, self._vector_dim)
             if vec_lit is not None:
                 halfvec_schema = self._detect_halfvec_schema() or None
                 vector_schema = None if halfvec_schema else (self._detect_vector_schema() or None)
-                params: tuple[Any, ...] = (
-                    (vec_lit, vec_lit, fetch_limit, vec_lit, vec_lit, fetch_limit, vec_lit, vec_lit, fetch_limit, fetch_limit)
-                    if include_preferences
-                    else (vec_lit, vec_lit, fetch_limit, vec_lit, vec_lit, fetch_limit, fetch_limit)
+                branch = (vec_lit, vec_lit, fetch_limit, fetch_limit, vec_lit, fetch_limit)
+                params = branch * (3 if include_preferences else 2) + (fetch_limit,)
+                sql = _vector_union_sql(
+                    include_preferences=include_preferences,
+                    vector_schema=vector_schema,
+                    halfvec_schema=halfvec_schema,
+                    halfvec_dim=self._vector_dim if halfvec_schema else None,
+                    fill_filtered=True,
                 )
-                cur = self._execute(
-                    _vector_union_sql(
-                        include_preferences=include_preferences,
-                        vector_schema=vector_schema,
-                        halfvec_schema=halfvec_schema,
-                        halfvec_dim=self._vector_dim if halfvec_schema else None,
-                    ),
-                    params,
-                    commit=False,
-                )
+                raw_rows = self._scoped_vector_rows(sql, params, fetch_limit)
                 rows = [
                     row
-                    for row in cur.fetchall()
+                    for row in raw_rows
                     if row[2] is not None
                     and math.isfinite(float(row[2]))
                     and float(row[2]) > 0.0
                 ]
-                cur.close()
                 return rows, qvec
         except Exception as exc:  # noqa: BLE001 - logged degradation path
             logger.debug("pgvector search leg failed, using tsv only: %s", exc)

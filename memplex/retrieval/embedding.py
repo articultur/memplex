@@ -317,10 +317,13 @@ class _LocalONNXEmbedder:
         max_length: int = 256,
         pooling: str = "auto",
         query_prefix: str = "",
+        document_prefix: str = "",
     ) -> None:
         import numpy as np
         import onnxruntime as ort  # type: ignore
         from tokenizers import Tokenizer  # type: ignore
+
+        from memplex.retrieval.onnx_bootstrap import local_onnx_threads
 
         resolved_model = Path(model_path).expanduser()
         if not resolved_model.exists():
@@ -339,12 +342,21 @@ class _LocalONNXEmbedder:
         self.max_length = max(1, max_length)
         self.pooling = self._resolve_pooling(pooling, resolved_model)
         self.query_prefix = query_prefix or ""
+        self.document_prefix = document_prefix or ""
         self._np = np
         self._tokenizer = Tokenizer.from_file(str(resolved_tokenizer))
         self._pad_token_id = self._resolve_pad_token_id(self._tokenizer)
+        self.intra_op_threads = local_onnx_threads() if hasattr(ort, "SessionOptions") else 0
+        options = {}
+        if self.intra_op_threads:
+            pool = ort.SessionOptions()
+            pool.intra_op_num_threads = self.intra_op_threads
+            pool.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            options["sess_options"] = pool
         self._session = ort.InferenceSession(
             str(resolved_model),
             providers=["CPUExecutionProvider"],
+            **options,
         )
         self._input_names = [item.name for item in self._session.get_inputs()]
 
@@ -372,37 +384,50 @@ class _LocalONNXEmbedder:
         return "cls" if "bge" in hint else "mean"
 
     def encode(self, text: str) -> Vector:
+        return self._encode_prepared(self.document_prefix + text)
+
+    def _encode_prepared(self, text: str) -> Vector:
         inputs = self._encode_inputs(text)
         outputs = self._session.run(None, inputs)
         return self._normalize_output(outputs[0], inputs.get("attention_mask"))
 
+    def _query_usable(self, text: str) -> bool:
+        # Count the user's words before adding a language-specific instruction.
+        # Otherwise an English instruction can hide a mostly unknown query.
+        tokenizer = getattr(self, "_tokenizer", None)
+        if tokenizer is None:
+            return True
+        tokens = getattr(tokenizer.encode(text), "tokens", ())[: self.max_length]
+        specials = {"[CLS]", "[SEP]", "[PAD]", "<s>", "</s>", "<pad>"}
+        content = [token for token in tokens if token not in specials]
+        return 2 * sum(token in {"[UNK]", "<unk>"} for token in content) <= len(content)
+
     def encode_query(self, text: str) -> Vector:
-        prefixed = f"{self.query_prefix}{text}" if self.query_prefix else text
-        return self.encode(prefixed)
+        if not self._query_usable(text):
+            return [0.0] * self.dimension
+        return self._encode_prepared(self.query_prefix + text)
 
     def encode_batch(self, texts: list[str], batch_size: int = 32) -> list[Vector]:
-        if not texts:
-            return []
-        if len(texts) == 1:
-            return [self.encode(texts[0])]
+        return self._encode_prefixed_batch(texts, self.document_prefix, batch_size)
+
+    def _encode_prefixed_batch(self, texts: list[str], prefix: str, batch_size: int) -> list[Vector]:
         size = max(1, batch_size)
         vectors: list[Vector] = []
         for start in range(0, len(texts), size):
             chunk = texts[start : start + size]
-            vectors.extend(self._encode_chunk(chunk))
+            vectors.extend(self._encode_chunk([prefix + text for text in chunk] if prefix else chunk))
         return vectors
 
     def encode_query_batch(self, texts: list[str]) -> list[Vector]:
-        """Stateless ONNX query batch (applies query_prefix when configured)."""
-        if not texts:
-            return []
-        if self.query_prefix:
-            return self.encode_batch([f"{self.query_prefix}{t}" for t in texts])
-        return self.encode_batch(texts)
+        """Preserve input positions even when some queries require lexical fallback."""
+        usable = [self._query_usable(text) for text in texts]
+        selected = [text for text, keep in zip(texts, usable, strict=True) if keep]
+        vectors = iter(self._encode_prefixed_batch(selected, self.query_prefix, 32))
+        return [next(vectors) if keep else [0.0] * self.dimension for keep in usable]
 
     def _encode_chunk(self, chunk: list[str]) -> list[Vector]:
         if len(chunk) == 1:
-            return [self.encode(chunk[0])]
+            return [self._encode_prepared(chunk[0])]
         try:
             inputs = self._encode_batch_inputs(chunk)
             outputs = self._session.run(None, inputs)
@@ -413,7 +438,7 @@ class _LocalONNXEmbedder:
                 return batch_vecs
         except Exception as exc:  # noqa: BLE001 - static batch-1 ONNX export fallback
             logger.debug("ONNX batched run fell back to per-item encode: %s", exc)
-        return [self.encode(text) for text in chunk]
+        return [self._encode_prepared(text) for text in chunk]
 
     def _tokenize_ids(self, text: str) -> list[int]:
         encoding = self._tokenizer.encode(text)
@@ -805,6 +830,24 @@ class EmbeddingService:
         """True when backed by a neural/dense semantic encoder rather than lexical hashing."""
         return not isinstance(self._embedder, _SimpleTFIDFEmbedder)
 
+    def local_projection_fingerprint(self) -> str | None:
+        """Bind an optional Lite restart cache to the actual local encoder."""
+        if not isinstance(self._embedder, _LocalONNXEmbedder):
+            return None
+        import onnxruntime
+
+        from memplex.retrieval.onnx_bootstrap import local_onnx_identity
+
+        identity = local_onnx_identity(self._embedder, self.dimension)
+        if "tokenizer_sha256" not in identity:
+            return None
+        # Dynamic quantization may depend on the runtime and batch composition.
+        value = (
+            f"doc-v1:{identity['space_sha256']}:{onnxruntime.__version__}:"
+            f"{self.batch_size}:{self._embedder.intra_op_threads}"
+        )
+        return hashlib.sha256(value.encode()).hexdigest()
+
     def embed(self, text: str) -> Vector:
         """Generate an embedding vector for a single text."""
         with self._model_lock:
@@ -1029,10 +1072,13 @@ class EmbeddingService:
 
     @staticmethod
     def _manifest_for_onnx_path(onnx_model_path: str) -> dict[str, object]:
-        from memplex.retrieval.onnx_bootstrap import read_onnx_manifest
+        from memplex.retrieval.onnx_bootstrap import check_onnx_cache, read_onnx_manifest
 
-        parent = Path(onnx_model_path).expanduser().parent
-        manifest = read_onnx_manifest(parent)
+        path = Path(onnx_model_path).expanduser()
+        manifest = read_onnx_manifest(path.parent)
+        override = os.getenv("MEMPLEX_LOCAL_ONNX_TOKENIZER", "").strip()
+        if not check_onnx_cache(path, manifest, Path(override).expanduser() if override else None):
+            raise ValueError("ONNX cache integrity check failed. Re-run memplex embedding setup --force")
         return dict(manifest) if isinstance(manifest, dict) else {}
 
     def _build_local_onnx_embedder(
@@ -1046,6 +1092,13 @@ class EmbeddingService:
             env_prefix
             if env_prefix is not None
             else str(manifest.get("query_prefix") or "")
+        )
+        # Older preset manifests predate asymmetric document instructions.
+        # Explicit empty values preserve the legacy projection when needed.
+        legacy_e5 = manifest.get("repo_id") == "intfloat/multilingual-e5-small"
+        document_prefix = os.getenv(
+            "MEMPLEX_LOCAL_ONNX_DOCUMENT_PREFIX",
+            str(manifest.get("document_prefix", "passage: " if legacy_e5 else "") or ""),
         )
         max_len_raw = os.getenv("MEMPLEX_LOCAL_ONNX_MAX_LENGTH", "").strip()
         if max_len_raw:
@@ -1061,11 +1114,12 @@ class EmbeddingService:
             )
         return _LocalONNXEmbedder(
             model_path=onnx_model_path,
-            tokenizer_path=os.getenv("MEMPLEX_LOCAL_ONNX_TOKENIZER"),
+            tokenizer_path=os.getenv("MEMPLEX_LOCAL_ONNX_TOKENIZER", "").strip() or None,
             max_length=max_length,
             dimension=dimension,
             pooling=pooling,
             query_prefix=query_prefix,
+            document_prefix=document_prefix,
         )
 
     @staticmethod

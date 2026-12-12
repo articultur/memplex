@@ -71,7 +71,7 @@ def test_ci_postgres_migration_0010_mounts_all_three_low_dim_hnsw_indexes(
     target = runner.inspect_target()
     applied = runner.apply(expected_target=target)
     assert applied.state == "ready"
-    assert applied.current_version == 10
+    assert applied.current_version == 11
 
     request = VectorCapabilityRequest(dim=8, policy="required")
     status = runner.ensure_vector_capability(
@@ -143,7 +143,7 @@ def test_ci_postgres_service_provides_pgvector_halfvec_and_high_dim_hnsw(
 
     runner = PostgresMigrationRunner(pg_function_dsn)
     target = runner.inspect_target()
-    assert runner.apply(expected_target=target).current_version == 10
+    assert runner.apply(expected_target=target).current_version == 11
     request = VectorCapabilityRequest(dim=2048, policy="required")
     status = runner.ensure_vector_capability(
         request,
@@ -213,7 +213,7 @@ def test_ci_postgres_service_provides_pg_trgm_and_migration_0009_trgm_gin_indexe
     target = runner.inspect_target()
     applied = runner.apply(expected_target=target)
     assert applied.state == "ready"
-    assert applied.current_version == 10
+    assert applied.current_version == 11
 
     request = VectorCapabilityRequest(dim=0, policy="disabled")
     verified = runner.verify_storage_readiness(

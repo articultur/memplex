@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any
 
 from memplex.storage.migrations._constants import (
+    _CANONICAL_COLUMN_NOT_NULL_SQL,
     _CAPABILITIES_TABLE,
     _KNOWN_MEMPLEX_RELATION_KINDS,
     _MANAGED_TABLES,
@@ -171,10 +172,11 @@ def _snapshot_table(
         tuple(bool(value) for value in row) for row in cur.fetchall()
     )
     cur.execute(
-        """
+        f"""
         SELECT con.contype, con.conname, pg_catalog.pg_get_constraintdef(con.oid)
         FROM pg_catalog.pg_constraint AS con
         WHERE con.conrelid = %s::regclass
+          AND ({_CANONICAL_COLUMN_NOT_NULL_SQL}) IS NOT TRUE
         ORDER BY con.conname
         """,
         (name,),

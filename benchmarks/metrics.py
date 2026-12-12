@@ -8,6 +8,8 @@ metrics for evaluating Memplex behavior.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from math import isfinite
 from typing import Optional
 
 from benchmarks.base import BenchmarkSample
@@ -39,9 +41,7 @@ def precision_at_k(
     if not expected:
         return 0.0
 
-    top_k = retrieved[:k]
-    relevant = sum(1 for item in top_k if item in set(expected))
-    return relevant / k
+    return len(set(retrieved[:k]).intersection(expected)) / k
 
 
 def recall_at_k(
@@ -64,10 +64,8 @@ def recall_at_k(
     if not expected:
         return 0.0
 
-    top_k = retrieved[:k]
     expected_set = set(expected)
-    relevant = sum(1 for item in top_k if item in expected_set)
-    return relevant / len(expected_set)
+    return len(expected_set.intersection(retrieved[:k])) / len(expected_set)
 
 
 def mrr(retrieved_ids: list[str], expected_ids: list[str]) -> float:
@@ -97,7 +95,7 @@ def ndcg_at_k(
     retrieved: list[str],
     expected: list[str],
     k: int,
-    relevance_fn: callable | None = None,
+    relevance_fn: Callable[[str], float] | None = None,
 ) -> float:
     """Compute Normalized Discounted Cumulative Gain at K.
 
@@ -105,8 +103,8 @@ def ndcg_at_k(
         retrieved: List of retrieved item IDs (ordered by rank).
         expected: List of ground-truth relevant item IDs.
         k: Consider only top-k results.
-        relevance_fn: Optional function(item_id) -> relevance score (0, 1, or higher).
-                      Defaults to binary relevance (1 if in expected, 0 otherwise).
+        relevance_fn: Optional nonnegative linear gain for each expected ID.
+                      Defaults to binary relevance. Unjudged IDs have zero gain.
 
     Returns:
         NDCG@K score (0.0 to 1.0).
@@ -116,27 +114,16 @@ def ndcg_at_k(
     if not retrieved:
         return 0.0
 
-    expected_set = set(expected)
-    relevance_fn = relevance_fn or (lambda item_id: 1.0 if item_id in expected_set else 0.0)
-
-    def dcg(items: list[str]) -> float:
-        result = 0.0
-        for i, item_id in enumerate(items[:k], start=1):
-            rel = relevance_fn(item_id)
-            result += rel / _log2(i + 1)
-        return result
-
-    top_k = retrieved[:k]
-    dcg_val = dcg(top_k)
-
-    # Ideal DCG: relevant items at the top
-    ideal_order = [item_id for item_id in retrieved if item_id in expected_set]
-    ideal_order.extend(item_id for item_id in retrieved if item_id not in expected_set)
-    idcg_val = dcg(ideal_order[:k])
-
-    if idcg_val == 0.0:
+    gains = {key: float(relevance_fn(key)) if relevance_fn else 1.0 for key in dict.fromkeys(expected)}
+    if not all(isfinite(v) and v >= 0 for v in gains.values()):
+        raise ValueError("each relevance gain must be finite and nonnegative")
+    # The ideal list includes relevant documents the retriever missed.
+    ideal = sorted(gains.values(), reverse=True)[:k]
+    denominator = sum(score / _log2(i) for i, score in enumerate(ideal, 2))
+    if not denominator:
         return 0.0
-    return dcg_val / idcg_val
+    # Duplicate IDs use a slot but contribute only on first appearance.
+    return sum(gains.pop(key, 0.0) / _log2(i) for i, key in enumerate(retrieved[:k], 2)) / denominator
 
 
 def _log2(x: float) -> float:

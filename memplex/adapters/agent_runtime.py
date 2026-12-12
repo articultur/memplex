@@ -15,6 +15,7 @@ import concurrent.futures
 import hashlib
 import json
 import logging
+import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
@@ -42,7 +43,7 @@ from memplex.context import (
     retrieval_candidates,
 )
 from memplex.core.hooks.policy import hash_event_payload
-from memplex.intent import classify_observation
+from memplex.intent import classify_observation, detect_memory_type
 from memplex.models import ExtractedData, Function, Observation, QueryResult, SearchResult
 from memplex.service import MemplexService
 
@@ -51,6 +52,26 @@ logger = logging.getLogger(__name__)
 MEMORY_VISIBILITIES = frozenset({"session", "workspace", "user"})
 AGENT_MANIFEST_SCHEMA_VERSION = 1
 DEFAULT_MEMORY_VISIBILITY = "workspace"
+
+
+_REQUEST = re.compile(
+    r"^(?:what|when|where|which|who|whose|why|how|is|are|can|could|please|would|should|"
+    r"check|verify|confirm|find|save|test|tell|show|review|ensure|explain|list|look up)\b"
+    r"|^(?:请|帮我|检查|确认|核验|验证|查询|查找|是否|什么|为什么|如何|怎么)|是否|[?？]",
+    re.IGNORECASE,
+)
+
+
+def _has_typed_assertion(message: str) -> bool:
+    """Keep declarative facts and preferences independently correctable.
+
+    A request such as 'Which build is ready?' also contains a copula.
+    It still needs its answer in the same passage for later handoff.
+    """
+    return any(
+        line and not _REQUEST.search(line) and detect_memory_type(line) in {"fact", "preference"}
+        for line in (part.strip() for part in message.splitlines())
+    )
 
 
 @dataclass(frozen=True)
@@ -604,7 +625,7 @@ class AgentMemoryRuntime:
         """Capture a completed turn and prefetch next-turn context."""
 
         if self.auto_capture:
-            self.capture_turn(user_message, assistant_message, metadata=metadata)
+            self.capture_turn(user_message, assistant_message, metadata=metadata, completed_turn=True)
         if self.prefetch_enabled and next_prompt_hint:
             self.prefetch(next_prompt_hint)
 
@@ -613,6 +634,8 @@ class AgentMemoryRuntime:
         user_message: str,
         assistant_message: str,
         metadata: dict[str, Any] | None = None,
+        *,
+        completed_turn: bool = False,
     ) -> None:
         """Persist a turn as observation input without requiring manual writes."""
 
@@ -628,18 +651,25 @@ class AgentMemoryRuntime:
         }
         visibility = str(payload["metadata"].get("memplex_visibility") or "workspace").lower()
         self._validate_visibility(visibility)
+        event = payload["metadata"].get("hook_event_name")
+        # SDK/CLI calls need no hook. Tool observations and explicit memory
+        # writes carry a synthetic acknowledgement, not an assistant answer.
+        dialogue = event in ("Stop", "agent_end", "sync_turn", "on_pre_compress", "on_session_end") or (
+            completed_turn and not event and not payload["metadata"].get("tool_name")
+            and bool(payload["user"] and payload["assistant"])
+        )
         capture_key = hash_event_payload(
             {
                 "user": payload["user"],
                 "assistant": payload["assistant"],
                 "metadata": payload["metadata"],
+                "dialogue": dialogue,
             }
         )
         if capture_key == self._last_capture_key:
             logger.debug("capture_turn: consecutive identical turn dropped")
             return
-        self._last_capture_key = capture_key
-        if self.service._config.llm.factual_capture:
+        if self.service._config.llm.factual_capture or (dialogue and _has_typed_assertion(payload["user"])):
             # Trusted role/time stay outside natural-language evidence. A model
             # cannot promote assistant speculation to a user-authored assertion.
             for role in ("user", "assistant"):
@@ -652,11 +682,13 @@ class AgentMemoryRuntime:
         else:
             # Completed host turns carry short replies such as IDs or amounts.
             # Keep the question and its reply in the same searchable passage.
-            if payload["metadata"].get("hook_event_name") == "Stop":
+            if dialogue:
                 body = f"User: {payload['user']}\nAssistant: {payload['assistant']}"
             else:
                 body = f"{payload['user']}\n\n{payload['assistant']}"
             self.write_text(body, source_type="observation", visibility=visibility)
+        # A failed primary write must remain retryable.
+        self._last_capture_key = capture_key
         self._capture_observation(payload)
 
     def write_text(
@@ -831,7 +863,7 @@ class AgentMemoryRuntime:
             authorization=self.authorization_context,
             runtime_filter=self._context_node_allowed,
             max_tokens=budget,
-        ).for_question(query, budget)
+        ).for_question(query, budget, reference_date=datetime.now().astimezone().date())
         return RecalledContext(
             agent=self.agent, context=assembled.context, source=source, query=query,
             total=len(assembled.memory_ids), tokens_used=assembled.tokens_used,

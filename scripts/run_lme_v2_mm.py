@@ -19,9 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import base64
 import contextlib
-import io
 import json
 import os
 import pathlib
@@ -37,6 +35,16 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 import httpx
 
+from benchmarks.lme_v2_corpus import trajectory_to_texts, write_trajectory_text
+from benchmarks.lme_v2_images import (
+    completed_pair,
+    media_identity,
+    paired_prompt,
+    question_images,
+    state_image,
+)
+from benchmarks.lme_v2_scoring import deterministic_score, grading_prompt
+from benchmarks.protocol import embedding_identity, experiment, read_records
 from memplex.config import load_config
 from memplex.service import MemplexService
 
@@ -79,17 +87,18 @@ class GlmProxy:
         )
 
     def _post(self, model: str, content, max_tokens: int) -> str:
+        body = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": content}],
+        }
+        if model == JUDGE_MODEL:
+            # Leave the small verdict budget available for visible output.
+            body["thinking"] = {"type": "disabled"}
         for attempt in range(5):
             try:
-                resp = self._client.post(
-                    "/v1/messages",
-                    json={
-                        "model": model,
-                        "max_tokens": max_tokens,
-                        "temperature": 0.0,
-                        "messages": [{"role": "user", "content": content}],
-                    },
-                )
+                resp = self._client.post("/v1/messages", json=body)
                 resp.raise_for_status()
                 return "".join(
                     b.get("text", "")
@@ -119,118 +128,38 @@ class GlmProxy:
         return self._post(model, content, max_tokens)
 
 
-# ── Scoring: verbatim firstpoint protocol (run_lme_v2.py) ──────────────
-
-_JUDGE_PROMPT = (
-    "You are grading a question about a deployed software environment. "
-    "Given the question, the reference answer, and the model's answer, "
-    "reply with exactly YES or NO: does the model's answer match the "
-    "reference's substance (equivalent statements count; the model may "
-    "add detail but must not contradict or miss the key point)?\n\n"
-    "Question: {question}\n\nReference: {gold}\n\nModel answer: "
-    "{answer}\n\nReply YES or NO only:"
-)
+# Shared V2 scoring rules. Keep incomplete judgments resumable.
 
 _PROXY: GlmProxy | None = None
 
 
-def llm_judge(question: dict, gold: str, answer: str) -> bool:
+def llm_judge(question: dict, gold: str, answer: str) -> bool | None:
+    prompt = grading_prompt(question, gold, answer)
+    if prompt is None:
+        return None
     try:
         verdict = _PROXY.complete(
-            _JUDGE_PROMPT.format(
-                question=question["question"][:600],
-                gold=gold[:400],
-                answer=answer[:600],
-            ),
+            prompt,
             model=JUDGE_MODEL,
             max_tokens=256,
         )
-    except Exception as exc:  # noqa: BLE001 - judge failure scores wrong, never crashes
+    except Exception as exc:  # noqa: BLE001 - keep an interrupted pair pending
         print(f"judge failed for {question['id']}: {exc}", flush=True)
-        return False
-    return verdict.strip().upper().startswith("YES")
+        return None
+    return {"YES": True, "NO": False}.get(verdict.strip().upper().rstrip("."))
 
 
-def score_answer(question: dict, answer: str) -> bool:
-    spec = question["eval_function"].split("|")[0]
+def score_answer(question: dict, answer: str) -> bool | None:
+    if not answer.strip():
+        return None
+    spec = question["eval_function"]
     gold = str(question.get("answer", "")).strip()
-    ans = answer.strip()
-    if spec == "mc_choice_match":
-        gold_norm = gold.strip().lower()
-        if gold_norm in {"true", "false"}:
-            answer_norm = ans.strip().lower()
-            verdict = "true" if re.search(r"true", answer_norm) else (
-                "false" if re.search(r"false", answer_norm) else ""
-            )
-            return verdict == gold_norm
-        m = re.search(r"\b([A-E])\b", ans.upper())
-        return bool(m) and m.group(1) == gold.strip().upper()
     if spec.startswith("llm_"):
-        return llm_judge(question, gold, ans)
-    separators = ";," if "," in (question["eval_function"]) else ";"
-    phrases = [p for p in re.split(f"[{separators}]", gold) if p.strip()]
-    if not phrases:
-        return bool(ans)
-    if spec.endswith("_ordered"):
-        pos = [ans.lower().find(p.lower()) for p in phrases]
-        found = [i for i, p in zip(pos, phrases) if p.lower() in ans.lower()]
-        return len(found) == len(phrases) and (
-            pos == sorted(pos) if all(p >= 0 for p in pos) else False
-        )
-    hits = sum(1 for p in phrases if p.lower() in ans.lower())
-    return hits >= max(1, int(0.6 * len(phrases)))
+        return llm_judge(question, gold, answer.strip())
+    return deterministic_score(spec, answer, gold)
 
 
 # ── Text projection + screenshot mapping (firstpoint-compatible) ───────
-
-
-def trajectory_to_texts(traj: dict) -> list[str]:
-    from memplex.processing.trajectory_extractor import (
-        distill_observation_chunks,
-        enrich_action_with_bids,
-    )
-
-    env = traj.get("environment", "")
-    outcome = traj.get("outcome", "")
-    header = (
-        f"[trajectory {traj['id']} env={env}] "
-        f"Goal: {traj.get('goal', '')} Outcome: {outcome}"
-    )
-    texts = [header]
-    a11y_cap = int(os.environ.get("LME2_A11Y_CAP", "6000"))
-    a11y_max_chunks = max(1, int(os.environ.get("LME2_A11Y_MAX_CHUNKS", "6")))
-    states = traj.get("states", [])
-    prev_a11y = ""
-    for idx, state in enumerate(states):
-        url = state.get("url", "")
-        raw_a11y = state.get("accessibility_tree") or ""
-        action = enrich_action_with_bids(
-            state.get("action") or "",
-            prev_a11y or raw_a11y,
-            fallback_obs=raw_a11y if prev_a11y else "",
-        )
-        prev_a11y = raw_a11y
-        thought = state.get("thought") or ""
-        a11y_chunks = distill_observation_chunks(
-            raw_a11y, chunk_chars=a11y_cap, max_chunks=a11y_max_chunks
-        )
-        shot = state.get("screenshot") or ""
-        env_prefix = f"[trajectory {traj['id']} env={env}]"
-        if outcome and idx == len(states) - 1:
-            env_prefix += f" Outcome: {outcome}"
-        shot_part = f" screenshot={shot}" if shot else ""
-        for chunk_idx, a11y in enumerate(a11y_chunks):
-            if chunk_idx == 0:
-                texts.append(
-                    f"{env_prefix}\n[{traj['id']} @ {url}]{shot_part} "
-                    f"action={action} thought={thought} obs={a11y}"
-                )
-            else:
-                texts.append(
-                    f"{env_prefix}\n[{traj['id']} @ {url}]{shot_part} "
-                    f"action={action} obs={a11y}"
-                )
-    return texts
 
 
 # Retrieval summaries are extractor-rewritten node digests, not the
@@ -261,25 +190,7 @@ def screenshot_fields_for_summary(summary: str, trajs: dict) -> list[str]:
 
 
 def load_image_b64(screenshot_field: str) -> tuple[str, str] | None:
-    """web_screens mirrors screenshots/<traj>/<step>.png; downscale to
-    JPEG (max edge 1024) to keep the request body small."""
-    if not screenshot_field:
-        return None
-    rel = "/".join(screenshot_field.split("/")[1:])  # drop "screenshots/"
-    path = WEB_SCREENS / rel
-    if not path.exists():
-        return None
-    raw = path.read_bytes()
-    try:
-        from PIL import Image
-
-        img = Image.open(io.BytesIO(raw)).convert("RGB")
-        img.thumbnail((1024, 1024))
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=80)
-        return ("image/jpeg", base64.b64encode(buf.getvalue()).decode())
-    except ImportError:
-        return ("image/png", base64.b64encode(raw).decode())
+    return state_image(WEB_SCREENS, screenshot_field)
 
 
 # ── Main ────────────────────────────────────────────────────────────────
@@ -303,7 +214,9 @@ def _sample_questions(args) -> tuple[list[tuple[str, str]], dict[str, dict]]:
             if line.strip():
                 questions_all.append(json.loads(line))
     web_questions = {q["id"]: q for q in questions_all if q["domain"] == "web"}
-    scan = json.loads(RECOVERABILITY.read_text())
+    if args.full_web:
+        return [(key, "all") for key in web_questions], web_questions
+    scan = json.loads(args.recoverability.read_text())
     # Seeded sampler for reproducible stratified sampling only — not a
     # cryptographic randomness source.
     rng = random.Random(17)
@@ -324,26 +237,26 @@ def _sample_questions(args) -> tuple[list[tuple[str, str]], dict[str, dict]]:
     return sampled, web_questions
 
 
-def _ensure_seeded(svc, trajs: dict, traj_ids: list, seed_marker: pathlib.Path) -> None:
-    if seed_marker.exists():
+def _ensure_seeded(svc, trajs: dict, traj_ids: list, seed_marker: pathlib.Path, *, protocol_id: str) -> None:
+    if (seed_marker.exists() and seed_marker.read_text().strip() == protocol_id
+            and (svc.store._functions or svc.store._facts)):
         print("reusing seeded store", flush=True)
         return
     from benchmarks.longmemeval import _clear_store
 
+    seed_marker.unlink(missing_ok=True)
     _clear_store(svc)
     seeded = 0
     with svc.store.deferred_commit():
         for tid in traj_ids:
-            traj = trajs.get(tid)
-            if traj is None:
-                continue
+            traj = trajs[tid]
             for text in trajectory_to_texts(traj):
-                svc.write_text(text, source_type="text")
+                write_trajectory_text(svc, text)
             seeded += 1
             if seeded % 10 == 0:
                 print(f"seeding {seeded}/{len(traj_ids)}", flush=True)
     seed_marker.parent.mkdir(parents=True, exist_ok=True)
-    seed_marker.write_text("ok\n")
+    seed_marker.write_text(protocol_id + "\n")
     print("seeded haystack (text projection)", flush=True)
 
 
@@ -356,6 +269,7 @@ def _retrieve_jobs(
     cache_path: str,
     orchestrated: bool,
     max_images: int,
+    *, protocol_id: str,
 ) -> list[dict]:
     """Serial retrieval over the shared service; incremental cache writes
     so a stall costs only the in-flight question."""
@@ -368,7 +282,7 @@ def _retrieve_jobs(
         )
         for qi, (qid, stratum) in enumerate(sampled):
             if qid in cached:
-                jobs.append(_job_from_cache(cached[qid]))
+                jobs.append({**_job_from_cache(cached[qid]), "question": web_questions[qid]})
                 continue
             from memplex.query_pipeline import QueryPipeline
 
@@ -389,6 +303,7 @@ def _retrieve_jobs(
             images = _images_for_results(retrieved.results, trajs, max_images)
             row = {
                 "id": qid,
+                "protocol_id": protocol_id,
                 "stratum": stratum,
                 "context": context,
                 "images": images,
@@ -407,6 +322,8 @@ def _retrieve_jobs(
 
 
 def _images_for_results(results, trajs: dict, max_images: int) -> list[tuple[str, str]]:
+    if max_images <= 0:
+        return []
     images: list[tuple[str, str]] = []
     seen_fields: set[str] = set()
     for r in results[:TOP_K]:
@@ -427,7 +344,10 @@ def _images_for_results(results, trajs: dict, max_images: int) -> list[tuple[str
 def main() -> int:
     _apply_runtime_env_defaults()
     parser = argparse.ArgumentParser()
-    parser.add_argument("--probe", action="store_true", help="10+10 quick calibration")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--full-web", action="store_true", help="All web questions without a strata file")
+    parser.add_argument("--recoverability", type=pathlib.Path, default=RECOVERABILITY)
+    mode.add_argument("--probe", action="store_true", help="10+10 quick calibration")
     parser.add_argument("--n-vn", type=int, default=40)
     parser.add_argument("--n-tr", type=int, default=40)
     parser.add_argument("--max-images", type=int, default=6)
@@ -453,7 +373,12 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if args.concurrency < 1 or args.max_images < 0:
+        parser.error("expected positive concurrency and a nonnegative image budget")
     sampled, web_questions = _sample_questions(args)
+    out = pathlib.Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    records_path = out / "records.jsonl"
     with open(DATA_ROOT / "haystacks/lme_v2_small.json") as fh:
         haystack = json.load(fh)
     any_web_qid = next(iter(web_questions))
@@ -472,94 +397,90 @@ def main() -> int:
                 trajs[t["id"]] = t
     print(f"loaded {len(trajs)} trajectories", flush=True)
 
-    global _PROXY
-    proxy = GlmProxy()
-    _PROXY = proxy
-
-    store_dir = pathlib.Path(args.store_dir)
-    cached: dict[str, dict] = {}
-    if args.retrieval_cache and pathlib.Path(args.retrieval_cache).exists():
-        with open(args.retrieval_cache) as fh:
-            for line in fh:
-                if line.strip():
-                    row = json.loads(line)
-                    cached[row["id"]] = row
-        print(f"retrieval cache: {len(cached)} ids resumed", flush=True)
-
-    if len(cached) >= len(sampled):
-        # Generation-only restart: no service, no seeding needed.
-        jobs = [_job_from_cache(cached[qid]) for qid, _ in sampled]
-        for job, (qid, _) in zip(jobs, sampled):
-            job["question"] = web_questions[qid]
-    else:
-        config = load_config()
-        config.storage.backend = "lite"
-        config.storage.path = str(store_dir / "s.sqlite3")
-        config.llm.query_enhancement = False
-        svc = MemplexService(config=config)
-        svc.start()
-        _ensure_seeded(svc, trajs, traj_ids, store_dir / "seeded.txt")
-        jobs = _retrieve_jobs(
-            svc,
-            sampled,
-            web_questions,
-            trajs,
-            cached,
-            args.retrieval_cache,
-            orchestrated=not args.no_orchestrated,
-            max_images=args.max_images,
+    if len(trajs) != len(wanted):
+        raise ValueError("incomplete trajectory corpus")
+    if any(set(haystack[key]) != wanted for key, _ in sampled):
+        raise ValueError("small web questions must have a shared haystack")
+    config = load_config()
+    config.storage.backend = "lite"
+    config.llm.query_enhancement = False
+    # Use a private benchmark directory. Never clear a user store at --store-dir.
+    store_dir = pathlib.Path(args.store_dir) / "web-small-mm"
+    config.storage.path = str(store_dir / "s.sqlite3")
+    svc = MemplexService(config=config)
+    svc.start()
+    try:
+        protocol = experiment(
+            mode="web-small-mm",
+            media=media_identity(
+                DATA_ROOT, WEB_SCREENS, [web_questions[key] for key, _ in sampled], trajs, args.max_images,
+            ),
+            questions=[{**web_questions[key], "stratum": stratum} for key, stratum in sampled],
+            corpus=DATA_ROOT / "trajectories.jsonl", haystack=haystack, top_k=TOP_K,
+            max_images=args.max_images, orchestrated=not args.no_orchestrated,
+            answerer=ANSWERER_MODEL, judge=JUDGE_MODEL, embedding=embedding_identity(svc._embedding_service),
         )
+        ids = {key for key, _ in sampled}
+        done = read_records(records_path, protocol, ids)
+        if not all(completed_pair(row) for row in done.values()):
+            raise ValueError("invalid paired checkpoint")
+        todo = [(key, tag) for key, tag in sampled if key not in done]
+        cached = read_records(pathlib.Path(args.retrieval_cache), protocol, ids) if args.retrieval_cache else {}
+        if any(key not in cached for key, _ in todo):
+            marker = store_dir / "seeded.txt"
+            _ensure_seeded(svc, trajs, traj_ids, marker, protocol_id=protocol["id"])
+        jobs = _retrieve_jobs(
+            svc, todo, web_questions, trajs, cached, args.retrieval_cache,
+            orchestrated=not args.no_orchestrated, max_images=args.max_images, protocol_id=protocol["id"],
+        )
+    finally:
         svc.stop()
+    global _PROXY
+    if jobs:
+        _PROXY = GlmProxy()
     print(f"retrieval done for {len(jobs)} questions", flush=True)
 
-    answer_prompt = (
-        "Answer using ONLY the memory excerpts below"
-        "{extra}. If they do not contain the answer, say what is missing "
-        "concisely.\n\nExcerpts:\n{context}\n\nQuestion: {question}\n\n"
-        "Answer concisely:"
-    )
-
-    def run_arm(job: dict, arm: str) -> dict:
+    def run_arm(job: dict, arm: str, originals: list) -> dict:
         question = job["question"]
-        extra = " and screenshots" if arm == "mm" else ""
-        prompt = answer_prompt.format(
-            extra=extra, context=job["context"][:20000], question=question["question"]
-        )
+        recalled = job["images"] if arm == "mm" else []
+        images = originals + recalled
+        prompt = paired_prompt(question, job["context"], retrieved=len(recalled))
         try:
-            if arm == "mm" and job["images"]:
-                answer = proxy.complete_vision(
-                    prompt, job["images"], model=ANSWERER_MODEL, max_tokens=1024
+            if images:
+                answer = _PROXY.complete_vision(
+                    prompt, images, model=ANSWERER_MODEL, max_tokens=1024
                 ).strip()
             else:
-                answer = proxy.complete(
-                    prompt, model=ANSWERER_MODEL, max_tokens=1024
-                ).strip()
-        except Exception as exc:  # noqa: BLE001 - record failure, keep pairing
+                answer = _PROXY.complete(prompt, model=ANSWERER_MODEL, max_tokens=1024).strip()
+        except Exception as exc:  # noqa: BLE001 - an unfinished pair will be retried
             print(f"{question['id']}/{arm}: generation failed {exc}", flush=True)
             answer = ""
-        correct = score_answer(question, answer) if answer else False
         return {
-            "id": question["id"],
-            "stratum": job["stratum"],
-            "question_type": question["question_type"],
-            "arm": arm,
-            "n_images": len(job["images"]),
-            "latency_s": job["latency_s"],
-            "correct": correct,
-            "answer": answer[:200],
+            "id": question["id"], "protocol_id": protocol["id"], "stratum": job["stratum"],
+            "question_type": question["question_type"], "arm": arm, "n_images": len(recalled),
+            "n_question_images": len(originals), "latency_s": job["latency_s"],
+            "correct": score_answer(question, answer), "answer": answer,
+        }
+
+    def run_pair(job: dict) -> dict:
+        originals = question_images(DATA_ROOT, job["question"])
+        return {
+            "id": job["question"]["id"], "protocol_id": protocol["id"],
+            "text": run_arm(job, "text", originals), "mm": run_arm(job, "mm", originals),
         }
 
     t_start = time.time()
-    tasks = [(job, arm) for arm in ("text", "mm") for job in jobs]
-    records: list[dict] = []
     with ThreadPoolExecutor(max_workers=args.concurrency) as ex:
-        for rec in ex.map(lambda tj: run_arm(*tj), tasks):
-            records.append(rec)
-            print(
-                f"{len(records)}/{len(tasks)} {rec['id']} {rec['arm']} "
-                f"{rec['stratum']} correct={rec['correct']} imgs={rec['n_images']}",
-                flush=True,
-            )
+        for pair in ex.map(run_pair, jobs):
+            if not completed_pair(pair):
+                print(f"{pair['id']}: incomplete pair, resume to retry", flush=True)
+                continue
+            with records_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(pair, ensure_ascii=False) + "\n")
+            done[pair["id"]] = pair
+            print(f"{len(done)}/{len(ids)} {pair['id']}", flush=True)
+
+    records = [pair[arm] for pair in done.values() for arm in ("text", "mm")]
 
     def arm_stats(arm: str, stratum: str | None = None) -> dict:
         rows = [
@@ -569,10 +490,10 @@ def main() -> int:
         ]
         n = len(rows)
         acc = sum(r["correct"] for r in rows) / max(n, 1)
-        return {"n": n, "accuracy": round(acc, 4)}
+        return {"n": n, "accuracy": round(acc, 4) if n else None}
 
     paired = {}
-    for qid in [j["question"]["id"] for j in jobs]:
+    for qid in done:
         t = next(r for r in records if r["id"] == qid and r["arm"] == "text")
         m = next(r for r in records if r["id"] == qid and r["arm"] == "mm")
         paired[qid] = {"stratum": t["stratum"], "text": t["correct"], "mm": m["correct"]}
@@ -581,9 +502,12 @@ def main() -> int:
 
     summary = {
         "benchmark": "longmemeval_v2_web_small_multimodal_slice",
+        "protocol": protocol,
         "answerer": ANSWERER_MODEL,
         "judge": JUDGE_MODEL,
-        "design": "paired A/B, screenshot injection, stratified (vision-needed vs text-recoverable)",
+        "design": "retrieved screenshot injection, paired on completed questions",
+        "sampling": "all web" if args.full_web else "stratified",
+        "missing": len(ids) - len(done),
         "probe": args.probe,
         "text_arm": arm_stats("text"),
         "mm_arm": arm_stats("mm"),
@@ -597,12 +521,10 @@ def main() -> int:
     }
     print(json.dumps(summary, indent=1), flush=True)
 
-    out = pathlib.Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
     (out / "records.json").write_text(json.dumps(records, ensure_ascii=False, indent=1))
     (out / "paired.json").write_text(json.dumps(paired, indent=1))
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
-    return 0
+    return 0 if len(done) == len(ids) else 1
 
 
 if __name__ == "__main__":

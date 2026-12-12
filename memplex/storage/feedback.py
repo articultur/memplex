@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import tempfile
+import weakref
 from collections.abc import Mapping
 from contextvars import ContextVar
 from datetime import UTC, datetime, timezone
@@ -533,8 +534,25 @@ class SQLiteFeedbackStore:
             return
         import sqlite3
 
-        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
-        self._conn.execute("""
+        conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        try:
+            self._initialize_schema(conn)
+        except BaseException:
+            conn.close()
+            raise
+        self._release_connection = weakref.finalize(self, conn.close)
+        self._conn = conn
+
+    @_connection_locked
+    def close(self) -> None:
+        """Release the local handle. The next operation can reopen it."""
+        if self._conn is not None:
+            self._conn = None
+            self._release_connection()
+
+    @staticmethod
+    def _initialize_schema(conn: Any) -> None:
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS feedback (
                 memory_id   TEXT NOT NULL,
                 field_role  TEXT NOT NULL,
@@ -559,7 +577,7 @@ class SQLiteFeedbackStore:
             )
         """)
         existing_columns = {
-            row[1] for row in self._conn.execute("PRAGMA table_info(feedback)").fetchall()
+            row[1] for row in conn.execute("PRAGMA table_info(feedback)").fetchall()
         }
         # SQLite has no ADD COLUMN IF NOT EXISTS.  Preserve historic rows
         # (whose new fields remain NULL and are invisible to authorized calls).
@@ -572,12 +590,12 @@ class SQLiteFeedbackStore:
         }
         for name, definition in additions.items():
             if name not in existing_columns:
-                self._conn.execute(f"ALTER TABLE feedback ADD COLUMN {name} {definition}")
-        self._conn.execute(
+                conn.execute(f"ALTER TABLE feedback ADD COLUMN {name} {definition}")
+        conn.execute(
             "CREATE INDEX IF NOT EXISTS feedback_tenant_memory_idx "
             "ON feedback(tenant_id, memory_id, timestamp DESC)"
         )
-        self._conn.commit()
+        conn.commit()
 
     @_connection_locked
     def record(self, feedback: MemoryFeedback) -> None:

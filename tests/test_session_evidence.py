@@ -539,3 +539,16 @@ def test_lite_store_set_embedder_wires_dense_session_evidence_and_caches(tmp_pat
     assert len(hits2) == 1
     assert "Riverside Fitness" in hits2[0].summary
     assert doc_embed_calls["n"] == calls_after_first
+
+
+def test_relative_duration_and_order_queries_need_report_dates_in_both_languages():
+    from memplex.retrieval.session_evidence import needs_source_dates
+
+    for q in (
+        "How many days did I spend hiking?", "Which project did I work on most recently?",
+        "In what order did I attend the meetups?", "Which month was my graduation?",
+        "我用了多少天完成这个项目？", "最近一次去了哪家书店？", "这几个行程的先后顺序是什么？",
+    ):
+        assert needs_source_dates(q), q
+    for q in ("How many orders did I place?", "Track my order", "我想买一台相机", "Sort in alphabetical order"):
+        assert not needs_source_dates(q), q

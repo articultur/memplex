@@ -14,10 +14,32 @@ CLI usage::
     memplex health
 """
 
-from memplex.core import CoreEngine
-from memplex.service import MemplexService
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from memplex.core import CoreEngine
+    from memplex.service import MemplexService
 
 __all__ = ["CoreEngine", "MemplexService", "main"]
+
+
+def __getattr__(name: str) -> Any:
+    """Load public classes on demand so data-only tools stay lightweight."""
+    if name == "CoreEngine":
+        from memplex.core import CoreEngine
+
+        globals()[name] = CoreEngine
+        return CoreEngine
+    if name == "MemplexService":
+        from memplex.service import MemplexService
+
+        globals()[name] = MemplexService
+        return MemplexService
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()).union(__all__))
 
 
 def main() -> None:

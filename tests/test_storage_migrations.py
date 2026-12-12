@@ -131,7 +131,7 @@ def test_discover_migrations_from_built_wheel_contains_all_sql(tmp_path: Path) -
         "print([migration.version for migration in discover_migrations()])",
         tmp_path,
     )
-    assert result.stdout.strip() == "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"
+    assert result.stdout.strip() == "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]"
 
 
 @pytest.mark.parametrize(
@@ -467,7 +467,7 @@ def test_0004_pins_declarative_edge_function_integrity() -> None:
     """The new immutable resource carries only the reviewed FK/cascade design."""
     migrations = _migrations().discover_migrations()
     checksums = {migration.version: migration.checksum for migration in migrations}
-    assert [migration.version for migration in migrations] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert [migration.version for migration in migrations] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     assert {version: checksums[version] for version in range(1, 5)} == {
         1: "b4ab57dd8545c0ca1573d83fc699c806f2c889bf2d42bea656971171e0fb6373",
         2: "8e932e605e4eb36f6ec410c5a589001133a2db29ba902ff34227ae0a223e9a16",
@@ -1495,13 +1495,16 @@ def test_apply_uses_the_fixed_signed_bigint_advisory_lock(
     )
     monkeypatch.setattr(runner_module, "_read_ledger_if_present", lambda _cur: entries)
     monkeypatch.setattr(runner_module, "_confine_to_current_schema", lambda _cur: "fixture")
+    features = runner_module.SchemaVariantFeatures(
+        layout="runtime_v1", current=True, has_edge_integrity=True, has_reliable_sync=True,
+        has_background_tasks=True, has_paragraph_sync=True, has_typed_lexical=True,
+        has_scope_indexes=True,
+    )
     monkeypatch.setattr(
         runner_module,
         "schema_fingerprint",
-            lambda _cur, **_kwargs: runner_module.SchemaFingerprint(
-            "post_g002_current",
-            "fixture",
-            "post_g002_runtime_v1_edge_integrity_current_reliable_sync_v5_background_tasks_v6_paragraph_sync_v8_typed_lexical_v9",
+        lambda _cur, **_kwargs: runner_module.SchemaFingerprint(
+            "post_g002_current", "fixture", features.display_name(), features,
         ),
     )
     monkeypatch.setattr(runner, "_apply_plan_in_current_transaction", lambda *_args: None)
@@ -1905,10 +1908,10 @@ def test_0009_catalogue_checks_halfvec_trgm_and_adoption_baselines() -> None:
     """Migration 0009/0010 catalogue helpers verify halfvec HNSW, pg_trgm GIN, v10 functions HNSW, and adoption baselines."""
     checks = importlib.import_module("memplex.storage.migrations.catalogue_checks")
     migrations = _migrations().discover_migrations()
-    assert migrations[-2].version == 9
-    assert migrations[-2].name == "typed_lexical_and_halfvec_indexes"
-    assert migrations[-1].version == 10
-    assert migrations[-1].name == "functions_hnsw_index"
+    assert migrations[8].version == 9
+    assert migrations[8].name == "typed_lexical_and_halfvec_indexes"
+    assert migrations[9].version == 10
+    assert migrations[9].name == "functions_hnsw_index"
 
     # Adoption baseline normalization strips _typed_lexical_v9 with or without vector suffix.
     v9_vec = (
@@ -2118,3 +2121,30 @@ def test_0010_catalogue_checks_functions_hnsw_and_adoption_baselines() -> None:
         ledger_state._validate_ledger_version_shape(10, missing_hnsw_fp)
     # Ledger at v9 with missing functions HNSW is valid (pre-0010).
     ledger_state._validate_ledger_version_shape(9, missing_hnsw_fp)
+
+
+def test_0011_scope_indexes_are_checked_with_or_without_pgvector():
+    from memplex.storage.migrations import catalogue_checks, ledger_state
+    from memplex.storage.migrations._constants import (
+        MigrationIntegrityError,
+        SchemaFingerprint,
+        SchemaVariantFeatures,
+    )
+
+    migration = _migrations().discover_migrations()[10]
+    assert (migration.version, migration.name) == (11, "visibility_scope_indexes")
+    for dimension in (None, 384, 3072):
+        features = SchemaVariantFeatures(
+            layout="runtime_v1", current=True, has_edge_integrity=True, has_reliable_sync=True,
+            has_background_tasks=True, has_paragraph_sync=True, has_typed_lexical=True,
+            has_functions_hnsw=dimension == 384, has_scope_indexes=True, vector_dim=dimension,
+        )
+        name = features.display_name()
+        assert "_scope_indexes_v11" in name
+        fp = SchemaFingerprint("post_g002_current", "digest", name, features)
+        ledger_state._validate_ledger_version_shape(11, fp)
+        with pytest.raises(MigrationIntegrityError):
+            ledger_state._validate_ledger_version_shape(10, fp)
+        legacy = name.replace("_scope_indexes_v11", "")
+        assert catalogue_checks._allowed_adoption_baselines(name) == catalogue_checks._allowed_adoption_baselines(legacy)
+        assert catalogue_checks._allowed_adoption_baselines(name)

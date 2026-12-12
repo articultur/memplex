@@ -7,16 +7,19 @@ final character-based estimate. It never imports storage or host adapters.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
+from hashlib import sha256
 from itertools import islice
 from threading import Lock
 from types import MappingProxyType
 from typing import Any, Literal
 from unicodedata import category
 
+from memplex.capture_identity import is_captured
 from memplex.llm.injection_guard import IndirectInjectionGuard, InjectionRiskRegistry
 from memplex.models import (
     Fact,
@@ -175,10 +178,14 @@ class ContextAssembly:
                 entries.append(entry)
         return tuple(entries)
 
-    def for_question(self, query: str, max_tokens: int) -> ContextAssembly:
-        """Render source dates and reading guidance within the remaining budget."""
+    def for_question(
+        self, query: str, max_tokens: int, *, reference_date: date | None = None,
+    ) -> ContextAssembly:
+        """Render dates within budget. Offline callers supply the question's calendar date."""
         if max_tokens < 0:
             raise ValueError("max_tokens must be non-negative")
+        if reference_date is not None and type(reference_date) is not date:
+            raise TypeError("reference_date must be a calendar date")
         if self.tokens_used > max_tokens:
             kept: list[ContextFragment] = []
             trimmed: list[ContextFragment] = []
@@ -198,7 +205,7 @@ class ContextAssembly:
                               tokens_used=estimate_context_tokens(body), truncated=self.truncated or bool(removed),
                               dropped=MappingProxyType(dict(drops)), evidence_guidance="",
                               budget_omitted=(*trimmed, *self.budget_omitted))
-            return bounded.for_question(query, max_tokens)
+            return bounded.for_question(query, max_tokens, reference_date=reference_date)
         if not self.fragments:
             return self
         plain = "\n\n".join(f.context for f in self.fragments)
@@ -207,16 +214,122 @@ class ContextAssembly:
                     if self.context != plain else self)
         dates = {f.source_reported_at for f in self.fragments if f.source_reported_at}
         note = reading_guidance(query) if len(dates) > 1 else ""
-        dated = "\n\n".join(
+        if dates and reference_date is not None:
+            calendar = _calendar_view(self, query, reference_date, note, max_tokens)
+            if calendar is not None:
+                return calendar
+        dated_parts = tuple(
             f"[Source reported {f.source_reported_at}]\n{f.context}" if f.source_reported_at else f.context
             for f in self.fragments
         )
-        for guidance, memories in ((note, dated), ("", dated), (note, plain), ("", plain)):
-            rendered = f"{guidance}\n\n{memories}" if guidance else memories
-            tokens = estimate_context_tokens(rendered)
-            if tokens <= max_tokens:
-                return replace(self, context=rendered, tokens_used=tokens, evidence_guidance=guidance)
-        return self
+        dated = "\n\n".join(dated_parts)
+        if estimate_context_tokens(dated) <= max_tokens:
+            return _render_reports(self, dated, note, max_tokens)
+        prefix = _fit_dated_prefix(self, dated_parts, note, max_tokens)
+        if prefix is None:
+            return _render_reports(self, plain, note, max_tokens)
+        return prefix
+
+
+_INTERVAL = re.compile(
+    r"\b(?:how many (?:days|weeks|months|years)|how (?:long|much time)|before|after|ago|order|"
+    r"when|first|what (?:day|date|month)|between|earlier|more recently)\b"
+    r"|之前|之后|时间顺序|先后|最早|多久|何时|哪[天年月]|(?:多少|几)(?:天|周|个月|年)",
+    re.IGNORECASE,
+)
+_AS_OF = re.compile(r"\bas of\b|截至|截止", re.IGNORECASE)
+_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+def _calendar_position(reported: date, reference: date, chinese: bool) -> str:
+    """Compare written calendar dates. No time zone shift or inferred event date."""
+    delta = (reference - reported).days
+    days = abs(delta)
+    if chinese:
+        weekday = "星期" + "一二三四五六日"[reported.weekday()]
+        position = "提问当天" if not days else f"提问{'前' if delta > 0 else '后'} {days} 天"
+        return f"{weekday}，{position}"
+    weekday = _WEEKDAYS[reported.weekday()]
+    if not days:
+        return f"{weekday}, query day"
+    duration = f"{days} day" + ("s" if days != 1 else "")
+    if days % 7 == 0:
+        duration += f" ({days // 7} week{'s' if days != 7 else ''})"
+    return f"{weekday}, {duration} {'before' if delta > 0 else 'after'} query"
+
+
+def _calendar_view(
+    source: ContextAssembly, query: str, reference: date, note: str, budget: int,
+) -> ContextAssembly | None:
+    """Add calendar arithmetic outside quotes, subject to the existing evidence retention limit."""
+    if not _INTERVAL.search(query) or _AS_OF.search(query):
+        return None
+    chinese = bool(re.search(r"[\u4e00-\u9fff]", query))
+    guide = (
+        "相对时间以每条记录的报告日期为基准。先确定事件日期，再比较或计算间隔。"
+        "报告日期本身不能证明事件发生的时间。计算距今时长时使用提问日期。"
+        if chinese else
+        "Interpret relative times from each source's report date. Derive the event dates, then compare "
+        "or subtract them. Report dates alone do not establish when events took place. "
+        "Use the question date for elapsed time."
+    )
+    guide = f"{note}\n{guide}" if note else guide
+    parts = []
+    for fragment in source.fragments:
+        stamp = canonical_report_date(fragment.source_reported_at)
+        if stamp is None:
+            parts.append(fragment.context)
+            continue
+        position = _calendar_position(date.fromisoformat(stamp[:10]), reference, chinese)
+        parts.append(f"[Source reported {stamp}] [{position}]\n{fragment.context}")
+    body = "\n\n".join(parts)
+    if estimate_context_tokens(f"{guide}\n\n{body}") > budget:
+        available = budget - estimate_context_tokens(f"{guide}\n\n")
+        fitted = _fit_dated_prefix(source, tuple(parts), "", available)
+        if fitted is None:
+            return None
+        source, body = fitted, fitted.context
+    return _render_reports(source, body, guide, budget)
+
+
+def _render_reports(assembly: ContextAssembly, text: str, note: str, budget: int) -> ContextAssembly:
+    """Guidance is optional and can never displace evidence."""
+    if note and estimate_context_tokens(f"{note}\n\n{text}") <= budget:
+        text = f"{note}\n\n{text}"
+    else:
+        note = ""
+    return replace(assembly, context=text, tokens_used=estimate_context_tokens(text), evidence_guidance=note)
+
+
+def _fit_dated_prefix(
+    assembly: ContextAssembly, parts: tuple[str, ...], note: str, budget: int,
+) -> ContextAssembly | None:
+    """Keep the dates of leading reports when a small tail crowds them out.
+
+    Retain at least seven eighths of the original body, keep complete
+    fragments in rank order and require a real comparison across dates.
+    """
+    length = sum(map(len, parts)) + 2 * (len(parts) - 1)
+    plain_size = sum(len(f.context) for f in assembly.fragments)
+    tail_size = 0
+    for index in range(len(parts) - 1, 1, -1):
+        tail_size += len(assembly.fragments[index].context)
+        if tail_size * 8 > plain_size:
+            return None
+        length -= len(parts[index]) + 2
+        if length // 4 + 1 > budget:
+            continue
+        kept, omitted = assembly.fragments[:index], assembly.fragments[index:]
+        if len({f.source_reported_at for f in kept if f.source_reported_at}) < 2:
+            return None
+        drops = Counter(assembly.dropped)
+        drops["budget"] += len(omitted)
+        bounded = replace(
+            assembly, fragments=kept, memory_ids=tuple(f.memory_id for f in kept),
+            truncated=True, dropped=MappingProxyType(dict(drops)), budget_omitted=(*omitted, *assembly.budget_omitted),
+        )
+        return _render_reports(bounded, "\n\n".join(parts[:index]), note, budget)
+    return None
 
 
 def estimate_context_tokens(text: str) -> int:
@@ -237,23 +350,47 @@ def _join_text(values: Sequence[Any], separator: str = " ") -> str:
     return separator.join(parts)
 
 
+def _verified_dialogue(node: Function, fields: list[str]) -> str | None:
+    """Undo role grouping only when active text reconstructs the exact capture.
+
+    A function's roles can split one answer across multiple fields and put
+    the assistant before the request. Never fetch an old paragraph or recover
+    deactivated text. If the order is ambiguous, keep the usual projection.
+    """
+    if not node.content_hash or not is_captured(node):
+        return None
+    users = [field for field in fields if field.startswith("User: ")]
+    replies = [field for field in fields if field.startswith("Assistant: ")]
+    if len(users) != 1 or len(replies) != 1:
+        return None
+    rest = [field for field in fields if not field.startswith(("User: ", "Assistant: "))]
+    dialogue = users[0] + "\n" + " ".join([replies[0], *rest])
+    if sha256(dialogue.encode()).hexdigest() != node.content_hash:
+        return None
+    title = "" if dialogue.startswith(node.name) else node.name
+    return _join_text([title, node.domain, dialogue], "\n")
+
+
 def current_node_text(node: Any) -> str:
     """Project the supported node's current body, excluding private metadata."""
     if isinstance(node, Function):
-        fields = [node.name, node.domain]
-        fields.extend(
+        fields = [
             value.desc
             for role in (node.trigger, node.condition, node.action, node.benefit)
             for value in role if value.status == "active"
-        )
+        ]
+        if dialogue := _verified_dialogue(node, fields):
+            return dialogue
         # Rule-based captures can use the same text as both title and trigger.
         # Keep the first identical field and preserve the order of distinct fields.
-        parts = (_join_text([value]) for value in fields)
+        parts = (_join_text([value]) for value in (node.name, node.domain, *fields))
         return "\n".join(dict.fromkeys(part for part in parts if part))
     if isinstance(node, Fact):
         return _join_text([node.subject, node.predicate, node.object_]) or _join_text([node.name])
     if isinstance(node, Preference):
-        return _join_text([node.aspect, node.preference]) or _join_text([node.name])
+        # Direct captures can put the same utterance in both preference fields.
+        parts = (_join_text([value]) for value in (node.aspect, node.preference))
+        return " ".join(dict.fromkeys(part for part in parts if part)) or _join_text([node.name])
     if isinstance(node, Observation):
         return _join_text([node.event, node.context]) or _join_text([node.name])
     if getattr(node, "memory_type", None) == "paragraph":

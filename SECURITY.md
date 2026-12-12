@@ -3,11 +3,31 @@
 Use the [canonical real-value CLI guide](docs/guides/real-value-cli.md) for tested command forms
 and the limits of local, agent, sync, and backup evidence.
 
+## Local vector cache
+
+`MEMPLEX_LITE_VECTOR_CACHE_DIR` opts in to persistent document embeddings.
+Treat these files like source data. Only use a private directory on a
+trusted filesystem, with a trusted parent and no untrusted writers. The
+checksum detects accidental corruption. It provides no authentication
+or encryption. A process running as the owner can alter the ranking.
+Keep the directory out of backups, sync folders and shared caches.
+
+Writers using the same setting try to remove the projection after a
+content change. Interrupted writes, other configurations and concurrent
+processes can leave derived copies. When erasure matters, disable this
+feature or stop all workers and purge the dedicated cache as part of
+deletion and restore procedures. The cache has no recovery role.
+
 ## Known advisories in optional dependencies
 
-The optional `vector` extra (`pip install memplex[vector]`) pulls in
-[ChromaDB](https://pypi.org/project/chromadb/). As of 2026-09-14 every
-released ChromaDB version from 0.4.17 through 1.5.9 (the latest) falls
+The `vector` and `all` extras include local ONNX and sentence-transformer
+support. As of 2026-12-12, they no longer install [ChromaDB](https://pypi.org/project/chromadb/)
+or its transitive dependency orjson (PYSEC-2026-4403, 4405, 4406).
+The Chroma adapter remains available to deployments that manage the driver
+independently. Audit that environment separately. Upgrading an existing
+environment may leave these packages installed.
+
+Every ChromaDB version from 0.4.17 through 1.5.9 falls
 inside at least one published advisory with **no fixed upstream release
 yet**:
 

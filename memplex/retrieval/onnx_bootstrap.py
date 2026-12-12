@@ -15,9 +15,13 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import math
 import os
+import platform
 import re
+import shutil
 import tempfile
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -53,6 +57,9 @@ class ONNXModelPreset:
     query_prefix: str
     max_length: int
     description: str
+    onnx_repository: str = ""
+    revision: str = "main"
+    document_prefix: str = ""
 
 
 ONNX_MODEL_PRESETS: Final[dict[str, ONNXModelPreset]] = {
@@ -70,6 +77,10 @@ ONNX_MODEL_PRESETS: Final[dict[str, ONNXModelPreset]] = {
     "bge-small-zh": ONNXModelPreset(
         name="bge-small-zh",
         repo_id="BAAI/bge-small-zh-v1.5",
+        # BAAI publishes the training weights. Use a pinned matching ONNX
+        # conversion for this backend only, preserving FastEmbed's model id.
+        onnx_repository="Xenova/bge-small-zh-v1.5",
+        revision="75c43b069aac4d136ba6bc1122f995fedcfd2781",
         onnx_candidates=("onnx/model_quantized.onnx", "onnx/model.onnx", "model.onnx"),
         tokenizer_file="tokenizer.json",
         dimension=512,
@@ -77,6 +88,19 @@ ONNX_MODEL_PRESETS: Final[dict[str, ONNXModelPreset]] = {
         query_prefix="为这个句子生成表示以用于检索相关文章：",
         max_length=512,
         description="Compact 512-d Chinese BGE dense encoder (CLS pooling, quantized ONNX).",
+    ),
+    "bge-m3": ONNXModelPreset(
+        name="bge-m3",
+        repo_id="BAAI/bge-m3",
+        onnx_repository="Xenova/bge-m3",
+        revision="4de13258303883538bd53b696b452bf8099f0858",
+        onnx_candidates=("onnx/model_quantized.onnx",),
+        tokenizer_file="tokenizer.json",
+        dimension=1024,
+        pooling="cls",
+        query_prefix="",
+        max_length=512,
+        description="Multilingual 1024-d BGE-M3 (dense only, quantized ONNX, 512 tokens).",
     ),
     "minilm": ONNXModelPreset(
         name="minilm",
@@ -97,6 +121,7 @@ ONNX_MODEL_PRESETS: Final[dict[str, ONNXModelPreset]] = {
         dimension=384,
         pooling="mean",
         query_prefix="query: ",
+        document_prefix="passage: ",
         max_length=512,
         description="Multilingual 384-d E5 dense encoder (EN/ZH/EU, mean pooling).",
     ),
@@ -128,6 +153,7 @@ def resolve_onnx_preset(name: str) -> ONNXModelPreset:
             dimension=384,
             pooling=pooling,
             query_prefix=prefix,
+            document_prefix="passage: " if prefix else "",
             max_length=512,
             description=f"Custom HuggingFace ONNX repository ({cleaned}).",
         )
@@ -312,22 +338,22 @@ def _cached_manifest_intact(
         return False
     digests = manifest.get("sha256")
     if not isinstance(digests, dict):
-        return True
-    expected_model = digests.get(model_path.name)
-    if isinstance(expected_model, str) and expected_model:
-        try:
-            if _sha256_file(model_path) != expected_model:
-                return False
-        except OSError:
-            return False
-    expected_tok = digests.get("tokenizer.json")
-    if isinstance(expected_tok, str) and expected_tok:
-        try:
-            if _sha256_file(tok_path) != expected_tok:
-                return False
-        except OSError:
-            return False
-    return True
+        # Legacy user-supplied ONNX directories can predate the installer.
+        return "schema_version" not in manifest and "sha256" not in manifest
+    try:
+        return (
+            digests.get(model_path.name) == _sha256_file(model_path)
+            and digests.get("tokenizer.json") == _sha256_file(tok_path)
+        )
+    except OSError:
+        return False
+
+
+def check_onnx_cache(model: Path, manifest: dict[str, Any] | None, tokenizer: Path | None = None) -> bool:
+    """Check locally recorded hashes. They do not authenticate a publisher."""
+    if manifest is None:
+        return not (model.parent / _MANIFEST_FILENAME).exists()
+    return _cached_manifest_intact(manifest, model, tokenizer or model.parent / "tokenizer.json")
 
 
 def _cleanup_stale_onnx_siblings(target_dir: Path, active_model_name: str) -> None:
@@ -337,6 +363,100 @@ def _cleanup_stale_onnx_siblings(target_dir: Path, active_model_name: str) -> No
         sibling = target_dir / filename
         if sibling.is_file():
             sibling.unlink(missing_ok=True)
+
+
+def _stage_onnx(
+    spec: ONNXModelPreset,
+    base_url: str,
+    target_dir: Path,
+    timeout: float,
+    fetch_fn: Callable[[str, Path, float], int],
+) -> dict[str, Any]:
+    repo_id = spec.onnx_repository or spec.repo_id
+    existing_tok = target_dir / "tokenizer.json"
+    tok_url = f"{base_url}/{repo_id}/resolve/{spec.revision}/{spec.tokenizer_file}"
+    tok_ok, tok_status = _atomic_download(tok_url, existing_tok, timeout=timeout, fetcher=fetch_fn)
+    if not tok_ok:
+        raise RuntimeError(f"Tokenizer download failed ({tok_status}): {tok_url}")
+
+    selected_model_path: Path | None = None
+    selected_remote_file = ""
+    for candidate in spec.onnx_candidates:
+        local_name = Path(candidate).name
+        dest = target_dir / local_name
+        model_url = f"{base_url}/{repo_id}/resolve/{spec.revision}/{candidate}"
+        ok, _status = _atomic_download(model_url, dest, timeout=timeout, fetcher=fetch_fn)
+        if ok:
+            selected_model_path = dest
+            selected_remote_file = candidate
+            break
+    if selected_model_path is None:
+        raise RuntimeError(
+            f"Could not download any ONNX artifact for {repo_id} from {base_url} "
+            f"(tried: {', '.join(spec.onnx_candidates)})"
+        )
+
+    return {
+        "schema_version": 1,
+        "preset": spec.name,
+        "repo_id": repo_id,
+        "revision": spec.revision,
+        "remote_file": selected_remote_file,
+        "model_file": selected_model_path.name,
+        "tokenizer_file": "tokenizer.json",
+        "dimension": spec.dimension,
+        "pooling": spec.pooling,
+        "query_prefix": spec.query_prefix,
+        "document_prefix": spec.document_prefix,
+        "max_length": spec.max_length,
+        "sha256": {
+            selected_model_path.name: _sha256_file(selected_model_path),
+            "tokenizer.json": _sha256_file(existing_tok),
+        },
+        "endpoint": base_url,
+        "bootstrapped_at": datetime.now(UTC).isoformat(),
+    }
+
+
+_ACTIVATION_LOCK = threading.Lock()
+
+
+def _activate_cache(stage: Path, target: Path, model_file: str) -> None:
+    """Publish manifest last and roll back previous files on activation errors."""
+    names = ("tokenizer.json", model_file, _MANIFEST_FILENAME)
+    published: list[str] = []
+    with _ACTIVATION_LOCK:
+        # Advisory locking also serializes separate setup CLI processes
+        # on POSIX. Closing the directory fd releases the lock on all exits.
+        fd = None
+        try:
+            if os.name == "posix":
+                import fcntl
+
+                fd = os.open(target, os.O_RDONLY)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            for name in names:
+                dest = target / name
+                if dest.is_file():
+                    backup = stage / (name + ".prior")
+                    try:
+                        os.link(dest, backup)
+                    except OSError:
+                        shutil.copy2(dest, backup)
+                os.replace(stage / name, dest)
+                published.append(name)
+            _cleanup_stale_onnx_siblings(target, model_file)
+        except BaseException:
+            for name in reversed(published):
+                prior = stage / (name + ".prior")
+                if prior.exists():
+                    os.replace(prior, target / name)
+                else:
+                    (target / name).unlink(missing_ok=True)
+            raise
+        finally:
+            if fd is not None:
+                os.close(fd)
 
 
 def bootstrap_local_onnx_model(
@@ -350,6 +470,7 @@ def bootstrap_local_onnx_model(
 ) -> dict[str, Any]:
     """Download a curated quantized ONNX dense model + tokenizer + manifest into *cache_dir*."""
     spec = resolve_onnx_preset(preset)
+    repo_id = spec.onnx_repository or spec.repo_id
     base_url = resolve_hf_endpoint(endpoint)
     target_dir = _resolve_onnx_cache_dir(cache_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -362,14 +483,15 @@ def bootstrap_local_onnx_model(
         and existing_model is not None
         and existing_tok.is_file()
         and existing_manifest is not None
-        and existing_manifest.get("repo_id") == spec.repo_id
+        and existing_manifest.get("repo_id") == repo_id
+        and existing_manifest.get("revision", "main") == spec.revision
         and _cached_manifest_intact(existing_manifest, existing_model, existing_tok)
     ):
         return {
             "status": "already_cached",
             "backend": "local_onnx",
             "preset": spec.name,
-            "repo_id": spec.repo_id,
+            "repo_id": repo_id,
             "cache_dir": str(target_dir),
             "model_path": str(existing_model),
             "tokenizer_path": str(existing_tok),
@@ -377,63 +499,20 @@ def bootstrap_local_onnx_model(
             "runtime_ready": _has_module("onnxruntime") and _has_module("tokenizers"),
         }
 
-    fetch_fn = fetcher or _default_http_fetch
-    tok_url = f"{base_url}/{spec.repo_id}/resolve/main/{spec.tokenizer_file}"
-    tok_ok, tok_status = _atomic_download(tok_url, existing_tok, timeout=timeout, fetcher=fetch_fn)
-    if not tok_ok:
-        raise RuntimeError(f"Tokenizer download failed ({tok_status}): {tok_url}")
-
-    selected_model_path: Path | None = None
-    selected_remote_file = ""
-    for candidate in spec.onnx_candidates:
-        local_name = Path(candidate).name
-        dest = target_dir / local_name
-        model_url = f"{base_url}/{spec.repo_id}/resolve/main/{candidate}"
-        ok, _status = _atomic_download(model_url, dest, timeout=timeout, fetcher=fetch_fn)
-        if ok:
-            selected_model_path = dest
-            selected_remote_file = candidate
-            break
-    if selected_model_path is None:
-        raise RuntimeError(
-            f"Could not download any ONNX artifact for {spec.repo_id} from {base_url} "
-            f"(tried: {', '.join(spec.onnx_candidates)})"
-        )
-
-    manifest: dict[str, Any] = {
-        "schema_version": 1,
-        "preset": spec.name,
-        "repo_id": spec.repo_id,
-        "remote_file": selected_remote_file,
-        "model_file": selected_model_path.name,
-        "tokenizer_file": "tokenizer.json",
-        "dimension": spec.dimension,
-        "pooling": spec.pooling,
-        "query_prefix": spec.query_prefix,
-        "max_length": spec.max_length,
-        "sha256": {
-            selected_model_path.name: _sha256_file(selected_model_path),
-            "tokenizer.json": _sha256_file(existing_tok),
-        },
-        "endpoint": base_url,
-        "bootstrapped_at": datetime.now(UTC).isoformat(),
-    }
-    manifest_path = target_dir / _MANIFEST_FILENAME
-    fd, tmp_manifest = tempfile.mkstemp(prefix=".manifest.", suffix=".tmp", dir=str(target_dir))
-    os.close(fd)
-    try:
-        Path(tmp_manifest).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_manifest, manifest_path)
-    except Exception:
-        Path(tmp_manifest).unlink(missing_ok=True)
-        raise
-    _cleanup_stale_onnx_siblings(target_dir, selected_model_path.name)
+    # Stage the complete pair on the same filesystem. In particular, never
+    # overwrite a working tokenizer before we know the new weights exist.
+    with tempfile.TemporaryDirectory(dir=target_dir, prefix=".onnx-") as tmp:
+        stage = Path(tmp)
+        manifest = _stage_onnx(spec, base_url, stage, timeout, fetcher or _default_http_fetch)
+        selected_model_path = target_dir / manifest["model_file"]
+        (stage / _MANIFEST_FILENAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        _activate_cache(stage, target_dir, selected_model_path.name)
 
     return {
         "status": "downloaded",
         "backend": "local_onnx",
         "preset": spec.name,
-        "repo_id": spec.repo_id,
+        "repo_id": repo_id,
         "cache_dir": str(target_dir),
         "model_path": str(selected_model_path),
         "tokenizer_path": str(existing_tok),
@@ -511,6 +590,45 @@ def bootstrap_dense_embedding(
     return result
 
 
+def _diagnostic_locations(config_model: str, cache_dir: str | Path | None) -> tuple[Path, Path | None, Path]:
+    """Resolve explicit model selectors without importing or initializing a runtime."""
+    selector = config_model.strip()
+    model_env = os.getenv("MEMPLEX_LOCAL_ONNX_MODEL", "").strip()
+    if selector.lower().startswith(("local-onnx:", "onnx:")):
+        model_env = selector.split(":", 1)[1].strip()
+    if model_env and not cache_dir:
+        path = Path(model_env).expanduser()
+        root = path if path.is_dir() else path.parent
+        model = discover_onnx_model_file(path) if path.is_dir() else (path if path.is_file() else None)
+    else:
+        root = _resolve_onnx_cache_dir(cache_dir)
+        model = discover_onnx_model_file(root)
+    override = os.getenv("MEMPLEX_LOCAL_ONNX_TOKENIZER", "").strip()
+    tokenizer = Path(override).expanduser() if override else root / "tokenizer.json"
+    return root, model, tokenizer
+
+
+def _cached_bytes(paths: tuple[Path | None, ...]) -> int:
+    try:
+        return sum(p.stat().st_size for p in paths if p and p.is_file())
+    except OSError:
+        return 0
+
+
+def local_onnx_threads() -> int:
+    """Return 0 to keep ORT defaults. Bound the pool on large Apple Silicon CPUs."""
+    override = os.getenv("MEMPLEX_LOCAL_ONNX_THREADS", "").strip()
+    if re.fullmatch(r"[0-9]{1,2}", override) and int(override) <= 64:
+        return int(override)
+    if (
+        platform.system() == "Darwin"
+        and platform.machine() == "arm64"
+        and (os.cpu_count() or 0) >= 12
+    ):
+        return 8
+    return 0
+
+
 def inspect_embedding_runtime(
     *,
     config_model: str = "default",
@@ -518,9 +636,7 @@ def inspect_embedding_runtime(
     cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Non-mutating, zero-network diagnostic snapshot of dense embedding readiness."""
-    target_dir = _resolve_onnx_cache_dir(cache_dir)
-    onnx_file = discover_onnx_model_file(target_dir)
-    tok_file = target_dir / "tokenizer.json"
+    target_dir, onnx_file, tok_file = _diagnostic_locations(config_model, cache_dir)
     manifest = read_onnx_manifest(target_dir)
 
     has_ort = _has_module("onnxruntime")
@@ -528,11 +644,31 @@ def inspect_embedding_runtime(
     has_fastembed = _has_module("fastembed")
     has_st = _has_module("sentence_transformers")
     local_onnx_cached = onnx_file is not None and tok_file.is_file()
-    local_onnx_ready = local_onnx_cached and has_ort and has_tok
+    intact = onnx_file is not None and check_onnx_cache(onnx_file, manifest, tok_file)
+    local_onnx_ready = local_onnx_cached and intact and has_ort and has_tok
     fastembed_cached = has_fastembed and _fastembed_cache_has_models()
-    dense_ready_for_default = local_onnx_ready or fastembed_cached
+    auto_disabled = any(
+        os.getenv(key, "").strip().lower() in {"1", "true", "yes"}
+        for key in ("MEMPLEX_LOCAL_ONNX_DISABLE", "MEMPLEX_AUTO_DENSE_DISABLE")
+    )
+    explicit = bool(os.getenv("MEMPLEX_LOCAL_ONNX_DIR", "").strip() or os.getenv("MEMPLEX_LOCAL_ONNX_MODEL", "").strip())
+    dense_ready_for_default = (local_onnx_ready and explicit) or (
+        not auto_disabled and (local_onnx_ready or fastembed_cached)
+    )
+    native = (manifest or {}).get("dimension")
+    mismatch = type(native) is int and native > 0 and native != dimension
 
-    if local_onnx_ready:
+    if local_onnx_cached and not intact:
+        hint = "ONNX cache integrity check failed. Reinstall with memplex embedding setup --force"
+    elif auto_disabled and not explicit and config_model == "default":
+        hint = "Automatic dense discovery is disabled. Use an explicit model path or remove the disable flag."
+    elif local_onnx_ready and mismatch:
+        hint = (
+            f"Model dimension {native}, configured output {dimension}. "
+            f"Use MEMPLEX_EMBEDDING_DIMENSION={native} for native vectors. "
+            "Rebuild stored embeddings when changing model or dimension."
+        )
+    elif local_onnx_ready:
         hint = "Local ONNX dense cache and runtime are ready."
     elif local_onnx_cached and not (has_ort and has_tok):
         hint = 'ONNX model is cached; install runtime via: pip install "memplex[local-onnx]"'
@@ -551,6 +687,14 @@ def inspect_embedding_runtime(
     return {
         "configured_model": config_model,
         "configured_dimension": dimension,
+        "native_dimension": native,
+        "dimension_mismatch": mismatch,
+        "local_onnx_threads": local_onnx_threads(),
+        "cached_bytes": _cached_bytes((onnx_file, tok_file)),
+        "auto_discovery_disabled": auto_disabled,
+        "cache_integrity": "missing" if not local_onnx_cached else (
+            "failed" if not intact else ("verified" if manifest and manifest.get("sha256") else "unmanaged")
+        ),
         "cache_dir": str(target_dir),
         "cached_onnx_model": str(onnx_file) if onnx_file else None,
         "cached_onnx_tokenizer": str(tok_file) if tok_file.is_file() else None,
@@ -567,4 +711,50 @@ def inspect_embedding_runtime(
         "dense_ready_for_default": dense_ready_for_default,
         "available_presets": sorted(ONNX_MODEL_PRESETS),
         "recommended_action": hint,
+    }
+
+
+def local_onnx_identity(encoder: Any, dimension: int) -> dict[str, str]:
+    """Fingerprint the loaded projection without exposing a user's paths or prefixes."""
+    def fingerprint(value: Any) -> str:
+        payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    identity = {"weights_sha256": _sha256_file(Path(encoder.model_path))}
+    tokenizer = getattr(encoder, "_tokenizer", None)
+    if tokenizer is not None and callable(getattr(tokenizer, "to_str", None)):
+        identity["tokenizer_sha256"] = hashlib.sha256(tokenizer.to_str().encode("utf-8")).hexdigest()
+    identity["options_sha256"] = fingerprint({
+        key: getattr(encoder, key, None)
+        for key in ("max_length", "pooling", "query_prefix", "document_prefix")
+    })
+    identity["space_sha256"] = fingerprint({"backend": "local_onnx", "dimension": dimension, **identity})
+    return identity
+
+
+def probe_local_onnx(
+    model: Path, dimension: int, *, previous_space: str | None = None,
+) -> dict[str, Any]:
+    """Run a fixed query and document locally. Never open a store or resolve a remote backend."""
+    from memplex.retrieval.embedding import EmbeddingService
+
+    try:
+        if previous_space is not None and not re.fullmatch("[0-9a-fA-F]{64}", previous_space):
+            raise ValueError("expected a 64-character SHA-256 fingerprint")
+        service = EmbeddingService(model=f"local-onnx:{model}", dimension=dimension)
+        if service.backend_kind != "local_onnx":
+            raise ValueError("unexpected backend")
+        vectors = (service.embed_document("Local memory test"), service.embed_query("Memory test"))
+        for vector in vectors:
+            if len(vector) != dimension or not all(map(math.isfinite, vector)) or not any(vector):
+                raise ValueError("expected a finite, nonzero vector of the configured dimension")
+        identity = local_onnx_identity(service._embedder, dimension)
+    except Exception as exc:  # noqa: BLE001 - CLI must report local runtime/driver failures
+        return {"status": "failed", "reason": str(exc)}
+    state = "unknown"
+    if previous_space:
+        state = "same_projection" if previous_space.lower() == identity["space_sha256"] else "rebuild_required"
+    return {
+        "status": "pass", "backend": service.backend_kind, "dimension": dimension,
+        "persistent_vectors": state, **identity,
     }

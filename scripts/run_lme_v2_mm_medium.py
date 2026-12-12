@@ -1,56 +1,21 @@
 #!/usr/bin/env python3
 """LongMemEval-V2 web MEDIUM tier: screenshot-injection paired A/B.
 
-Adapts the archived web-small multimodal slice (scripts/run_lme_v2_mm.py)
-to the medium tier, keeping the medium runner's (scripts/run_lme_v2.py)
-union-store protocol, quota circuit breaker, records.jsonl resume, and
---store-dir persistence:
+By default each question gets a fresh store containing only its own
+haystack. Use --union-haystack to reproduce the exploratory shared
+corpus. That mode has different distractors and accessible evidence.
 
-  - arm "text": retrieval context only, answerer = glm-5.3-flash
-  - arm "mm":   SAME context + top retrieval hits' state screenshots
-                injected as base64 image blocks (anchor resolution on
-                verbatim "[traj @ url]" fragments), same answerer model
-  - both arms share one retrieval configuration and one context, so the
-    paired delta is attributable to the screenshots alone; judge stays
-    glm-5.3 (archived firstpoint protocol).
-
-UNION LOWER BOUND (medium-tier disclosure, same wording as
-docs/evidence/lme2-v2c-medium-full/manifest.json): the official medium
-tier gives each question a DISTINCT 387-500-trajectory haystack and the
-official harness builds fresh per-question memory. This runner seeds the
-UNION of the sliced question set's haystacks ONCE into a persistent
-store and answers every question against it - a superset of any single
-question's haystack, so retrieval faces more distractors than the
-official per-question setting and every accuracy number is a LOWER
-BOUND for the protocol. The union scope is pinned by a fingerprint in
-<store-dir>/seed_union.txt; if the scope changes (different --limit or
-question set) the store is reseeded rather than answering against a
-stale corpus.
-
-The answerer glm-5.3-flash runs with thinking explicitly disabled
-(short-output task); bigmodel 1310 (weekly/monthly quota) aborts with
-exit code 2 - resumable, rerun the same command - instead of silently
-scoring a wall of empty answers wrong; bigmodel 1301 content-safety
-rejections degrade to an empty answer for that arm only (deterministic
-per text, scored wrong, which is the honest cost).
-
-Usage:
-    .venv/bin/python scripts/run_lme_v2_mm_medium.py [--limit N] \
-        [--max-images 6] [--concurrency 4] [--out DIR] \
-        [--store-dir DIR] [--orchestrated] [--self-check]
-
-Resume: appends one JSON line per question (both arms in one record, so
-pairing is atomic) to <out>/records.jsonl and skips ids already
-present; the persistent --store-dir keeps the seeded corpus so seeding
-never repeats.
+Both arms see the same excerpts and original question image. Only the
+second arm receives retrieved page screenshots. A complete pair is
+checkpointed once. Missing answers or invalid verdicts remain pending.
+Rerun with the same inputs after an interruption. Exit code 2 signals
+quota exhaustion. Use --self-check for a small offline diagnostic.
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
-import io
 import json
 import os
 import pathlib
@@ -69,8 +34,17 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 import httpx
 
-from memplex.config import load_config
-from memplex.service import MemplexService
+from benchmarks.lme_v2_corpus import trajectory_to_texts
+from benchmarks.lme_v2_images import (
+    completed_pair,
+    media_identity,
+    paired_prompt,
+    question_images,
+    state_image,
+)
+from benchmarks.lme_v2_scoring import deterministic_score, grading_prompt
+from benchmarks.protocol import embedding_identity, experiment, read_records
+from scripts.run_lme_v2 import _seed, _session
 
 DATA_ROOT = _PROJECT_ROOT / ".memplex/benchmarks/data/longmemeval-v2"
 WEB_SCREENS = DATA_ROOT / "web_screens"
@@ -169,18 +143,8 @@ class GlmProxy:
         return self._post(model, content, max_tokens, disable_thinking)
 
 
-# ── Scoring: verbatim firstpoint protocol (run_lme_v2.py / run_lme_v2_mm.py) ──
+# Shared V2 scoring rules. Keep incomplete judgments resumable.
 
-
-_JUDGE_PROMPT = (
-    "You are grading a question about a deployed software environment. "
-    "Given the question, the reference answer, and the model's answer, "
-    "reply with exactly YES or NO: does the model's answer match the "
-    "reference's substance (equivalent statements count; the model may "
-    "add detail but must not contradict or miss the key point)?\n\n"
-    "Question: {question}\n\nReference: {gold}\n\nModel answer: "
-    "{answer}\n\nReply YES or NO only:"
-)
 
 _PROXY: GlmProxy | None = None
 
@@ -194,13 +158,12 @@ def llm_judge(question: dict, gold: str, answer: str) -> bool | None:
     scoring it False mixes measurement failure into capability (the
     v2 empty-answer lesson, judge side).
     """
+    prompt = grading_prompt(question, gold, answer)
+    if prompt is None:
+        return None
     try:
         verdict = _PROXY.complete(
-            _JUDGE_PROMPT.format(
-                question=question["question"][:600],
-                gold=gold[:400],
-                answer=answer[:600],
-            ),
+            prompt,
             model=JUDGE_MODEL,
             max_tokens=256,
             disable_thinking=True,
@@ -212,7 +175,7 @@ def llm_judge(question: dict, gold: str, answer: str) -> bool | None:
         return None
     if not verdict.strip():
         return None
-    return verdict.strip().upper().startswith("YES")
+    return {"YES": True, "NO": False}.get(verdict.strip().upper().rstrip("."))
 
 
 def score_answer(question: dict, answer: str) -> bool | None:
@@ -222,85 +185,14 @@ def score_answer(question: dict, answer: str) -> bool | None:
     answers."""
     if not answer.strip():
         return None
-    spec = question["eval_function"].split("|")[0]
+    spec = question["eval_function"]
     gold = str(question.get("answer", "")).strip()
-    ans = answer.strip()
-    if spec == "mc_choice_match":
-        gold_norm = gold.strip().lower()
-        if gold_norm in {"true", "false"}:
-            answer_norm = ans.strip().lower()
-            verdict = "true" if re.search(r"true", answer_norm) else (
-                "false" if re.search(r"false", answer_norm) else ""
-            )
-            return verdict == gold_norm
-        m = re.search(r"\b([A-E])\b", ans.upper())
-        return bool(m) and m.group(1) == gold.strip().upper()
     if spec.startswith("llm_"):
-        return llm_judge(question, gold, ans)
-    separators = ";," if "," in (question["eval_function"]) else ";"
-    phrases = [p for p in re.split(f"[{separators}]", gold) if p.strip()]
-    if not phrases:
-        return bool(ans)
-    if spec.endswith("_ordered"):
-        pos = [ans.lower().find(p.lower()) for p in phrases]
-        found = [i for i, p in zip(pos, phrases) if p.lower() in ans.lower()]
-        return len(found) == len(phrases) and (
-            pos == sorted(pos) if all(p >= 0 for p in pos) else False
-        )
-    hits = sum(1 for p in phrases if p.lower() in ans.lower())
-    return hits >= max(1, int(0.6 * len(phrases)))
+        return llm_judge(question, gold, answer.strip())
+    return deterministic_score(spec, answer, gold)
 
 
 # ── Text projection + screenshot mapping (firstpoint-compatible) ───────
-
-
-def trajectory_to_texts(traj: dict) -> list[str]:
-    from memplex.processing.trajectory_extractor import (
-        distill_observation_chunks,
-        enrich_action_with_bids,
-    )
-
-    env = traj.get("environment", "")
-    outcome = traj.get("outcome", "")
-    header = (
-        f"[trajectory {traj['id']} env={env}] "
-        f"Goal: {traj.get('goal', '')} Outcome: {outcome}"
-    )
-    texts = [header]
-    a11y_cap = int(os.environ.get("LME2_A11Y_CAP", "6000"))
-    a11y_max_chunks = max(1, int(os.environ.get("LME2_A11Y_MAX_CHUNKS", "6")))
-    states = traj.get("states", [])
-    prev_a11y = ""
-    for idx, state in enumerate(states):
-        url = state.get("url", "")
-        raw_a11y = state.get("accessibility_tree") or ""
-        action = enrich_action_with_bids(
-            state.get("action") or "",
-            prev_a11y or raw_a11y,
-            fallback_obs=raw_a11y if prev_a11y else "",
-        )
-        prev_a11y = raw_a11y
-        thought = state.get("thought") or ""
-        a11y_chunks = distill_observation_chunks(
-            raw_a11y, chunk_chars=a11y_cap, max_chunks=a11y_max_chunks
-        )
-        shot = state.get("screenshot") or ""
-        env_prefix = f"[trajectory {traj['id']} env={env}]"
-        if outcome and idx == len(states) - 1:
-            env_prefix += f" Outcome: {outcome}"
-        shot_part = f" screenshot={shot}" if shot else ""
-        for chunk_idx, a11y in enumerate(a11y_chunks):
-            if chunk_idx == 0:
-                texts.append(
-                    f"{env_prefix}\n[{traj['id']} @ {url}]{shot_part} "
-                    f"action={action} thought={thought} obs={a11y}"
-                )
-            else:
-                texts.append(
-                    f"{env_prefix}\n[{traj['id']} @ {url}]{shot_part} "
-                    f"action={action} obs={a11y}"
-                )
-    return texts
 
 
 # Retrieval summaries are extractor-rewritten node digests, not the
@@ -331,25 +223,7 @@ def screenshot_fields_for_summary(summary: str, trajs: dict) -> list[str]:
 
 
 def load_image_b64(screenshot_field: str, *, root: pathlib.Path = WEB_SCREENS):
-    """web_screens mirrors screenshots/<traj>/<step>.png; downscale to
-    JPEG (max edge 1024) to keep the request body small."""
-    if not screenshot_field:
-        return None
-    rel = "/".join(screenshot_field.split("/")[1:])  # drop "screenshots/"
-    path = pathlib.Path(root) / rel
-    if not path.exists():
-        return None
-    raw = path.read_bytes()
-    try:
-        from PIL import Image
-
-        img = Image.open(io.BytesIO(raw)).convert("RGB")
-        img.thumbnail((1024, 1024))
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=80)
-        return ("image/jpeg", base64.b64encode(buf.getvalue()).decode())
-    except ImportError:
-        return ("image/png", base64.b64encode(raw).decode())
+    return state_image(root, screenshot_field)
 
 
 def context_from_summaries(summaries: list[str], *, query: str = "") -> str:
@@ -371,6 +245,8 @@ def images_for_summaries(
     root: pathlib.Path = WEB_SCREENS,
     visual_refs_per_hit: list[list[str]] | None = None,
 ) -> list[tuple[str, str]]:
+    if max_images <= 0:
+        return []
     images: list[tuple[str, str]] = []
     seen_fields: set[str] = set()
     for idx, s in enumerate(summaries[:TOP_K]):
@@ -407,10 +283,7 @@ def load_medium_haystack() -> dict[str, list[str]]:
 
 
 def union_haystack_ids(haystack: dict[str, list[str]], question_ids: list[str]) -> list[str]:
-    """Sorted union of the per-question medium haystacks - the seeded
-    superset. Every question's official haystack is a subset of this
-    union, so the shared store adds distractors and accuracy is a lower
-    bound for the per-question protocol (see module docstring)."""
+    """Sorted union for exploratory comparisons under the same shared corpus."""
     union: set[str] = set()
     for qid in question_ids:
         union.update(haystack[qid])  # missing ids fail loudly, not silently
@@ -443,11 +316,11 @@ def _union_fingerprint(union_ids: list[str]) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def _seed_union_store(svc, trajs: dict, union_ids: list[str], store_root: pathlib.Path):
+def _seed_union_store(svc, trajs: dict, union_ids: list[str], store_root: pathlib.Path, *, protocol_id: str):
     """Seed the union haystack once; the marker pins the union scope so a
     scope change reseeds instead of answering against a stale corpus."""
     marker = store_root / "seed_union.txt"
-    fp = _union_fingerprint(union_ids)
+    fp = protocol_id + "-" + _union_fingerprint(union_ids)
     has_corpus = bool(
         getattr(svc.store, "_functions", None) or getattr(svc.store, "_facts", None)
     )
@@ -458,31 +331,18 @@ def _seed_union_store(svc, trajs: dict, union_ids: list[str], store_root: pathli
             flush=True,
         )
         return
-    from benchmarks.longmemeval import _clear_store
-
-    _clear_store(svc)
-    needed = [trajs[tid] for tid in union_ids if tid in trajs]
-    with svc.store.deferred_commit():
-        for traj in needed:
-            for text in trajectory_to_texts(traj):
-                svc.write_text(text, source_type="text")
+    marker.unlink(missing_ok=True)
+    _seed(svc, trajs, union_ids)
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text(fp + "\n")
     print(
-        f"seeded union haystack: {len(needed)}/{len(union_ids)} trajectories "
-        f"(superset of any per-question subset; lower-bound protocol)",
+        f"seeded union haystack: {len(union_ids)} trajectories "
+        f"(superset of any per-question subset; exploratory union)",
         flush=True,
     )
 
 
 # ── Paired A/B per question ────────────────────────────────────────────
-
-
-_ANSWER_PROMPT = (
-    "Answer using ONLY the memory excerpts below{extra}. If they do not "
-    "contain the answer, say what is missing concisely.\n\nExcerpts:\n"
-    "{context}\n\nQuestion: {question}\n\nAnswer concisely:"
-)
 
 
 def run_arm(prompt: str, images: list[tuple[str, str]], proxy: GlmProxy) -> str:
@@ -538,34 +398,48 @@ def process_question(
     visual_refs_per_hit = [list(getattr(r, "visual_refs", None) or ()) for r in top_hits]
     context = context_from_summaries(summaries, query=question["question"])
     images = images_for_summaries(
-        summaries, trajs, max_images, visual_refs_per_hit=visual_refs_per_hit
+        summaries, trajs, max_images, root=WEB_SCREENS, visual_refs_per_hit=visual_refs_per_hit
     )
+    originals = question_images(DATA_ROOT, question)
     record = {
+        "n_question_images": len(originals),
         "id": question["id"],
         "question_type": question["question_type"],
         "n_images": len(images),
         "latency_s": round(latency, 3),
     }
     for arm in ("text", "mm"):
-        extra = " and screenshots" if arm == "mm" else ""
-        prompt = _ANSWER_PROMPT.format(
-            extra=extra, context=context[:20000], question=question["question"]
-        )
-        answer = run_arm(prompt, images if arm == "mm" else [], proxy)
+        recalled = images if arm == "mm" else []
+        prompt = paired_prompt(question, context, retrieved=len(recalled))
+        answer = run_arm(prompt, originals + recalled, proxy)
         # None = unjudged (empty answer / unfinished judgment): recorded
         # as null, never coerced to False.
         correct = score_answer(question, answer) if answer else None
-        record[arm] = {"correct": correct, "answer": answer[:200]}
+        record[arm] = {"correct": correct, "answer": answer}
     return record
 
 
-def summarize(rows: list[dict], *, orchestrated: bool, wall_s: float) -> tuple[dict, dict]:
+def _scoped_pair(question, shared, trajs, scope, identity, **kwargs):
+    abort = kwargs["abort"]
+    if abort.is_set():
+        return None
+    if shared is not None:
+        return process_question(question, shared, trajs, **kwargs)
+    with tempfile.TemporaryDirectory(prefix="lme2-mm-question-") as tmp, _session(pathlib.Path(tmp)) as isolated:
+        if embedding_identity(isolated._embedding_service) != identity:
+            raise ValueError("embedding backend changed during the benchmark")
+        subset = {key: trajs[key] for key in scope}
+        _seed(isolated, subset, scope)
+        return process_question(question, isolated, subset, **kwargs)
+
+
+def summarize(rows: list[dict], *, orchestrated: bool, wall_s: float, union: bool = False) -> tuple[dict, dict]:
     def arm_acc(arm: str) -> dict:
         judged = [bool(r[arm]["correct"]) for r in rows if r[arm]["correct"] is not None]
         return {
             "n": len(judged),
             "n_unjudged": len(rows) - len(judged),
-            "accuracy": round(sum(judged) / max(len(judged), 1), 4),
+            "accuracy": round(sum(judged) / len(judged), 4) if judged else None,
         }
 
     def by_type(arm: str) -> dict:
@@ -618,18 +492,16 @@ def summarize(rows: list[dict], *, orchestrated: bool, wall_s: float) -> tuple[d
         "n_unjudged_mm": sum(1 for r in rows if r["mm"]["correct"] is None),
         "flips_up": flips_up,
         "flips_down": flips_down,
-        "text_acc": paired_text_acc,
-        "mm_acc": paired_mm_acc,
-        "delta_pp": round((paired_mm_acc - paired_text_acc) * 100, 1),
+        "text_acc": paired_text_acc if both_judged else None,
+        "mm_acc": paired_mm_acc if both_judged else None,
+        "delta_pp": round((flips_up - flips_down) * 100 / len(both_judged), 1) if both_judged else None,
     }
     lat = sorted(r["latency_s"] for r in rows)
     summary = {
         "benchmark": f"longmemeval_v2_web_{TIER}_multimodal_full",
         "design": (
-            "paired A/B screenshot injection; union-store superset haystack "
-            "(each question's official 387-500-traj subset is contained in "
-            "the seeded union, so accuracy is a LOWER BOUND; cf. manifest "
-            "lme2-v2c-medium-full)"
+            "paired screenshot injection with exploratory union haystack"
+            if union else "paired screenshot injection with an isolated per-question haystack"
         ),
         "answerer": ANSWERER_MODEL,
         "judge": JUDGE_MODEL,
@@ -645,8 +517,8 @@ def summarize(rows: list[dict], *, orchestrated: bool, wall_s: float) -> tuple[d
         "by_type_text": by_type("text"),
         "by_type_mm": by_type("mm"),
         "mean_images": round(sum(r["n_images"] for r in rows) / max(len(rows), 1), 2),
-        "latency_p50_s": lat[len(lat) // 2] if lat else 0,
-        "latency_p95_s": lat[int(len(lat) * 0.95)] if lat else 0,
+        "latency_p50_s": lat[(len(lat) - 1) // 2] if lat else None,
+        "latency_p95_s": lat[(95 * len(lat) - 1) // 100] if lat else None,
         "wall_s": round(wall_s, 1),
     }
     return summary, paired
@@ -813,7 +685,7 @@ def _self_check() -> int:
                 "eval_function": "mc_choice_match|require_non_empty=true",
                 "answer": "false",
             },
-            "The statement is false.",
+            "False.",
             True,
         ),
         (
@@ -847,7 +719,7 @@ def _self_check() -> int:
     # haystack is contained in the seeded union.
     for ids in haystack.values():
         assert set(ids) <= set(union_ids)
-    print("[union] every per-question haystack ⊆ seeded union (lower-bound protocol)")
+    print("[union] every per-question haystack ⊆ seeded union (exploratory union)")
     print("SELF-CHECK OK")
     return 0
 
@@ -886,7 +758,10 @@ def main() -> int:
     )
     parser.add_argument("--max-images", type=int, default=6)
     parser.add_argument(
-        "--concurrency", type=int, default=4, help="generation parallelism"
+        "--concurrency", type=int, default=None, help="Parallel pairs (default 1 for isolated stores, 4 for union)"
+    )
+    parser.add_argument(
+        "--union-haystack", action="store_true", help="Exploratory shared corpus with additional distractors"
     )
     parser.add_argument("--out", default="benchmarks/results/lme2-v2c-web-mm-medium")
     parser.add_argument(
@@ -911,98 +786,95 @@ def main() -> int:
     if args.self_check:
         return _self_check()
 
+    if args.concurrency is None:
+        args.concurrency = 4 if args.union_haystack else 1
+    if args.concurrency < 1 or args.max_images < 0 or (args.limit is not None and args.limit < 1):
+        parser.error("expected positive concurrency and limit, and a nonnegative image budget")
     questions = load_web_questions()
     if args.limit:
         questions = questions[: args.limit]
     print(f"web {TIER} questions in scope: {len(questions)}", flush=True)
     haystack = load_medium_haystack()
     union_ids = union_haystack_ids(haystack, [q["id"] for q in questions])
-    print(
-        f"union haystack: {len(union_ids)} trajectories "
-        "(superset of any per-question subset; lower-bound protocol)",
-        flush=True,
-    )
+    trajs = load_trajectories(set(union_ids))
+    if any(key not in trajs for key in union_ids):
+        raise ValueError("incomplete trajectory corpus")
+    media = media_identity(DATA_ROOT, WEB_SCREENS, questions, trajs, args.max_images)
+    print(f"loaded {len(trajs)} trajectories, union={args.union_haystack}", flush=True)
 
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     records_path = out / "records.jsonl"
-    done: set[str] = set()
-    if records_path.exists():
-        for line in records_path.read_text().splitlines():
-            if line.strip():
-                done.add(json.loads(line)["id"])
-        print(f"resume: {len(done)} questions already recorded", flush=True)
-    todo = [q for q in questions if q["id"] not in done]
-
-    global _PROXY
-    proxy = GlmProxy()
-    _PROXY = proxy
-
     t_start = time.time()
     quota_hit = False
-    if todo:
-        trajs = load_trajectories(set(union_ids))
-        print(f"loaded {len(trajs)} union trajectories", flush=True)
-        config = load_config()
-        config.storage.backend = "lite"
-        store_root = pathlib.Path(args.store_dir)
+    ids = {q["id"] for q in questions}
+    with tempfile.TemporaryDirectory(prefix="lme2-mm-") as tmp:
+        store_root = pathlib.Path(args.store_dir) / "web-medium-union" if args.union_haystack else pathlib.Path(tmp)
         store_root.mkdir(parents=True, exist_ok=True)
-        config.storage.path = str(store_root / "s.sqlite3")
-        config.llm.query_enhancement = False
-        svc = MemplexService(config=config)
-        svc.start()
-        try:
-            _seed_union_store(svc, trajs, union_ids, store_root)
-            retrieve_lock = threading.Lock()
-            abort = threading.Event()
-            ex = ThreadPoolExecutor(max_workers=max(1, args.concurrency))
-            futures = {
-                ex.submit(
-                    process_question,
-                    q,
-                    svc,
-                    trajs,
-                    proxy=proxy,
-                    max_images=args.max_images,
-                    orchestrated=args.orchestrated,
-                    retrieve_lock=retrieve_lock,
-                    abort=abort,
-                ): q["id"]
-                for q in todo
-            }
-            n_done = 0
-            try:
-                for fut in as_completed(futures):
-                    qid = futures[fut]
-                    try:
-                        rec = fut.result()
-                    except QuotaExhaustedError:
-                        quota_hit = True
-                        break
-                    except Exception as exc:  # noqa: BLE001 - one bad question stays resumable
-                        print(f"{qid}: task failed: {exc}", flush=True)
-                        continue
-                    if rec is None:
-                        continue
-                    n_done += 1
-                    with open(records_path, "a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    print(
-                        f"{n_done}/{len(todo)} {qid} "
-                        f"text={rec['text']['correct']} mm={rec['mm']['correct']} "
-                        f"imgs={rec['n_images']} lat={rec['latency_s']}s",
-                        flush=True,
-                    )
-            finally:
-                if quota_hit:
-                    abort.set()
-                    for f in futures:
-                        f.cancel()
-                ex.shutdown(wait=True, cancel_futures=True)
-        finally:
-            svc.stop()
-    else:
-        print("nothing to do: all in-scope questions already recorded", flush=True)
+        with _session(store_root) as svc:
+            identity = embedding_identity(svc._embedding_service)
+            protocol = experiment(
+                mode="web-medium-union-mm" if args.union_haystack else "web-medium-per-question-mm",
+                questions=questions, media=media,
+                corpus=DATA_ROOT / "trajectories.jsonl", haystack=haystack, top_k=TOP_K,
+                max_images=args.max_images, orchestrated=args.orchestrated,
+                answerer=ANSWERER_MODEL, judge=JUDGE_MODEL, embedding=identity,
+            )
+            done = read_records(records_path, protocol, ids)
+            if not all(completed_pair(row) for row in done.values()):
+                raise ValueError("invalid paired checkpoint")
+            todo = [q for q in questions if q["id"] not in done]
+            if todo:
+                global _PROXY
+                proxy = GlmProxy()
+                _PROXY = proxy
+                if args.union_haystack:
+                    _seed_union_store(svc, trajs, union_ids, store_root, protocol_id=protocol["id"])
+                retrieve_lock = threading.Lock()
+                abort = threading.Event()
+                ex = ThreadPoolExecutor(max_workers=max(1, args.concurrency))
+                futures = {
+                    ex.submit(
+                        _scoped_pair, q, svc if args.union_haystack else None, trajs, haystack[q["id"]], identity,
+                        proxy=proxy,
+                        max_images=args.max_images,
+                        orchestrated=args.orchestrated,
+                        retrieve_lock=retrieve_lock,
+                        abort=abort,
+                    ): q["id"]
+                    for q in todo
+                }
+                n_done = 0
+                try:
+                    for fut in as_completed(futures):
+                        qid = futures[fut]
+                        try:
+                            rec = fut.result()
+                        except QuotaExhaustedError:
+                            quota_hit = True
+                            break
+                        except Exception as exc:  # noqa: BLE001 - one bad question stays resumable
+                            print(f"{qid}: task failed: {exc}", flush=True)
+                            continue
+                        if rec is None or not completed_pair(rec):
+                            print(f"{qid}: incomplete pair, resume to retry", flush=True)
+                            continue
+                        rec["protocol_id"] = protocol["id"]
+                        n_done += 1
+                        with open(records_path, "a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        print(
+                            f"{n_done}/{len(todo)} {qid} "
+                            f"text={rec['text']['correct']} mm={rec['mm']['correct']} "
+                            f"imgs={rec['n_images']} lat={rec['latency_s']}s",
+                            flush=True,
+                        )
+                finally:
+                    if quota_hit:
+                        abort.set()
+                        for f in futures:
+                            f.cancel()
+                    ex.shutdown(wait=True, cancel_futures=True)
 
     if quota_hit:
         print(
@@ -1012,19 +884,17 @@ def main() -> int:
         )
         return 2
 
-    rows = [
-        json.loads(line)
-        for line in records_path.read_text().splitlines()
-        if line.strip()
-    ]
+    rows = list(read_records(records_path, protocol, ids).values())
     summary, paired = summarize(
-        rows, orchestrated=args.orchestrated, wall_s=time.time() - t_start
+        rows, orchestrated=args.orchestrated, wall_s=time.time() - t_start, union=args.union_haystack
     )
+    summary["protocol"] = protocol
+    summary["missing"] = len(ids) - len(rows)
     print(json.dumps(summary, indent=1), flush=True)
     (out / "records.json").write_text(json.dumps(rows, ensure_ascii=False, indent=1))
     (out / "paired.json").write_text(json.dumps(paired, indent=1))
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
-    return 0
+    return 0 if len(rows) == len(ids) else 1
 
 
 if __name__ == "__main__":

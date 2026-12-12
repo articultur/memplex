@@ -715,6 +715,7 @@ def schema_fingerprint(
         has_edge_integrity,
         has_typed_lexical,
         has_functions_hnsw,
+        has_scope_indexes,
     ) = core
     feedback = tables.get("feedback")
     capabilities = tables.get(_CAPABILITIES_TABLE)
@@ -765,6 +766,7 @@ def schema_fingerprint(
         has_background_tasks=has_background_tasks,
         has_paragraph_sync=has_paragraph_sync and has_background_tasks,
         has_typed_lexical=has_typed_lexical and has_paragraph_sync and has_background_tasks,
+        has_scope_indexes=has_scope_indexes,
         has_functions_hnsw=(
             has_functions_hnsw and has_typed_lexical and has_paragraph_sync and has_background_tasks
         ),

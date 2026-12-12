@@ -6,8 +6,7 @@ MemplexService and runs the small-tier text-only pipeline end to end:
 per question, seed the 100-trajectory haystack (text projection: goal +
 per-state url/action/thought), retrieve with orchestrated query, answer
 with glm-5.3, and score with the deterministic evaluator specs
-(norm_phrase_set_match / mc_choice_match; llm_* checkers fall back to
-substring for the smoke). Reports accuracy + query latency (p50/p95).
+and the configured LLM for judgment questions. Reports accuracy + query latency (p50/p95).
 
 Usage:
     .venv/bin/python scripts/run_lme_v2.py [--limit N] [--domain web|enterprise]
@@ -22,6 +21,7 @@ resumable - instead of silently scoring a wall of empty answers wrong.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import pathlib
@@ -36,6 +36,10 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 import httpx
 
+from benchmarks.lme_v2_corpus import retrieval_corpora, trajectory_to_texts, write_trajectory_text
+from benchmarks.lme_v2_images import paired_prompt
+from benchmarks.lme_v2_scoring import deterministic_score, grading_prompt
+from benchmarks.protocol import embedding_identity, experiment, read_records
 from memplex.config import load_config
 from memplex.service import MemplexService
 
@@ -68,71 +72,15 @@ def load_haystack(tier: str = "small") -> dict[str, list[str]]:
         return json.load(fh)
 
 
-def load_trajectories() -> dict[str, dict]:
+def load_trajectories(wanted: set[str] | None = None) -> dict[str, dict]:
     trajs: dict[str, dict] = {}
     with open(DATA_ROOT / "trajectories.jsonl") as fh:
         for line in fh:
             if line.strip():
                 t = json.loads(line)
-                trajs[t["id"]] = t
+                if wanted is None or t["id"] in wanted:
+                    trajs[t["id"]] = t
     return trajs
-
-
-def trajectory_to_texts(traj: dict) -> list[str]:
-    """State-level text projection (matches the official slice granularity).
-
-    Distills the full accessibility tree into lossless sequential chunks
-    (``LME2_A11Y_CAP`` per chunk, up to ``LME2_A11Y_MAX_CHUNKS``) so 25KB+
-    ServiceNow/WebArena pages never silently drop controls, form fields,
-    table rows, modals, or tail alerts; resolves opaque browser action bids
-    against the raw tree before stripping bid tags.
-    """
-    from memplex.processing.trajectory_extractor import (
-        distill_observation_chunks,
-        enrich_action_with_bids,
-    )
-
-    env = traj.get("environment", "")
-    outcome = traj.get("outcome", "")
-    header = (
-        f"[trajectory {traj['id']} env={env}] "
-        f"Goal: {traj.get('goal', '')} Outcome: {outcome}"
-    )
-    texts = [header]
-    a11y_cap = int(os.environ.get("LME2_A11Y_CAP", "6000"))
-    a11y_max_chunks = max(1, int(os.environ.get("LME2_A11Y_MAX_CHUNKS", "6")))
-    states = traj.get("states", [])
-    prev_a11y = ""
-    for idx, state in enumerate(states):
-        url = state.get("url", "")
-        raw_a11y = state.get("accessibility_tree") or ""
-        action = enrich_action_with_bids(
-            state.get("action") or "",
-            prev_a11y or raw_a11y,
-            fallback_obs=raw_a11y if prev_a11y else "",
-        )
-        prev_a11y = raw_a11y
-        thought = state.get("thought") or ""
-        a11y_chunks = distill_observation_chunks(
-            raw_a11y, chunk_chars=a11y_cap, max_chunks=a11y_max_chunks
-        )
-        shot = state.get("screenshot") or ""
-        env_prefix = f"[trajectory {traj['id']} env={env}]"
-        if outcome and idx == len(states) - 1:
-            env_prefix += f" Outcome: {outcome}"
-        shot_part = f" screenshot={shot}" if shot else ""
-        for chunk_idx, a11y in enumerate(a11y_chunks):
-            if chunk_idx == 0:
-                texts.append(
-                    f"{env_prefix}\n[{traj['id']} @ {url}]{shot_part} "
-                    f"action={action} thought={thought} obs={a11y}"
-                )
-            else:
-                texts.append(
-                    f"{env_prefix}\n[{traj['id']} @ {url}]{shot_part} "
-                    f"action={action} obs={a11y}"
-                )
-    return texts
 
 
 class QuotaExhaustedError(RuntimeError):
@@ -218,246 +166,179 @@ def _normalize(text: str) -> list[str]:
     return [t for t in lowered.split() if t]
 
 
-_JUDGE_PROMPT = (
-    "You are grading a question about a deployed software environment. "
-    "Given the question, the reference answer, and the model's answer, "
-    "reply with exactly YES or NO: does the model's answer match the "
-    "reference's substance (equivalent statements count; the model may "
-    "add detail but must not contradict or miss the key point)?\n\n"
-    "Question: {question}\n\nReference: {gold}\n\nModel answer: "
-    "{answer}\n\nReply YES or NO only:"
-)
 
-
-def llm_judge(question: dict, gold: str, answer: str) -> bool:
+def llm_judge(question: dict, gold: str, answer: str) -> bool | None:
     """glm-5.3 judge for llm_abstention/llm_gotchas checker specs."""
+    prompt = grading_prompt(question, gold, answer)
+    if prompt is None:
+        return None
     try:
         verdict = _PROXY.complete(
-            _JUDGE_PROMPT.format(
-                question=question["question"][:600],
-                gold=gold[:400],
-                answer=answer[:600],
-            ),
+            prompt,
             max_tokens=256,
             thinking="disabled",
         )
     except QuotaExhaustedError:
         raise
-    except Exception as exc:  # noqa: BLE001 - judge failure scores wrong, never crashes the run
+    except Exception as exc:  # noqa: BLE001 - an interrupted judge must remain resumable
         print(f"judge failed for {question['id']}: {exc}", flush=True)
-        return False
-    return verdict.strip().upper().startswith("YES")
+        return None
+    return {"YES": True, "NO": False}.get(verdict.strip().upper().rstrip("."))
 
 
-def score_answer(question: dict, answer: str) -> bool:
-    spec = question["eval_function"].split("|")[0]
+def score_answer(question: dict, answer: str) -> bool | None:
+    if not answer.strip():
+        return None
+    spec = question["eval_function"]
     gold = str(question.get("answer", "")).strip()
-    ans = answer.strip()
-    if spec == "mc_choice_match":
-        gold_norm = gold.strip().lower()
-        if gold_norm in {"true", "false"}:
-            answer_norm = ans.strip().lower()
-            verdict = "true" if re.search(r"true", answer_norm) else (
-                "false" if re.search(r"false", answer_norm) else ""
-            )
-            return verdict == gold_norm
-        m = re.search(r"\b([A-Z])\b", ans.upper())
-        return bool(m) and m.group(1) == gold.strip().upper()
     if spec.startswith("llm_"):
-        return llm_judge(question, gold, ans)
-    # norm_phrase_set_match[_ordered]: gold phrases separated by ; or ,
-    separators = ";," if "," in (question["eval_function"]) else ";"
-    phrases = [p for p in re.split(f"[{separators}]", gold) if p.strip()]
-    if not phrases:
-        return bool(ans)
-    if spec.endswith("_ordered"):
-        pos = [ans.lower().find(p.lower()) for p in phrases]
-        found = [i for i, p in zip(pos, phrases) if p.lower() in ans.lower()]
-        return len(found) == len(phrases) and (
-            pos == sorted(pos) if all(p >= 0 for p in pos) else False
+        return llm_judge(question, gold, answer.strip())
+    return deterministic_score(spec, answer, gold)
+
+
+@contextlib.contextmanager
+def _session(root: pathlib.Path):
+    config = load_config()
+    config.storage.backend = "lite"
+    config.storage.path = str(root / "s.sqlite3")
+    config.llm.query_enhancement = False
+    svc = MemplexService(config=config)
+    svc.start()
+    try:
+        yield svc
+    finally:
+        svc.stop()
+
+
+def _seed(svc, trajectories: dict, ids: list[str]) -> None:
+    from benchmarks.longmemeval import _clear_store
+
+    if any(key not in trajectories for key in ids):
+        raise ValueError("incomplete trajectory corpus")
+    _clear_store(svc)
+    with svc.store.deferred_commit():
+        for tid in ids:
+            for text in trajectory_to_texts(trajectories[tid]):
+                write_trajectory_text(svc, text)
+
+
+def _answer(svc, proxy: GlmProxy, question: dict) -> dict:
+    from memplex.query_pipeline import QueryPipeline
+
+    start = time.perf_counter()
+    retrieved = svc.query(
+        question["question"], top_k=TOP_K, max_tokens=0, orchestrated=True, explain=False,
+    )
+    latency = time.perf_counter() - start
+    context = "\n".join(
+        f"- {QueryPipeline.excerpt_summary_for_query(r.summary, question['question'], max_chars=1500)}"
+        for r in retrieved.results[:TOP_K]
+    )
+    answer = proxy.complete_answer(
+        paired_prompt(question, context, retrieved=0, question_image=False),
+    ).strip()
+    correct = score_answer(question, answer) if answer else None
+    if correct is None:
+        raise RuntimeError(f"unscored prediction for {question['id']}. Resume after checking the reader and judge.")
+    return {
+        "id": question["id"], "domain": question["domain"], "question_type": question["question_type"],
+        "latency_s": round(latency, 3), "correct": correct, "answer": answer,
+    }
+
+
+def _run_scopes(args, questions: list[dict], haystack: dict, out: pathlib.Path, root: pathlib.Path) -> int:
+    strict = args.tier == "medium" and not args.union_haystack
+    mode = "medium-per-question" if strict else ("medium-union" if args.union_haystack else "small-shared")
+    scopes = retrieval_corpora(questions, haystack, union=args.union_haystack)
+    if not strict and any(scope != scopes[questions[0]["id"]] for scope in scopes.values()):
+        raise ValueError("shared retrieval requires identical haystacks")
+    ids = {q["id"] for q in questions}
+    records_path = out / "records.jsonl"
+    t_start = time.time()
+    with _session(root) as svc:
+        protocol = experiment(
+            mode=mode, questions=questions, corpus=DATA_ROOT / "trajectories.jsonl", haystack=haystack,
+            top_k=TOP_K, max_images=0, orchestrated=True, answerer="glm-5.3", judge="glm-5.3",
+            embedding=embedding_identity(svc._embedding_service),
         )
-    hits = sum(1 for p in phrases if p.lower() in ans.lower())
-    return hits >= max(1, int(0.6 * len(phrases)))
+        done = read_records(records_path, protocol, ids)
+        todo = [q for q in questions if q["id"] not in done]
+        if todo:
+            global _PROXY
+            proxy = GlmProxy()
+            _PROXY = proxy
+            marker = root / "seed.txt"
+            reuse = (
+                not strict and marker.is_file() and marker.read_text().strip() == protocol["id"]
+                and bool(svc.store._functions or svc.store._facts)
+            )
+            trajectories = {} if reuse else load_trajectories({tid for q in todo for tid in scopes[q["id"]]})
+            if not strict and not reuse:
+                marker.unlink(missing_ok=True)
+                _seed(svc, trajectories, scopes[todo[0]["id"]])
+                marker.write_text(protocol["id"] + "\n")
+            for i, question in enumerate(todo):
+                try:
+                    if strict and i:
+                        # Never share history, working memory or feedback across
+                        # distinct medium haystacks, including after a resume.
+                        with tempfile.TemporaryDirectory(prefix="lme2-question-") as tmp, _session(pathlib.Path(tmp)) as isolated:
+                            if embedding_identity(isolated._embedding_service) != protocol["embedding"]:
+                                raise ValueError("embedding backend changed during the benchmark")
+                            _seed(isolated, trajectories, scopes[question["id"]])
+                            row = _answer(isolated, proxy, question)
+                    else:
+                        if strict:
+                            _seed(svc, trajectories, scopes[question["id"]])
+                        row = _answer(svc, proxy, question)
+                except QuotaExhaustedError:
+                    print(f"{question['id']}: quota exhausted. Resume with the same options.", flush=True)
+                    return 2
+                row["protocol_id"] = protocol["id"]
+                with records_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                print(f"{i+1}/{len(todo)} {question['id']} correct={row['correct']}", flush=True)
+
+    all_rows = list(read_records(records_path, protocol, ids).values())
+    lat = sorted(r["latency_s"] for r in all_rows)
+    summary = {
+        "benchmark": f"longmemeval_v2_{args.tier}", "protocol": protocol, "domain": args.domain,
+        "n": len(all_rows), "accuracy": round(sum(r["correct"] for r in all_rows) / len(all_rows), 4),
+        "latency_p50_s": lat[(len(lat)-1)//2], "latency_p95_s": lat[(95*len(lat)-1)//100],
+        "wall_s": round(time.time() - t_start, 1),
+    }
+    print(json.dumps(summary, indent=1))
+    (out / "summary.json").write_text(json.dumps(summary, indent=1))
+    return 0
 
 
 def main() -> int:
     _apply_runtime_env_defaults()
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=20)
-    parser.add_argument("--domain", default="web")
+    parser.add_argument("--domain", choices=["web", "enterprise"], default="web")
+    parser.add_argument("--tier", choices=["small", "medium"], default="small")
     parser.add_argument(
-        "--tier",
-        default="small",
-        choices=["small", "medium"],
-        help="haystack tier; medium gives each question a distinct "
-        "500-trajectory subset (official protocol: fresh per-question "
-        "memory). This runner seeds the domain UNION once - a superset "
-        "of any single question's haystack, so retrieval faces more "
-        "distractors and accuracy is a lower bound for the protocol.",
+        "--union-haystack", action="store_true",
+        help="Explore medium retrieval with a shared superset. This changes the benchmark protocol.",
     )
     parser.add_argument("--out", default="benchmarks/results/lme2-smoke")
-    parser.add_argument(
-        "--store-dir",
-        default=None,
-        help="persistent store directory (default: fresh mkdtemp); a long "
-        "run resumes with its corpus already seeded and backfilled",
-    )
+    parser.add_argument("--store-dir", help="Reusable directory for shared haystacks. Isolated runs use scratch stores.")
     args = parser.parse_args()
-
-    questions = load_questions(args.domain)[: args.limit]
+    if args.union_haystack and args.tier != "medium":
+        parser.error("--union-haystack only applies to medium")
+    if args.limit < 1:
+        parser.error("--limit must be positive")
+    questions = load_questions(args.domain)[:args.limit]
     haystack = load_haystack(args.tier)
-    print(f"questions: {len(questions)} (domain={args.domain})", flush=True)
-
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    records_path = out / "records.jsonl"
-    done: set[str] = set()
-    done_domains: set[str] = set()
-    if records_path.exists():
-        for line in records_path.read_text().splitlines():
-            if line.strip():
-                row = json.loads(line)
-                done.add(row["id"])
-                done_domains.add(row.get("domain", ""))
-        print(f"resume: {len(done)} questions already recorded", flush=True)
-    questions = [q for q in questions if q["id"] not in done]
-
-    resumed = bool(done)
-    global _PROXY
-    proxy = GlmProxy()
-    _PROXY = proxy
-    config = load_config()
-    config.storage.backend = "lite"
-    if args.store_dir:
-        store_root = pathlib.Path(args.store_dir)
-        store_root.mkdir(parents=True, exist_ok=True)
-    else:
-        store_root = pathlib.Path(tempfile.mkdtemp(prefix="lme2-"))
-    config.storage.path = str(store_root / "s.sqlite3")
-    config.llm.query_enhancement = False
-    svc = MemplexService(config=config)
-    svc.start()
-
-    results = []
-    t_start = time.time()
-    current_domain = None
-    for qi, question in enumerate(questions):
-        traj_ids = haystack[question["id"]]
-        # Within a domain all questions share the 100-trajectory
-        # haystack (V2 small tier property from SCHEMA.md), so seed
-        # only on domain change.
-        if question["domain"] != current_domain:
-            current_domain = question["domain"]
-            store_has_corpus = bool(svc.store._functions or svc.store._facts)
-            if resumed and args.store_dir and store_has_corpus and (
-                question["domain"] in done_domains
-            ):
-                # Persistent-store resume: the corpus is already seeded
-                # and vector-backfilled; re-seeding would discard it.
-                print(
-                    f"resume: reusing seeded corpus for domain {current_domain}",
-                    flush=True,
-                )
-                continue
-            from benchmarks.longmemeval import _clear_store
-
-            _clear_store(svc)
-            trajs = load_trajectories()
-            if args.tier == "medium":
-                union_ids: set[str] = set()
-                for q in questions:
-                    union_ids.update(haystack.get(q["id"], []))
-                traj_ids = sorted(union_ids)
-            needed = [trajs[tid] for tid in traj_ids if tid in trajs]
-            with svc.store.deferred_commit():
-                for traj in needed:
-                    for text in trajectory_to_texts(traj):
-                        svc.write_text(text, source_type="text")
-            print(f"seeded {len(needed)} trajectories for domain {question['domain']}", flush=True)
-
-        from memplex.query_pipeline import QueryPipeline
-
-        t0 = time.time()
-        retrieved = svc.query(
-            question["question"],
-            top_k=TOP_K,
-            max_tokens=0,
-            orchestrated=True,
-            explain=False,
-        )
-        latency = time.time() - t0
-        context = "\n".join(
-            f"- {QueryPipeline.excerpt_summary_for_query(r.summary, question['question'], max_chars=1500)}"
-            for r in retrieved.results[:TOP_K]
-        )
-
-        try:
-            answer = proxy.complete_answer(
-                "Answer using ONLY the memory excerpts below. If they do "
-                "not contain the answer, say what is missing concisely.\n\n"
-                f"Excerpts:\n{context[:20000]}\n\nQuestion: {question['question']}\n\nAnswer concisely:",
-            ).strip()
-        except QuotaExhaustedError:
-            print(
-                f"{question['id']}: bigmodel quota exhausted (1310) - aborting "
-                "for resume; empty answers would be silently scored wrong",
-                flush=True,
-            )
-            svc.stop()
-            return 2
-        except Exception as exc:  # noqa: BLE001
-            print(f"{question['id']}: generation failed {exc}", flush=True)
-            answer = ""
-        try:
-            correct = score_answer(question, answer) if answer else False
-        except QuotaExhaustedError:
-            print(
-                f"{question['id']}: bigmodel quota exhausted (1310) in judge - "
-                "aborting for resume",
-                flush=True,
-            )
-            svc.stop()
-            return 2
-        row = {
-            "id": question["id"],
-            "domain": question["domain"],
-            "question_type": question["question_type"],
-            "latency_s": round(latency, 3),
-            "correct": correct,
-            "answer": answer[:200],
-        }
-        results.append(row)
-        with open(records_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-        print(
-            f"{qi + 1}/{len(questions)} {question['id']} type={question['question_type']} "
-            f"correct={correct} latency={latency:.2f}s",
-            flush=True,
-        )
-    svc.stop()
-
-    # Aggregate over ALL records (resume included), not just this session.
-    all_rows = [
-        json.loads(line)
-        for line in records_path.read_text().splitlines()
-        if line.strip()
-    ]
-    acc = sum(bool(r["correct"]) for r in all_rows) / max(len(all_rows), 1)
-    lat = sorted(r["latency_s"] for r in all_rows)
-    p50 = lat[len(lat) // 2] if lat else 0
-    p95 = lat[int(len(lat) * 0.95)] if lat else 0
-    summary = {
-        "benchmark": f"longmemeval_v2_{args.tier}",
-        "domain": args.domain,
-        "n": len(all_rows),
-        "accuracy": round(acc, 4),
-        "latency_p50_s": round(p50, 3),
-        "latency_p95_s": round(p95, 3),
-        "wall_s": round(time.time() - t_start, 1),
-    }
-    print(json.dumps(summary, indent=1))
-    (out / "summary.json").write_text(json.dumps(summary, indent=1))
-    return 0
+    if args.store_dir and (args.tier == "small" or args.union_haystack):
+        root = pathlib.Path(args.store_dir) / f"text-{args.tier}-{args.domain}"
+        root.mkdir(parents=True, exist_ok=True)
+        return _run_scopes(args, questions, haystack, out, root)
+    with tempfile.TemporaryDirectory(prefix="lme2-") as tmp:
+        return _run_scopes(args, questions, haystack, out, pathlib.Path(tmp))
 
 
 if __name__ == "__main__":

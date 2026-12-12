@@ -18,7 +18,7 @@ import concurrent.futures
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from datetime import UTC, datetime, timezone
@@ -37,11 +37,19 @@ from memplex.processing.trajectory_extractor import (
 )
 from memplex.query_explainer import build_query_explanation
 from memplex.retrieval.bm25 import _filter_query_terms, _tokenize_search_text
+from memplex.retrieval.current_state import (
+    CurrentEvidence,
+    choose_current,
+    current_slot,
+    historical_state_query,
+)
 from memplex.retrieval.multi_path import MultiPathRetriever, paragraph_matches_namespace
 from memplex.retrieval.reranker import Reranker
 from memplex.retrieval.session_evidence import (
+    asks_about_user,
     collection_subject,
     conversation_subject,
+    fit_session_reports,
     session_coverage,
     verified_report_date,
 )
@@ -197,7 +205,13 @@ class QueryPipeline:
                 query_vector = self._compute_hyde_vector(text)
             query_vector = query_vector or self._embedding_service.embed_query(text)
         if trace is not None:
-            trace["embedding"]["query_vector_available"] = query_vector is not None
+            unusable = (
+                query_vector is not None and getattr(self._embedding_service, "is_dense", False)
+                and not any(query_vector)
+            )
+            trace["embedding"]["query_vector_available"] = query_vector is not None and not unusable
+            if unusable:
+                trace["embedding"]["fallback_reason"] = "zero_dense_query"
 
         # Candidate budget is decoupled from the caller-facing ``top_k``:
         # ``retrieval.retrieval_budget_multiplier`` widens the merge/rerank
@@ -275,8 +289,17 @@ class QueryPipeline:
                 adaptive_expander=adaptive_expander,
                 trace=trace,
             )
-        results = self._rerank_results(store, text, results, top_k, query_vector, context, trace)
+        decision = self._current_evidence(
+            text, retriever, context, namespace_filter, owner, candidate_budget, trace,
+        )
+        if decision is not None:
+            results = decision.prioritize([decision.head, *results])
+        results = self._rerank_results(
+            store, text, results, top_k, query_vector, context, trace, current=decision,
+        )
         results = self._select_session_evidence(subject, results, session_hits, eligible, context)
+        if decision is not None:
+            results = decision.prioritize(results)
         results = _diversify_trajectory_procedures(results)
         results = results[:top_k]
         self._attach_visual_refs(store, results)
@@ -296,7 +319,8 @@ class QueryPipeline:
 
         latency = int((datetime.now(UTC) - start).total_seconds() * 1000)
         results, used, truncated = self._apply_token_budget(
-            results, max_tokens, trace, query=text
+            results, max_tokens, trace, query=text,
+            session_ids={hit.func_id for hit in session_hits} if counting else None,
         )
         self._annotate_final_trace(trace, results)
 
@@ -414,11 +438,6 @@ class QueryPipeline:
             origin=str(getattr(node, "origin_session", "") or ""),
         )
 
-    _HISTORICAL_STATE_QUERY_RE = re.compile(
-        r"\b(?:before|previously|previous|used\s+to|earlier|former|prior|originally)\b",
-        re.IGNORECASE,
-    )
-
     @staticmethod
     def _is_live_slot_node(node: Any) -> bool:
         ns = getattr(node, "namespace", None)
@@ -428,10 +447,18 @@ class QueryPipeline:
             return False
         return not (isinstance(node, Fact) and not is_valid_at(node))
 
-    def _collect_slot_hits(
-        self, slots: set[str], existing_ids: set[str]
-    ) -> list[SearchResult]:
-        slot_hits: list[SearchResult] = []
+    def _slot_candidates(self, slots: set[str], limit: int) -> Iterator[Any]:
+        """Prefer scoped matching rows, retaining discovery of untagged legacy data."""
+        lookup = getattr(self._store, "list_state_slot_nodes", None)
+        if callable(lookup):
+            try:
+                matches = list(lookup(slots, limit=limit))
+            except Exception as exc:  # noqa: BLE001 - older stores retain the bounded discovery path
+                logger.debug("state-slot lookup failed: %s", exc)
+            else:
+                if matches:
+                    yield from matches
+                    return
         for lister_name in ("list_functions", "list_facts", "list_preferences"):
             lister = getattr(self._store, lister_name, None)
             if not callable(lister):
@@ -447,27 +474,29 @@ class QueryPipeline:
             except Exception as exc:  # noqa: BLE001 - best-effort slot fallback
                 logger.debug("state-slot fallback %s failed: %s", lister_name, exc)
                 continue
-            for node in nodes:
-                nid = str(getattr(node, "id", "") or "")
-                if not nid or nid in existing_ids or not self._is_live_slot_node(node):
-                    continue
-                ns = getattr(node, "namespace", None)
-                node_slot = ns.get("state_slot") if isinstance(ns, dict) else None
-                if not node_slot:
-                    sr_preview = self._node_to_slot_search_result(node)
-                    if sr_preview is not None:
-                        node_slot = extract_canonical_state_slot(sr_preview.summary)
-                if node_slot not in slots:
-                    continue
-                sr = self._node_to_slot_search_result(node)
-                if sr is not None:
-                    slot_hits.append(sr)
-                    existing_ids.add(nid)
+            yield from nodes
+
+    def _collect_slot_hits(
+        self, slots: set[str], existing_ids: set[str], limit: int = 64,
+    ) -> list[SearchResult]:
+        slot_hits: list[SearchResult] = []
+        for node in self._slot_candidates(slots, limit):
+            nid = str(getattr(node, "id", "") or "")
+            if not nid or nid in existing_ids or not self._is_live_slot_node(node):
+                continue
+            ns = getattr(node, "namespace", None)
+            node_slot = ns.get("state_slot") if isinstance(ns, dict) else None
+            if node_slot and node_slot not in slots:
+                continue
+            sr = self._node_to_slot_search_result(node)
+            if sr is not None and (node_slot or extract_canonical_state_slot(sr.summary)) in slots:
+                slot_hits.append(sr)
+                existing_ids.add(nid)
         slot_hits.sort(
             key=lambda r: str(r.updated_at or r.created_at or ""),
             reverse=True,
         )
-        return slot_hits
+        return slot_hits[:limit]
 
     def _maybe_state_slot_recall(
         self,
@@ -483,14 +512,14 @@ class QueryPipeline:
         trace: dict[str, Any] | None,
     ) -> list[SearchResult]:
         """Recover live canonical-slot nodes on zero/low-overlap state queries."""
-        if candidate_budget <= 0 or self._HISTORICAL_STATE_QUERY_RE.search(text):
-            return results
-        if results and self._first_pass_confidence(text, results, query_vector) >= 0.25:
+        if candidate_budget <= 0 or historical_state_query(text):
             return results
         slots = set(query_state_slots(text))
         if not slots:
             return results
-        slot_hits = self._collect_slot_hits(slots, {r.func_id for r in results})
+        if results and not asks_about_user(text) and self._first_pass_confidence(text, results, query_vector) >= 0.25:
+            return results
+        slot_hits = self._collect_slot_hits(slots, {r.func_id for r in results}, min(candidate_budget, 64))
         if not slot_hits:
             return results
         authorized = self._apply_post_merge_filters(
@@ -507,6 +536,44 @@ class QueryPipeline:
                 }
             )
         return results + authorized
+
+    def _current_evidence(
+        self, text: str, retriever: MultiPathRetriever, context: AuthorizationContext,
+        namespace_filter: dict[str, str | None] | list[dict[str, str | None]] | None,
+        owner: str | None, budget: int, trace: dict[str, Any] | None,
+    ) -> CurrentEvidence | None:
+        """A high-confidence lexical match can itself be the obsolete value."""
+        slot = current_slot(text)
+        lookup = getattr(self._store, "list_state_slot_nodes", None)
+        if not slot or budget <= 0 or not callable(lookup):
+            return None
+        try:
+            nodes = lookup({slot}, limit=min(64, max(2, budget)), personal=context)
+        except Exception:
+            logger.warning("Current state unavailable, keeping the original ranking", exc_info=True)
+            return None
+        # Only the caller's own first-hand evidence can revise personal state.
+        # Shared team results remain searchable but cannot replace that state.
+        eligible = {
+            node.id: node for node in nodes
+            if node.owner_subject_id == context.principal.subject_id
+            and node.tenant_id == context.principal.tenant_id and node.workspace_id == context.workspace_id
+            and node.trust_tier >= 3 and (node.provenance or {}).get("author_role") != "assistant"
+            and self._is_live_slot_node(node) and source_is_current(node)
+            and not self._injection_risks.contains(node.id)
+        }
+        hits = [hit for node in eligible.values() if (hit := self._node_to_slot_search_result(node)) is not None]
+        authorized = self._apply_post_merge_filters(retriever, hits, context, namespace_filter, owner, None)
+        safe = drop_injection_suspected(
+            authorized, self._auth.typed_lookup_for(context), risk_registry=self._injection_risks,
+        )
+        choice = choose_current(slot, [(eligible[h.func_id], h) for h in safe])
+        if trace is not None and choice:
+            trace["stages"].append({
+                "stage": "current_state", "slot": slot, "candidates": len(safe),
+                "older_references": len(choice.older),
+            })
+        return choice
 
     def _apply_post_merge_filters(
         self,
@@ -564,6 +631,8 @@ class QueryPipeline:
         query_vector: Vector | None,
         context: AuthorizationContext,
         trace: dict[str, Any] | None,
+        *,
+        current: CurrentEvidence | None = None,
     ) -> list[SearchResult]:
         if self._reranker is not None:
             before_rerank = len(results)
@@ -577,7 +646,13 @@ class QueryPipeline:
                     recency_halflife_days=self._config.reranker.recency_halflife_days,
                 )
             )
-            results = reranker.rerank(text, results, top_k * 2, query_vector)
+            # A personal update may share no words with the question. Keep
+            # its place in the shortlist only if it survived reranking.
+            shortlist = top_k * 2
+            limit = max(shortlist, len(results)) if current else shortlist
+            results = reranker.rerank(text, results, limit, query_vector)
+            if current is not None:
+                results = current.prioritize(results)[:shortlist]
             if trace is not None:
                 trace["stages"].append(
                     {
@@ -642,19 +717,21 @@ class QueryPipeline:
         ]
 
     def _eligible_session_row(self, row: dict, *, context: AuthorizationContext, namespace_filter: Any) -> bool:
-        node = _RawParagraphView(row)
         raw_text = str(row.get("raw_text") or "")
         provenance = row.get("provenance")
-        is_traj = (
+        # Procedure observations never compete as personal dialogue. Reject
+        # these before building or scanning a view of a multi-kilobyte page.
+        if (
             bool(row.get("is_trajectory"))
             or (isinstance(provenance, dict) and provenance.get("source_kind") == "trajectory")
             or is_trajectory_text(raw_text)
             or is_trajectory_continuation_chunk(raw_text)
-        )
+        ):
+            return False
+        node = _RawParagraphView(row)
         if (not self._auth.is_node_visible(node, context) or self._injection_risks.contains(node.id)
                 or not source_is_current(node) or row.get("premise_superseded")
-                or row.get("consolidated_into") or node.trust_tier < 3
-                or is_traj):
+                or row.get("consolidated_into") or node.trust_tier < 3):
             return False
         filters = [namespace_filter] if isinstance(namespace_filter, dict) else namespace_filter
         return not filters or paragraph_matches_namespace(row, filters)
@@ -1212,6 +1289,7 @@ class QueryPipeline:
         trace: dict[str, Any] | None,
         *,
         query: str = "",
+        session_ids: set[str] | None = None,
     ) -> tuple[list[SearchResult], int, bool]:
         """Greedy token-budget truncation by relevance order.
 
@@ -1224,6 +1302,8 @@ class QueryPipeline:
         truncated = False
         used = 0
         if max_tokens > 0:
+            if session_ids:
+                results, truncated = fit_session_reports(results, session_ids, query, max_tokens)
             kept: list[SearchResult] = []
             for r in results:
                 summary_est = len(r.summary) // 4 + 1

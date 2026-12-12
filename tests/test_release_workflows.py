@@ -486,6 +486,7 @@ def test_ci_type_postgres_and_supply_chain_gates_cover_real_release_boundaries()
         "memplex/processing/merger/conflict_resolver.py",
         "memplex/retrieval/__init__.py",
         "memplex/retrieval/bm25.py",
+        "memplex/retrieval/current_state.py",
         "memplex/retrieval/onnx_bootstrap.py",
         "memplex/retrieval/session_evidence.py",
         "memplex/retrieval/trust_policy.py",
@@ -524,6 +525,7 @@ def test_ci_type_postgres_and_supply_chain_gates_cover_real_release_boundaries()
         "memplex/peer_mesh_transport.py",
         "memplex/premise_resolution.py",
         "memplex/storage/lite/single_writer.py",
+        "memplex/storage/lite/vector_snapshot.py",
     ]
 
     workflow = _workflow(CI)
@@ -635,3 +637,20 @@ def test_context_assembler_is_a_typed_adapter_free_leaf() -> None:
     context = next(item for item in contracts if item["source_modules"] == ["memplex.context"])
     assert context["forbidden_modules"] == ["memplex.service", "memplex.storage", "memplex.adapters"]
     assert "memplex/context.py" in metadata["tool"]["mypy"]["files"]
+
+
+def test_vector_install_avoids_unpatched_chroma_chain_and_ci_audits_without_waivers():
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    dependencies = {package["name"] for package in lock["package"]}
+    assert {"chromadb", "orjson"}.isdisjoint(dependencies)
+    steps = json_steps(_workflow(CI)["jobs"]["security"])
+    assert "--extra vector" in steps and "--extra all" in steps
+    assert "--ignore-vuln" not in steps
+
+
+def test_security_audit_consumes_all_locked_hashes_without_resolving_a_second_environment():
+    steps = json_steps(_workflow(CI)["jobs"]["security"])
+    assert "--strict" in steps
+    assert "--require-hashes" in steps
+    assert "--disable-pip" in steps
+    assert "--no-hashes" not in steps

@@ -186,3 +186,85 @@ def test_drain_timeout_semantics():
     finally:
         release.set()
         q.close(drain=True)
+
+
+def test_unused_writer_releases_thread_and_last_job_closure():
+    """An idle writer must not root the last mutation, its owner or itself."""
+    import gc
+    import weakref
+
+    def start_writer():
+        writer = SingleWriterQueue()
+        thread = writer.submit(lambda owner=writer: (threading.current_thread(), owner.depth)[0])
+        return weakref.ref(writer), thread
+
+    ref, thread = start_writer()
+    gc.collect()
+    thread.join(timeout=2)
+    assert ref() is None
+    assert not thread.is_alive()
+
+
+def test_close_before_first_job_drains_and_never_accepts_work():
+    writer = SingleWriterQueue()
+    writer.close()
+    assert writer.drain(timeout=0)
+    with pytest.raises(RuntimeError, match="closed"):
+        writer.submit(lambda: None)
+
+
+def test_simultaneous_first_writes_share_a_single_worker(monkeypatch):
+    """Exercise the first-use race across two different decorated methods."""
+    import contextlib
+    from concurrent.futures import ThreadPoolExecutor
+
+    from memplex.storage.lite import single_writer
+    from memplex.storage.lite.store import _with_writer_lock
+
+    started = threading.Event()
+    release = threading.Event()
+    second_entered = threading.Event()
+    queues = []
+
+    def create_queue():
+        writer = SingleWriterQueue()
+        queues.append(writer)
+        started.set()
+        release.wait(3)
+        return writer
+
+    class Durability:
+        writer_lock = staticmethod(contextlib.nullcontext)
+
+    class Owner:
+        _durability = Durability()
+
+        @_with_writer_lock
+        def first(self):
+            return threading.current_thread()
+
+        @_with_writer_lock
+        def second(self):
+            return threading.current_thread()
+
+    monkeypatch.setenv("MEMPLEX_LITE_SINGLE_WRITER", "1")
+    monkeypatch.setattr(single_writer, "SingleWriterQueue", create_queue)
+    owner = Owner()
+
+    def other():
+        second_entered.set()
+        return owner.second()
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(owner.first)
+            assert started.wait(2)
+            second = pool.submit(other)
+            assert second_entered.wait(2)
+            release.set()
+            assert first.result(timeout=5) is second.result(timeout=5)
+            assert len(queues) == 1
+    finally:
+        release.set()
+        for writer in queues:
+            writer.close()

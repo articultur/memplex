@@ -1664,7 +1664,11 @@ class MemplexService:
             and not self._is_local_development_context(context) and bool(context.agent_id and context.session_id)
             and has_dialogue_texts((source.content or "",))
         )
-        if capture and not factual_capture:
+        # A separate assistant assertion must never upsert the user's row,
+        # even if both speakers used the exact same words. Retain the
+        # original user keys so pre-upgrade assertions stay correctable.
+        separate_evidence = factual_capture or (capture and source.author_role == "assistant")
+        if capture and not separate_evidence:
             source = replace(source, type=capture_source_hint(context))
 
         # 1. CoreEngine: full extraction pipeline.  PostgreSQL graph-edge
@@ -1672,7 +1676,7 @@ class MemplexService:
         # facade as persistence instead of consulting the shared base store.
         engine = self._engine if store is self.store else CoreEngine(store=store)
         extracted = engine.extract(source)
-        if factual_capture:
+        if separate_evidence:
             from memplex.factual_capture import scope_evidence
 
             source = scope_evidence(extracted, source, context, visibility=visibility)
@@ -1681,10 +1685,16 @@ class MemplexService:
         # Identity must be bound before any typed-node store write, graph
         # merge, or background work observes an extracted memory.
         self._bind_extracted_identity(extracted, context, visibility=visibility)
-        if factual_capture:
+        if factual_capture or source.reference_datetime is not None or source.author_role:
             for node in [*extracted.functions, *extracted.facts, *extracted.preferences]:
-                node.provenance["author_role"] = source.author_role or "unknown"
-                node.provenance["capture_input"] = "factual_capture_v1"
+                # Identity binding replaces provenance. Preserve explicit
+                # source time separately from ingestion time for backfills.
+                if source.reference_datetime is not None:
+                    node.provenance["reference_datetime"] = source.reference_datetime.isoformat()
+                if source.author_role or factual_capture:
+                    node.provenance["author_role"] = source.author_role or "unknown"
+                if factual_capture:
+                    node.provenance["capture_input"] = "factual_capture_v1"
         if capture or factual_capture:
             scope_captured_data(extracted)
 
@@ -3245,8 +3255,8 @@ class MemplexService:
             # worker stopped. The queue itself stays restartable: the CLI
             # command pattern reuses one service across stop() cycles
             # (make service -> command -> stop -> next command), so a
-            # hard close here would break the next mutation. The writer
-            # thread is a daemon; process exit reclaims it. Scoped
+            # hard queue close here would break the next mutation. SQLite
+            # handles can be released and opened again on demand. Scoped
             # facades (HTTP ACL wrappers) may reject the attribute probe
             # entirely - they own no queue, nothing to drain.
             try:
@@ -3254,8 +3264,11 @@ class MemplexService:
                 _single_writer = getattr(_durability, "_single_writer", None)
                 if _single_writer is not None:
                     _single_writer.drain()
+                close_writers = getattr(self.store, "close_sqlite_writers", None)
+                if callable(close_writers):
+                    close_writers()
             except Exception as exc:  # noqa: BLE001 - probe-only, no queue to drain
-                logger.debug("single-writer drain probe skipped: %s", exc)
+                logger.debug("Lite writer cleanup skipped: %s", exc)
         except BaseException as exc:  # noqa: BLE001 - shutdown/cleanup semantics; primary error stays authoritative
             primary_error = exc
         try:

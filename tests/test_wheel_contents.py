@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # package-data key -> source directory whose data files must reach the wheel.
 PACKAGED_DATA = {
+    "memplex.core.dictionaries": ROOT / "memplex" / "core" / "dictionaries",
     "memplex.storage.migrations": ROOT / "memplex" / "storage" / "migrations",
     "memplex.operations_assets": ROOT / "memplex" / "operations_assets",
 }
@@ -54,7 +55,7 @@ def test_package_data_patterns_cover_every_shipped_asset() -> None:
 
 
 def test_built_wheel_contains_migrations_and_operations_assets(tmp_path: Path) -> None:
-    """The wheel must carry every migration SQL and the operations console assets."""
+    """The wheel must include the term dictionary, migrations and operations assets."""
     wheel = _build_wheel(tmp_path)
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
@@ -64,6 +65,7 @@ def test_built_wheel_contains_migrations_and_operations_assets(tmp_path: Path) -
         for package, directory in PACKAGED_DATA.items()
         for name in _data_files(package, directory)
     }
+    assert "memplex/core/dictionaries/base_terms.yaml" in expected
     assert "memplex/storage/migrations/0006_background_tasks.sql" in expected
     assert "memplex/operations_assets/admin.html" in expected
     assert expected <= names

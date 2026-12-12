@@ -70,6 +70,62 @@ def _install_fake_onnx_runtime(monkeypatch):
     return captured
 
 
+def test_onnx_thread_budget_is_explicit_and_reported(monkeypatch, tmp_path):
+    from memplex.retrieval import onnx_bootstrap as bootstrap
+
+    def budget():
+        return bootstrap.inspect_embedding_runtime(cache_dir=tmp_path)["local_onnx_threads"]
+
+    monkeypatch.delenv("MEMPLEX_LOCAL_ONNX_THREADS", raising=False)
+    monkeypatch.setattr(bootstrap.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(bootstrap.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(os, "cpu_count", lambda: 18)
+    assert budget() == 8
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    assert budget() == 0
+    monkeypatch.setattr(os, "cpu_count", lambda: 18)
+    monkeypatch.setattr(bootstrap.platform, "machine", lambda: "x86_64")
+    assert budget() == 0
+    monkeypatch.setattr(bootstrap.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(bootstrap.platform, "system", lambda: "Linux")
+    assert budget() == 0
+    monkeypatch.setenv("MEMPLEX_LOCAL_ONNX_THREADS", "3")
+    assert budget() == 3
+    monkeypatch.setattr(bootstrap.platform, "system", lambda: "Darwin")
+    monkeypatch.setenv("MEMPLEX_LOCAL_ONNX_THREADS", "0")
+    assert budget() == 0
+    for value in ("oops", "-1", "99999999"):
+        monkeypatch.setenv("MEMPLEX_LOCAL_ONNX_THREADS", value)
+        assert budget() == 8
+
+
+def test_onnx_cpu_budget_bounds_pool_and_disables_spinning(monkeypatch, tmp_path):
+    _install_fake_onnx_runtime(monkeypatch)
+    ort = sys.modules["onnxruntime"]
+    original = ort.InferenceSession
+    seen = []
+
+    class Options:
+        def add_session_config_entry(self, key, value):
+            self.entry = (key, value)
+
+    def open_session(*args, **kwargs):
+        seen.append(kwargs.pop("sess_options", None))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ort, "SessionOptions", Options, raising=False)
+    monkeypatch.setattr(ort, "InferenceSession", open_session)
+    (tmp_path / "tokenizer.json").touch()
+    path = tmp_path / "model.onnx"
+    path.touch()
+    for count in ("2", "0"):
+        monkeypatch.setenv("MEMPLEX_LOCAL_ONNX_THREADS", count)
+        embedding._LocalONNXEmbedder(str(path), dimension=3)
+    assert seen[0].intra_op_num_threads == 2
+    assert seen[0].entry == ("session.intra_op.allow_spinning", "0")
+    assert seen[1] is None
+
+
 def test_default_embedding_model_is_offline(monkeypatch):
     def fail_if_called(model_name: str, dimension: int):
         raise AssertionError(f"unexpected HuggingFace model load: {model_name}")

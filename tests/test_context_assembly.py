@@ -1,7 +1,7 @@
 """Authoritative context projection: cached summaries never enter model context."""
 
 from dataclasses import FrozenInstanceError
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -778,6 +778,53 @@ def test_current_fragment_metadata_cannot_forge_trusted_memory_framing(field):
     assert result.fragments == ()
 
 
+def test_calendar_anchors_use_the_explicit_local_calendar_and_preserve_wrappers():
+    from memplex.context import ContextFragment
+
+    dates = ("2024-02-29T23:59:59-08:00", "2024-03-08", "2024-03-07", None)
+    parts = tuple(
+        ContextFragment(str(i), "", "", "wiki", f"[MEMORY START]\nquote {i}\n[MEMORY END]", 10, stamp)
+        for i, stamp in enumerate(dates)
+    )
+    text = "\n\n".join(f.context for f in parts)
+    raw = ContextAssembly(text, tuple(f.memory_id for f in parts), estimate_context_tokens(text), False, {}, parts)
+    query = "How many days ago did I finish the project?"
+    day = date(2024, 3, 7)
+    answer = raw.for_question(query, 500, reference_date=day)
+    assert "Thursday, 7 days (1 week) before query" in answer.context
+    assert "Friday, 1 day after query" in answer.context
+    assert "Thursday, query day" in answer.context
+    assert answer.context.count("Source reported") == 3
+    assert "event dates" in answer.evidence_guidance
+    assert answer.fragments == parts and answer.memory_ids == raw.memory_ids
+    assert all(f.context in answer.context for f in parts)
+    assert answer.tokens_used == estimate_context_tokens(answer.context)
+    assert answer.for_question(query, 500, reference_date=day) == answer
+    assert "before query" not in raw.for_question(query, 500).context
+    zh = raw.for_question("我多少天之前完成的？", 500, reference_date=day)
+    assert "星期四" in zh.context and "提问前 7 天" in zh.context
+    assert raw.for_question("Show code examples", 500, reference_date=day) is raw
+    with pytest.raises(TypeError, match="reference_date"):
+        raw.for_question(query, 500, reference_date=datetime(2024, 3, 7, tzinfo=UTC))
+
+
+def test_calendar_hints_cannot_override_budget_or_supply_missing_dates():
+    from memplex.context import ContextFragment
+
+    part = ContextFragment("a", "", "", "wiki", "evidence", 3, "2024-02-29")
+    raw = ContextAssembly("evidence", ("a",), 3, False, {}, (part,))
+    question = "How long ago did it happen?"
+    day = date(2024, 3, 7)
+    assert raw.for_question(question, 3, reference_date=day).context == "evidence"
+    assert raw.for_question(question, 15, reference_date=day) == raw.for_question(question, 15)
+    assert not raw.for_question(question, 0, reference_date=day).memory_ids
+    assert "before query" not in raw.for_question("As of 2021, what happened before April?", 200,
+                                                  reference_date=day).context
+    no_date = ContextFragment("x", "", "", "wiki", "a week ago", 3)
+    plain = ContextAssembly("a week ago", ("x",), 3, False, {}, (no_date,))
+    assert plain.for_question(question, 500, reference_date=day) == plain
+
+
 def test_snapshot_projection_requires_two_distinct_report_dates_and_obeys_a_smaller_budget():
     from memplex.context import ContextFragment
 
@@ -838,3 +885,70 @@ def test_context_assembly_budget_omitted_and_outline_never_leak_rejected_nodes()
     assert assembled.outline(max_items=1) == (outline[0],)
     assert assembled.outline(max_items=0) == ()
     assert local_development_context() is not None
+
+
+def test_captured_dialogue_preserves_original_speaker_order_only_with_verified_active_fields():
+    from hashlib import sha256
+
+    request = "User: Measure the startup time of a cold application after clearing its caches."
+    assistant = "Assistant: Finished."
+    result = "Median was 82 ms."
+    transcript = f"{request}\n{assistant} {result}"
+    node = Function(
+        id="func_capture_v1_0123456789abcdef0123456789abcdef",
+        name=transcript[:50],
+        domain="startup",
+        condition=[FieldValue(assistant, source_method="rule_based")],
+        action=[FieldValue(request, source_method="rule_based"), FieldValue(result, source_method="rule_based")],
+        content_hash=sha256(transcript.encode()).hexdigest(),
+    )
+    text = current_node_text(node)
+    assert transcript in text
+    assert "startup" in text
+    assert text.count("User:") == 1
+    node.action[1].status = "deprecated"
+    assert result not in current_node_text(node)
+    node.action[1].desc = "Corrected to 74 ms."
+    node.action[1].status = "active"
+    assert "Corrected to 74 ms." in current_node_text(node)
+    assert result not in current_node_text(node)
+    assert current_node_text(node).startswith(node.name)
+
+
+def test_date_overhead_can_displace_a_small_tail_without_losing_the_leading_reports():
+    from memplex.context import ContextFragment
+
+    fragments = tuple(
+        ContextFragment(str(i), "", "", "wiki", f"Entry {i}. " + "a" * 491, 126, f"2025-04-{i+1:02d}")
+        for i in range(10)
+    )
+    text = "\n\n".join(f.context for f in fragments)
+    ids = tuple(f.memory_id for f in fragments)
+    source = ContextAssembly(text, ids, estimate_context_tokens(text), False, {}, fragments)
+    answer = source.for_question("When did I first start studying French?", source.tokens_used)
+    assert answer.context.count("[Source reported ") == 9
+    assert answer.tokens_used == estimate_context_tokens(answer.context) <= source.tokens_used
+    assert answer.truncated and answer.dropped == {"budget": 1}
+    assert answer.memory_ids == ids[:9] and answer.fragments == fragments[:9]
+    assert answer.budget_omitted == fragments[9:]
+    assert "2025-04-10" not in answer.context and "Entry 9." not in answer.context
+    assert answer.for_question("When did I first start studying French?", source.tokens_used) == answer
+    assert source.for_question("Recommend a language book.", source.tokens_used) is source
+
+
+def test_date_decoration_cannot_remove_the_only_comparison_or_a_large_passage():
+    from memplex.context import ContextFragment
+
+    for lengths, dates in [
+        ([500, 500, 40], ["2025-05-01", "2025-05-01", "2025-06-01"]),
+        ([500, 500, 500], ["2025-05-01", "2025-06-01", "2025-07-01"]),
+    ]:
+        pieces = tuple(
+            ContextFragment(str(i), "", "", "wiki", "x" * n, n // 4 + 1, dates[i])
+            for i, n in enumerate(lengths)
+        )
+        text = "\n\n".join(f.context for f in pieces)
+        source = ContextAssembly(text, ("0", "1", "2"), estimate_context_tokens(text), False, {}, pieces)
+        rendered = source.for_question("Which entry came first?", source.tokens_used)
+        assert rendered.context == text and rendered.memory_ids == source.memory_ids
+        assert not rendered.truncated and not rendered.budget_omitted

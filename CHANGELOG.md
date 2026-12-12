@@ -6,6 +6,23 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Built wheels and source distributions now include the bilingual term dictionary used by the association mapper.
+- A new [transcript example](examples/transcript_recall.py) keeps questions and replies together in an isolated archive. The normal context renderer still verifies the selected evidence.
+- Native vector search tunes candidate breadth per pgvector version and bounds the default 1.x iterative scan on the current lease. Explicit scan settings remain in effect.
+- PostgreSQL schema verification recognizes native column `NOT NULL` constraints on 18 and 19 and rejects extra checks even when they reference no columns. External database tests use the client tools on `PATH`.
+- Trajectory readers can build a separate action index for static traces. A new helper can limit supplemental screenshots for lettered alternatives. Both are optional and leave the default page-level index intact. See [retrieval evaluation](docs/guides/retrieval-evaluation.md).
+- Lite FTS5 indexes short Chinese, Japanese and Korean terms inside longer passages. SQLite writers release handles at service shutdown and can reconnect. Importing data-only tools no longer loads the full service.
+- The local ONNX installer stages weights and tokenizer together, verifies cached digests and supports pinned Chinese BGE and multilingual BGE-M3 conversions. `embedding status --probe` runs local inference and returns a projection fingerprint.
+- Large Apple Silicon Macs default to eight ONNX threads. Set `MEMPLEX_LOCAL_ONNX_THREADS=0` for runtime defaults. On POSIX, Lite readers can opt into a private local ONNX restart cache via `MEMPLEX_LITE_VECTOR_CACHE_DIR`. See [retention guidance](SECURITY.md#local-vector-cache).
+- Dense recall accounts for low lexical overlap and E5 document prefixes. Dialogue retrieval preserves relevant replies. Current personal state uses scoped, dated evidence without mutating history at query time.
+- Lite bounds dense matrix allocations, checks encoder batch alignment and releases idle writer resources. PostgreSQL migration `0011` indexes visibility scopes and underfilled vector queries recheck visible candidates.
+- The `vector` and `all` extras no longer install ChromaDB automatically. See [SECURITY.md](SECURITY.md) for the separately managed adapter and upgrade considerations.
+- LongMemEval-V2 experiments bind checkpoints to their inputs, share reader instructions and deterministic scoring, and isolate Medium haystacks by default. Model judges receive the full answers with separate rules for flawed premises and operational insights. Regenerate legacy benchmark caches and re-ingest affected trajectories into a fresh index to preserve distinct URLs and screenshots. See [retrieval evaluation](docs/guides/retrieval-evaluation.md).
+- Date-sensitive context can use the question's calendar date within the token budget. Offline replay accepts an explicit date. Hashed retrieval reduces double counting of lexical evidence while preserving the full signal for pools of procedure and error records.
+- The NanoBEIR and agent handoff runners compare retrieval on fresh Lite stores. The ranking metrics now count each target once and include missing targets in the ideal nDCG denominator. Recompute old scores before comparing runs.
+
 ### Added
 
 - **SOTA Gap Closure (Gaps 1–4)**:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from typing import TypeVar
 
@@ -37,6 +37,16 @@ _SEARCH_STOPWORDS: frozenset[str] = frozenset(
         "请问", "什么", "哪些", "怎么",
     }
 )
+
+
+def lexical_hash_weight(domains: Iterable[str]) -> float:
+    """Discount repeated word evidence in a hybrid candidate pool.
+
+    Trajectory steps share their goal and page title across many observations.
+    In a pool of only procedures and error records, preserve the full
+    character and stem signal to distinguish those steps.
+    """
+    return 1.0 if all(domain in {"procedure", "error-gotcha"} for domain in domains) else 0.25
 
 
 def _filter_query_terms(terms: list[str]) -> list[str]:

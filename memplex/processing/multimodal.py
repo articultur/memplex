@@ -337,6 +337,19 @@ def load_image_base64(
         return (media, base64.b64encode(raw).decode("ascii"))
 
 
+def retrieved_image_budget(question: str, max_images: int) -> int:
+    """Optional text-first policy for a question with explicit lettered alternatives.
+
+    Only the budget for additional historical images is affected. Always
+    send the user's question attachments separately. Callers can retain a
+    fixed budget for tasks that require comparing images.
+    """
+    if type(max_images) is not int or max_images < 0:
+        raise ValueError("max_images must be a nonnegative integer")
+    choices = set(re.findall(r"(?m)^[ \t]*\(?([A-H])[).:][ \t]+", question))
+    return 0 if {"A", "B"} <= choices else max_images
+
+
 def resolve_visual_attachments(
     results: list[Any],
     *,

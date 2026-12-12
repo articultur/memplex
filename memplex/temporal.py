@@ -212,8 +212,110 @@ def _slot_tokens(text: str) -> set[str]:
     return {tok.lower() for tok in _SLOT_TOKEN_RE.findall(expanded) if tok}
 
 
+_CODE_LANGUAGE = re.compile(
+    r"\b(?:i|we)\s+(?:write|code|program|develop)(?:\s+in)?\s+"
+    r"(?:python|java(?:script)?|typescript|rust|go(?:lang)?|ruby|php|kotlin|swift|scala|dart|"
+    r"c\+\+|c#|elixir|haskell|lua|sql)(?!\w)|\b(?:my|our) programming languages?\b"
+    r"|(?:我|我们)(?:使用|用).{1,28}(?:编程|写代码|开发)", re.IGNORECASE,
+)
+
+
+# Share narrowly scoped transition phrases between slot assignment and
+# read-time selection. A keyword can suggest a slot without proving a change.
+_SPEAKER = r"(?:i|we)(?:['’]ve|\s+have)?\s+"
+_ZH_MOVE = r"^我们?(?:已经?|刚刚?|现在|目前|最近){0,2}(?:从[^，。！？\n]{1,24})?(?:搬[到进至去]|迁居)"
+PERSONAL_UPDATES: dict[str, re.Pattern[str]] = {
+    "personal:residence": re.compile(
+        rf"^{_SPEAKER}(?:just |recently |finally )?(?:relocated (?:to|into)|"
+        r"moved (?:to|into) (?:a |an |the |my |our )?(?:new )?(?:apartment|flat|home|house)|"
+        r"(?:(?:now|currently) live|(?:am|are) (?:now|currently) living) in)\b"
+        r"|\b(?:our|my) new (?:apartment|flat|home|house) in\b.{0,80}\b(?:unpacked|settled)\b"
+        r"|\b(?:unpacked|moving boxes|settled)\b.{0,80}\b(?:our|my) new (?:apartment|flat|home|house)\b"
+        rf"|{_ZH_MOVE}|^我们?(?:现在|目前)住在", re.IGNORECASE,
+    ),
+    "personal:employer": re.compile(
+        rf"^{_SPEAKER}(?:(?:switched employers and )?(?:now|currently) work (?:for|at)|"
+        r"started (?:my |our )?new job at|(?:just )?joined .{1,80} as (?:an? )?(?:full[- ]time )?employee)\b"
+        r"|^my (?:new|current) employer is\b|^(?:my )?first (?:day|week) at\b.{1,100}\bonboarding\b"
+        r"|^我(?:已经?|刚刚?|现在|目前){0,2}(?:入职|跳槽到|就职于)|^我的?新雇主是", re.IGNORECASE,
+    ),
+    "personal:manager": re.compile(
+        rf"^{_SPEAKER}(?:now report|started reporting) to (?!an? |the )"
+        r"|^reporting to .{1,80}\bnow\b|^my new (?:manager|boss|supervisor) is\b"
+        r"|^我(?:现在|已经?|目前|改为){0,2}(?:汇报给|向[^，。\n]{1,20}汇报|的?新(?:主管|上司|直属领导)是)",
+        re.IGNORECASE,
+    ),
+    "personal:editor": re.compile(
+        rf"^{_SPEAKER}(?:(?:switched|changed|migrated) (?:my )?(?:main |primary )?(?:editor|ide) to\b"
+        r"|now use .{1,40} as my (?:primary|main) (?:editor|ide)\b)"
+        r"|^my (?:main|primary) (?:editor|ide) is now\b"
+        r"|^我(?:已经?|现在|刚刚?)?(?:把|将|的)?(?:主力|常用|主要)?编辑器"
+        r"(?:(?:已经?|现在)?(?:换成|改用|切换到|改成)|(?:现在|目前)是)"
+        r"|^我(?:现在|刚刚?|已经?)?改用.{1,36}(?:当|作为)编辑器",
+        re.IGNORECASE,
+    ),
+}
+
+# Recording an observation today says little about when or where it applies.
+# Use this same veto before hiding an older hit or asking a model to retire it.
+_LIMITED_SCOPE = re.compile(
+    r"\b(?:ago|back then|at the time|(?:in|during) (?:19|20)\d{2}|while|"
+    r"for (?:a|an|one|two|three|four|a few|several|\d+) (?:hours?|days?|weeks?|months?|short|brief)|"
+    r"short[- ]term|side job|part[- ]time|volunteer|on weekends?|for .{1,30} only|"
+    r"trial|demo|fictional|dream|(?:test|example|sample) data|mock|simulation)\b"
+    r"|(?:年|个月|周|天|小时)前|当时|那时|(?:19|20)\d{2}年|住过|只(?:待|住|用)|回来[了过]|"
+    r"尚未|未曾|还没|并未|没有|没(?:把|将)|仅限|虚构|短期|后来|之后|并非|只是|"
+    r"假设|假如|是假的|不属实|不对|传闻|谣言|梦里|梦见|兼职|临时|暂时|演示|试用|试试|测试数据|样例",
+    re.IGNORECASE,
+)
+_NON_RESIDENTIAL_MOVE = re.compile(
+    r"\b(?:relocated|moved) (?:to|into) .{0,64}\b(?:branch|office|repository|workspace|server|platform)\b"
+    r"|(?:搬[到至进去]|迁居).{0,32}(?:办公室|仓库|分支|工作区|服务器|平台)", re.IGNORECASE,
+)
+_NAME_WORD = r"[\w'’+#&-]+(?:\.[\w'’+#&-]+)*"
+_SIMPLE_NAME = re.compile(rf"{_NAME_WORD}(?:[ \t]+{_NAME_WORD}){{0,5}}")
+_CLAUSE = re.compile(
+    r"\b(?:and|but|or|on|in|as|for|from|when|while|during|through|unless|until|then|if|because|"
+    r"after|before|except|since|according|under|where|which|who|with|without|instead)\b"
+    r"|时|后|那年|只|为了|但是|却|又|的话|曾|半年|那会|然后|不过|之前|因为|说法|原来",
+    re.IGNORECASE,
+)
+_ORG_CHANGE = re.compile(
+    r"\s+(?:after|following) (?:our|my|the|a) (?:reorg(?:ani[sz]ation)?|restructuring|merger|promotion)$",
+    re.IGNORECASE,
+)
+
+
+def _qualified_target(text: str) -> bool:
+    """Detect a secondary clause after an otherwise explicit change.
+
+    Accept short values such as a city, manager name or tool. Additional
+    prose requires interpretation, so keep both sources available.
+    """
+    match = next((m for p in PERSONAL_UPDATES.values() if (m := p.match(text))), None)
+    if match is None or not re.match(r"(?:i\b|we\b|my\b|我)", text, re.IGNORECASE):
+        return False
+    value = text[match.end():].strip().rstrip(".。")
+    if not value:
+        return not match[0].lower().endswith(("employee", "editor", "ide", "汇报", "编辑器"))
+    value = re.sub(r"^in\s+", "", value, flags=re.IGNORECASE)
+    if match.re is PERSONAL_UPDATES["personal:manager"]:
+        value = _ORG_CHANGE.sub("", value)
+    if _CLAUSE.search(value) or not _SIMPLE_NAME.fullmatch(value):
+        return True
+    if text.startswith("我"):
+        value = value.removeprefix("了")
+        return len(value) > 12 or bool(re.search(r"是|不|还|过|用来|用于|就|待了|离开|已经|来到", value))
+    return False
+
+
+def has_limited_scope(text: str) -> bool:
+    """Return true for reports tied to another time, role or illustrative setting."""
+    return bool(_LIMITED_SCOPE.search(text) or _NON_RESIDENTIAL_MOVE.search(text) or _qualified_target(text))
+
+
 def _phrase_slot_boosts(text: str) -> dict[str, int]:
-    boosts: dict[str, int] = {}
+    boosts = {slot: 1 for slot, rule in PERSONAL_UPDATES.items() if rule.search(text)}
     if _RESIDENCE_PHRASE_RE.search(text):
         boosts["personal:residence"] = 1
     if _EMPLOYER_PHRASE_RE.search(text):
@@ -222,7 +324,27 @@ def _phrase_slot_boosts(text: str) -> dict[str, int]:
         boosts["personal:fitness"] = 1
     if _VEHICLE_PHRASE_RE.search(text):
         boosts["personal:vehicle"] = 1
+    if re.search(r"\boperating systems?\b", text, re.IGNORECASE):
+        boosts["personal:os"] = 1
     return boosts
+
+
+_PERSONAL_ZH = {
+    "personal:residence": re.compile(rf"居住|住在|住哪|住的城市|搬家|新公寓|新住址|{_ZH_MOVE}"),
+    "personal:employer": re.compile(r"雇主|任职|入职|在哪家?公司|换工作|跳槽|就职"),
+    "personal:manager": re.compile(r"上司|直属领导|主管|汇报给|向[^，。\n]{1,20}汇报"),
+    "personal:editor": re.compile(r"编辑器|开发环境"),
+    "personal:phone": re.compile(r"主力机|手机"),
+    "personal:timezone": re.compile(r"时区"),
+    "personal:os": re.compile(r"操作系统|发行版"),
+    "personal:commute": re.compile(r"通勤"),
+}
+
+
+def _personal_zh_slots(text: str) -> tuple[str, ...]:
+    if "我" not in text:
+        return ()
+    return tuple(slot for slot, pattern in _PERSONAL_ZH.items() if pattern.search(text))
 
 
 def extract_canonical_state_slot(
@@ -236,6 +358,11 @@ def extract_canonical_state_slot(
     combined = " ".join(p for p in (text, subject, aspect) if p).strip()
     if not combined or len(combined) > 600:
         return None
+    if _CODE_LANGUAGE.search(combined):
+        return "personal:programming_language"
+    chinese = _personal_zh_slots(combined)
+    if chinese:
+        return chinese[0] if len(chinese) == 1 else None
     tokens = _slot_tokens(combined)
     if not tokens:
         return None
@@ -270,6 +397,15 @@ def query_state_slots(query: str) -> tuple[str, ...]:
     cleaned = (query or "").strip()
     if not cleaned or len(cleaned) > 220:
         return ()
+    if re.search(r"\b(?:programming|coding) languages?\b|编程语言", cleaned, re.IGNORECASE):
+        return ("personal:programming_language",)
+    if re.search(r"\boperating systems?\b", cleaned, re.IGNORECASE):
+        return ("personal:os",)
+    if re.search(r"\blanguages? (?:do|did) (?:i|we) use\b", cleaned, re.IGNORECASE):
+        return ("personal:language", "personal:programming_language")
+    chinese = _personal_zh_slots(cleaned)
+    if chinese:
+        return chinese
     tokens = _slot_tokens(cleaned)
     if not tokens:
         return ()
@@ -374,6 +510,10 @@ def is_valid_at(fact: Fact, as_of: datetime | None = None) -> bool:
     a malformed stamp must never hide a fact from a security-relevant read.
     """
     when = as_of or datetime.now(UTC)
+    # Date-only queries and naive timestamps follow the same UTC convention
+    # as the stored interval endpoints, independent of the host timezone.
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
 
     def parse(value: str | None) -> datetime | None:
         if not value:

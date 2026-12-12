@@ -23,6 +23,7 @@ import random
 import sqlite3
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -183,14 +184,18 @@ class ShadowSqliteWriter:
     def _connection(self) -> sqlite3.Connection:
         if self._conn is None:
             conn = sqlite3.connect(str(self._path), timeout=30.0, check_same_thread=False)
-            conn.execute("PRAGMA busy_timeout=30000")
-            # Shadow is not authoritative yet; NORMAL is the safe default
-            # for a co-resident file. Phase B flips to FULL with authority.
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
-            conn.commit()
-            _ensure_composite_memories_pk(conn)
+            try:
+                conn.execute("PRAGMA busy_timeout=30000")
+                # The shadow is a rebuildable projection. The authority uses FULL.
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
+                conn.commit()
+                _ensure_composite_memories_pk(conn)
+            except BaseException:
+                conn.close()
+                raise
+            self._release_connection = weakref.finalize(self, conn.close)
             self._conn = conn
         return self._conn
 
@@ -275,8 +280,8 @@ class ShadowSqliteWriter:
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:
-                self._conn.close()
                 self._conn = None
+                self._release_connection()
 
 
 def shadow_enabled() -> bool:
@@ -515,7 +520,7 @@ class AuthoritativeWriter:
         if conn is not None:
             self._connection_resets_total += 1
             try:
-                conn.close()
+                self._release_connection()
             except sqlite3.Error:
                 pass
 
@@ -550,6 +555,9 @@ class AuthoritativeWriter:
                 self._conn_stat = (st.st_dev, st.st_ino)
             except OSError:
                 self._conn_stat = None
+            # Standalone writers may outlive the service. The callback must
+            # retain only this handle and run once, including on inode reset.
+            self._release_connection = weakref.finalize(self, conn.close)
             self._conn = conn
         return self._conn
 

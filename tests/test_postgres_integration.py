@@ -1788,7 +1788,7 @@ def test_migration_plan_and_dry_run_on_empty_schema_are_read_only(migration_dsn)
     plan = runner.plan()
     dry_run = runner.apply(dry_run=True)
 
-    assert [item.version for item in plan.pending] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert [item.version for item in plan.pending] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     assert dry_run == plan
     assert not _migration_table_exists(migration_dsn, "memplex_schema_migrations")
 
@@ -1839,6 +1839,7 @@ def test_recognised_pre_g002_catalogue_upgrades_atomically(migration_dsn):
         (8, "executed"),
         (9, "executed"),
         (10, "executed"),
+        (11, "executed"),
     ]
     conn = psycopg2.connect(migration_dsn)
     try:
@@ -1867,7 +1868,7 @@ def test_recognised_post_g002_catalogue_adopts_then_applies_integrity(migration_
     runner = PostgresMigrationRunner(migration_dsn)
     plan = runner.plan()
     assert plan.current_version == 2
-    assert [migration.version for migration in plan.pending] == [3, 4, 5, 6, 7, 8, 9, 10]
+    assert [migration.version for migration in plan.pending] == [3, 4, 5, 6, 7, 8, 9, 10, 11]
     assert not _migration_table_exists(migration_dsn, "memplex_schema_migrations")
 
     result = runner.apply()
@@ -1884,6 +1885,7 @@ def test_recognised_post_g002_catalogue_adopts_then_applies_integrity(migration_
         (8, "executed"),
         (9, "executed"),
         (10, "executed"),
+        (11, "executed"),
     ]
     assert _migration_table_exists(migration_dsn, "feedback")
 
@@ -1909,9 +1911,9 @@ def test_v3_catalogue_upgrades_to_v4_with_function_and_virtual_edge_targets(migr
 
     plan = PostgresMigrationRunner(migration_dsn).plan()
     assert plan.current_version == 3
-    assert [migration.version for migration in plan.pending] == [4, 5, 6, 7, 8, 9, 10]
+    assert [migration.version for migration in plan.pending] == [4, 5, 6, 7, 8, 9, 10, 11]
     assert PostgresMigrationRunner(migration_dsn).apply().state == "ready"
-    assert _ledger_rows(migration_dsn)[-1] == (10, "executed")
+    assert _ledger_rows(migration_dsn)[-1] == (11, "executed")
     assert _admin_query(
         migration_dsn,
         "SELECT edge_type, target_function FROM memplex_edges ORDER BY edge_type",
@@ -1933,6 +1935,7 @@ def test_v4_upgrades_atomically_to_reliable_sync_v5(migration_dsn):
         (8, "executed"),
         (9, "executed"),
         (10, "executed"),
+        (11, "executed"),
     ]
     assert _admin_query(
         migration_dsn,
@@ -4427,7 +4430,7 @@ def test_0004_runner_reads_hidden_typed_domains_with_python_runtime_semantics(mi
             ("memplex_edges", True),
             ("memplex_functions", True),
         ]
-        assert _ledger_rows(migration_dsn)[-1] == (10, "executed")
+        assert _ledger_rows(migration_dsn)[-1] == (11, "executed")
     finally:
         _restore_v3_catalogue_owner_and_drop_role(migration_dsn, role, original_owner)
 
@@ -4792,6 +4795,7 @@ def test_two_runners_converge_to_one_contiguous_ledger(migration_dsn):
         (8, "executed"),
         (9, "executed"),
         (10, "executed"),
+        (11, "executed"),
     ]
 
 
@@ -4816,6 +4820,7 @@ def test_second_apply_preserves_catalogue_ledger_modes_and_applied_at(migration_
         (8, "executed"),
         (9, "executed"),
         (10, "executed"),
+        (11, "executed"),
     ]
 
 
@@ -4845,7 +4850,9 @@ def test_best_effort_vector_unavailable_degrades_without_capability_row(migratio
     )
 
     assert status.state == "degraded"
-    assert _ledger_rows(migration_dsn) == [(1, "executed"), (2, "executed"), (3, "executed")]
+    assert _ledger_rows(migration_dsn) == [
+        (step.version, "executed") for step in discover_migrations()
+    ]
     assert not _migration_column_exists(migration_dsn, "memplex_functions", "embedding")
     conn = psycopg2.connect(migration_dsn)
     try:
@@ -5008,7 +5015,7 @@ def test_exact_runtime_v1_catalogue_is_a_known_upgrade_baseline(migration_dsn, w
     runner = PostgresMigrationRunner(migration_dsn)
     plan = runner.plan()
     assert plan.current_version == 2
-    assert [migration.version for migration in plan.pending] == [3, 4, 5, 6, 7, 8, 9, 10]
+    assert [migration.version for migration in plan.pending] == [3, 4, 5, 6, 7, 8, 9, 10, 11]
     assert runner.status() == plan
     assert runner.apply(dry_run=True) == plan
     assert runner.apply().state == "ready"
@@ -5076,6 +5083,38 @@ def test_ledger_requires_exact_primary_key_and_no_extra_indexes(migration_dsn, t
         PostgresMigrationRunner(migration_dsn).plan()
 
 
+@pytest.mark.parametrize(
+    ("table", "column", "extra"),
+    [
+        ("memplex_schema_migrations", "name", "NOT VALID"),
+        ("memplex_schema_migrations", "checksum", "NO INHERIT"),
+        ("memplex_functions", "data", "NOT VALID"),
+        ("memplex_functions", "data", "NO INHERIT"),
+        ("memplex_schema_migrations", "", "CHECK (true)"),
+    ],
+)
+def test_catalogue_not_null_constraints_are_enforced(migration_dsn, table, column, extra):
+    """PG18+ exposes NOT NULL in pg_constraint. Accept the exact enforced shape only."""
+    runner = PostgresMigrationRunner(migration_dsn)
+    assert runner.apply().state == "ready"
+    assert runner.plan().state == "ready"
+    conn = psycopg2.connect(migration_dsn)
+    try:
+        if column:
+            with conn.cursor() as cur:
+                cur.execute(f"ALTER TABLE {table} ALTER COLUMN {column} DROP NOT NULL")
+                if conn.server_version >= 180000:
+                    cur.execute(f"ALTER TABLE {table} ADD NOT NULL {column} {extra}")
+        else:
+            with conn.cursor() as cur:
+                cur.execute(f"ALTER TABLE {table} ADD {extra}")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(MigrationIntegrityError):
+        runner.plan()
+
+
 def test_ledger_rejects_forged_or_late_adoption_modes(migration_dsn):
     """Only audited 1/2 adoption pairs may exist; all later rows are executed."""
     _install_post_g002_core(migration_dsn)
@@ -5137,7 +5176,7 @@ def test_runner_confines_a_quoted_target_schema_before_reading_ledger(pg_dsn):
         runner = PostgresMigrationRunner(pg_dsn, connection_factory=target_then_source_factory)
         plan = runner.plan()
         assert plan.current_version == 2
-        assert [migration.version for migration in plan.pending] == [3, 4, 5, 6, 7, 8, 9, 10]
+        assert [migration.version for migration in plan.pending] == [3, 4, 5, 6, 7, 8, 9, 10, 11]
         assert runner.apply().state == "ready"
         assert _migration_ledger_digest(pg_dsn, source_factory) == source_before
         assert PostgresMigrationRunner(pg_dsn, connection_factory=source_factory).status().state == "ready"
@@ -5731,6 +5770,19 @@ def test_vector_capability_rejects_collation_drift_before_embedding(migration_ds
         conn.close()
 
 
+def _install_rule_with_return_name(dsn: str, statement: str) -> None:
+    """Exercise the reserved spelling where possible and a renamed user rule everywhere."""
+    try:
+        _migration_execute(dsn, statement)
+    except psycopg2.errors.InvalidObjectDefinition as exc:
+        # Patched servers reject _RETURN on non-views during ALTER RULE.
+        # The transaction rolled back. Retain the same event and action
+        # under an ordinary name so every runner check still executes.
+        if 'RENAME TO "_RETURN"' not in statement or "_RETURN" not in str(exc):
+            raise
+        _migration_execute(dsn, statement.replace('RENAME TO "_RETURN"', 'RENAME TO "renamed_user_rule"'))
+
+
 @pytest.mark.parametrize(
     ("table_name", "event", "action"),
     (
@@ -5745,9 +5797,9 @@ def test_vector_capability_rejects_collation_drift_before_embedding(migration_ds
 def test_renamed_user_rewrite_rule_fails_closed_for_every_runner_mode(
     migration_dsn, table_name, event, action
 ):
-    """A user rule renamed _RETURN remains a row in pg_rewrite on a regular table."""
+    """A renamed user rule remains visible to the verifier, even with a reserved name."""
     PostgresMigrationRunner(migration_dsn).apply()
-    _migration_execute(
+    _install_rule_with_return_name(
         migration_dsn,
         f"CREATE RULE g003_return_rule AS ON {event} TO {table_name} {action}; "
         f'ALTER RULE g003_return_rule ON {table_name} RENAME TO "_RETURN"',
@@ -6123,7 +6175,10 @@ def test_vector_capability_catalogue_drift_rolls_back_before_embedding(migration
     if not _vector_extension_is_available(migration_dsn):
         pytest.skip("pgvector is unavailable in this PostgreSQL build")
     PostgresMigrationRunner(migration_dsn).apply()
-    _migration_execute(migration_dsn, tamper_sql)
+    if 'RENAME TO "_RETURN"' in tamper_sql:
+        _install_rule_with_return_name(migration_dsn, tamper_sql)
+    else:
+        _migration_execute(migration_dsn, tamper_sql)
 
     with pytest.raises(MigrationIntegrityError):
         PostgresMigrationRunner(migration_dsn).ensure_vector_capability(
@@ -10302,11 +10357,11 @@ def test_migration_0008_upgrades_v7_pgvector_schema_to_typed_vectors_and_hnsw(
     before = runner.status()
     assert before.state == "upgrade_required"
     assert before.current_version == 7
-    assert [m.version for m in before.pending] == [8, 9, 10]
+    assert [m.version for m in before.pending] == [8, 9, 10, 11]
 
     after = runner.apply()
     assert after.state == "ready"
-    assert after.current_version == 10
+    assert after.current_version == 11
     assert after.pending == ()
     assert runner.status().state == "ready"
 
@@ -10534,10 +10589,10 @@ def test_migration_0009_typed_search_tsv_gin_v8_upgrade_and_null_embedding_backf
     runner = PostgresMigrationRunner(pg_function_dsn)
     before = runner.status()
     assert before.state == "upgrade_required"
-    assert [m.version for m in before.pending] == [9, 10]
+    assert [m.version for m in before.pending] == [9, 10, 11]
     after = runner.apply()
     assert after.state == "ready"
-    assert after.current_version == 10
+    assert after.current_version == 11
     assert runner.status().state == "ready"
 
     conn = psycopg2.connect(pg_function_dsn)
@@ -10941,11 +10996,11 @@ def test_migration_0010_upgrades_v9_pgvector_mounts_functions_hnsw_and_fails_clo
     before = runner.status()
     assert before.state == "upgrade_required"
     assert before.current_version == 9
-    assert [m.version for m in before.pending] == [10]
+    assert [m.version for m in before.pending] == [10, 11]
 
     after = runner.apply(expected_target=target)
     assert after.state == "ready"
-    assert after.current_version == 10
+    assert after.current_version == 11
     verified = runner.verify_storage_readiness(
         VectorCapabilityRequest(dim=4, policy="required"),
         "production",
@@ -10966,3 +11021,178 @@ def test_migration_0010_upgrades_v9_pgvector_mounts_functions_hnsw_and_fails_clo
 
     with pytest.raises(MigrationIntegrityError, match="does not match"):
         runner.status()
+
+
+def test_scoped_postgres_current_state_uses_only_visible_typed_candidates(migration_dsn):
+    config, role = _production_service_config(migration_dsn)
+    config.embedding.model = "tfidf"
+    config.llm.provider = "rule-based"
+    config.sync.enabled = False
+    service = None
+    try:
+        service = MemplexService(config=config)
+        alice = _authorization(tenant="current-state", subject="alice")
+        bob = _authorization(tenant="current-state", subject="bob")
+        service.write_text("I live in Denver.", authorization=alice, visibility="user")
+        service.write_text("I moved into my new apartment in Austin.", authorization=alice, visibility="user")
+        service.write_text("I moved into my new apartment in Memphis.", authorization=bob, visibility="user")
+        store = service._store_for(alice)
+        nodes = store.list_state_slot_nodes({"personal:residence"}, limit=8)
+        assert len(nodes) == 2 and all(n.owner_subject_id == "alice" for n in nodes)
+        assert not store.list_state_slot_nodes(set(), limit=8)
+        assert not store.list_state_slot_nodes({"personal:residence"}, limit=0)
+        hits = service.query("Where do I live now?", authorization=alice, top_k=8).results
+        text = " ".join(hit.summary for hit in hits)
+        assert "Austin" in text and "Denver" not in text and "Memphis" not in text
+    finally:
+        if service is not None:
+            service.stop()
+        _drop_unprivileged_role(migration_dsn, role)
+
+
+def test_vector_scan_scope_respects_lease(pg_function_dsn, monkeypatch):
+    """A larger candidate budget must not change the next borrower's settings."""
+    if not _vector_extension_is_available(pg_function_dsn):
+        pytest.skip("pgvector is unavailable in this PostgreSQL build")
+
+    resources = _ready_resources(pg_function_dsn, 4)
+    try:
+        store = PostgresMemoryStore(dsn=pg_function_dsn, ready_pool=resources.ready_pool)
+        bind = store._bind_transaction_scope
+        read = "SELECT current_setting('hnsw.ef_search'), current_setting('hnsw.iterative_scan', true)"
+        leases = []
+        defaults = []
+        override = False
+
+        def inspect_lease(cursor, context):
+            bind(cursor, context)
+            cursor.execute("SELECT '[1]'::vector")
+            cursor.execute(read)
+            leases.append(cursor.fetchone())
+            cursor.execute(
+                "SELECT source FROM pg_catalog.pg_settings WHERE name = 'hnsw.iterative_scan'"
+            )
+            defaults.append(cursor.fetchone() == ("default",))
+            if override:
+                cursor.execute("SET LOCAL hnsw.ef_search = 600")
+                if leases[-1][1] is not None:
+                    cursor.execute("SET LOCAL hnsw.iterative_scan = strict_order")
+
+        monkeypatch.setattr(store, "_bind_transaction_scope", inspect_lease)
+        initial, = store._scoped_vector_rows(read, (), 48)
+        original_ef, mode = leases[0]
+        version, = _admin_query(pg_function_dsn, "SELECT extversion FROM pg_extension WHERE extname='vector'")
+        # Doubling ef on pre-1.0 makes some formerly exact branches approximate.
+        target = 384 if version[0].startswith("1.") else 192
+        assert int(initial[0]) == max(target, int(original_ef))
+        assert initial[1] == ("off" if defaults[0] else mode)
+
+        override = True
+        explicit, = store._scoped_vector_rows(read, (), 48)
+        assert explicit == ("600", "strict_order" if mode is not None else None)
+        override = False
+        assert store._scoped_vector_rows(read, (), 48) == [initial]
+        assert leases == [leases[0]] * 3
+    finally:
+        resources.close()
+
+
+def test_native_vector_search_fills_small_visible_scope_after_hnsw_filter(pg_function_dsn, monkeypatch):
+    """Nearest vectors from a different workspace must never exhaust our top-k."""
+    if not _vector_extension_is_available(pg_function_dsn):
+        pytest.skip("pgvector is unavailable in this PostgreSQL build")
+
+    class QueryEncoder:
+        is_dense = True
+
+        def embed_query(self, _text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    resources = _ready_resources(pg_function_dsn, 4)
+    try:
+        store = PostgresMemoryStore(dsn=pg_function_dsn, ready_pool=resources.ready_pool)
+        store.set_embedder(QueryEncoder())
+        auth = _authorization(tenant="filter", subject="viewer", workspace="tiny", session="here")
+        with psycopg2.connect(pg_function_dsn) as conn, conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO memplex_functions
+                    (id, data, tenant_id, owner_subject, workspace, visibility, source_agent,
+                     source_session, embedding)
+                SELECT 'r-' || i, jsonb_build_object('id', 'r-' || i, 'name', 'memory-' || i),
+                       'filter', 'viewer', CASE WHEN i > 2000 THEN 'tiny' ELSE 'other' END,
+                       'workspace', 'codex', 'here', ('[1,' || (i / 2000.0) || ',0,0]')::vector
+                FROM generate_series(1, 2030) AS s(i)
+            """)
+            cur.execute("ANALYZE memplex_functions")
+        conn.close()
+        bind = store._bind_transaction_scope
+
+        def force_ann(cursor, context):
+            bind(cursor, context)
+            cursor.execute("SET LOCAL enable_seqscan = off")
+            cursor.execute("SET LOCAL enable_sort = off")
+            cursor.execute("SET LOCAL hnsw.ef_search = 8")
+
+        monkeypatch.setattr(store, "_bind_transaction_scope", force_ann)
+        visible = store.authorized(auth)
+        for preferences in (False, True):
+            rows, _ = visible._run_native_vector_leg("query", 12, include_preferences=preferences)
+            assert [row[0] for row in rows] == [f"r-{i}" for i in range(2001, 2013)]
+    finally:
+        resources.close()
+
+
+@pytest.mark.parametrize("tamper", ["missing", "wrong_predicate", "all_removed"])
+def test_migration_0011_upgrades_existing_v10_and_checks_scope_index_definitions(migration_dsn, tamper):
+    previous = PostgresMigrationRunner(migration_dsn)
+    previous._migrations = previous._migrations[:10]
+    assert previous.apply(expected_target=previous.inspect_target()).current_version == 10
+    old_rows = _ledger_rows_with_timestamps(migration_dsn)
+    runner = PostgresMigrationRunner(migration_dsn)
+    assert [step.version for step in runner.status().pending] == [11]
+    target = runner.inspect_target()
+    assert runner.apply(expected_target=target).current_version == 11
+    assert runner.apply(expected_target=target).pending == ()
+    assert _ledger_rows_with_timestamps(migration_dsn)[:10] == old_rows
+    names = [
+        f"memplex_{table}_{scope}_scope_idx"
+        for table in ("functions", "facts", "preferences")
+        for scope in ("user", "workspace", "session")
+    ]
+    if tamper == "all_removed":
+        _migration_execute(migration_dsn, "DROP INDEX " + ", ".join(names))
+    else:
+        _migration_execute(migration_dsn, "DROP INDEX memplex_facts_workspace_scope_idx")
+        if tamper == "wrong_predicate":
+            _migration_execute(
+                migration_dsn,
+                "CREATE INDEX memplex_facts_workspace_scope_idx "
+                "ON memplex_facts USING hash(workspace) WHERE visibility = 'session'",
+            )
+    with pytest.raises(MigrationIntegrityError):
+        runner.status()
+
+
+def test_scoped_slot_limit_excludes_recent_workspace_updates_by_peers(migration_dsn):
+    config, role = _production_service_config(migration_dsn)
+    config.embedding.model = "tfidf"
+    config.llm.provider = "rule-based"
+    config.sync.enabled = False
+    service = None
+    try:
+        service = MemplexService(config=config)
+        alice = _authorization(tenant="scope-limit", subject="alice")
+        bob = _authorization(tenant="scope-limit", subject="bob")
+        service.write_text("I live in Denver.", authorization=alice, visibility="user")
+        service.write_text("I moved into my new apartment in Austin.", authorization=alice, visibility="user")
+        for i in range(5):
+            service.write_text(f"I live in district {i}.", authorization=bob, visibility="workspace")
+        store = service._store_for(alice)
+        assert store.list_state_slot_nodes({"personal:residence"}, limit=1)[0].owner_subject_id == "bob"
+        nodes = store.list_state_slot_nodes({"personal:residence"}, limit=2, personal=alice)
+        assert len(nodes) == 2 and all(n.owner_subject_id == "alice" for n in nodes)
+        assert "Austin" in service.query("Where do I live?", authorization=alice, top_k=1).results[0].summary
+    finally:
+        if service is not None:
+            service.stop()
+        _drop_unprivileged_role(migration_dsn, role)

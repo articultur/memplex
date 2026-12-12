@@ -19,6 +19,12 @@ from memplex.storage.postgres_backup import (
 
 
 def _pgserver_tools() -> PostgresClientTools:
+    import os
+
+    if os.environ.get("MEMPLEX_TEST_POSTGRES_DSN"):
+        # CI and external test servers supply matching clients on PATH.
+        # The executor still checks the real binary and server versions.
+        return PostgresClientTools.discover()
     pgserver = pytest.importorskip("pgserver", reason="pgserver client tools unavailable")
     root = Path(pgserver.__file__).resolve().parent / "pginstall" / "bin"
     return PostgresClientTools(

@@ -56,6 +56,7 @@ from gap_forensics import (
     counting_intent,
 )
 
+from benchmarks.protocol import digest, source_identity
 from memplex.config import MemplexConfig
 from memplex.retrieval.session_evidence import _source_group
 from memplex.service import MemplexService
@@ -106,8 +107,11 @@ def _covered_by_results(
     covered: set[str] = set()
     for r in results:
         sid = sid_of_para.get(r.func_id)
-        if sid:
-            covered.add(sid)
+        if sid is not None:
+            # A known source wins over text matching, even when a distractor
+            # happens to share the same boilerplate as a gold session.
+            if sid in gold_bodies:
+                covered.add(sid)
             continue
         text = _norm(r.summary or "")
         if len(text) < 40:
@@ -147,6 +151,7 @@ def _question_row(q: dict) -> dict:
         rec: dict = {
             "qid": q["question_id"],
             "gold_n": len(gold),
+            "embedding_backend": svc._embedding_service.backend_kind,
             "counting": counting_intent(q["question"]),
         }
         for comp in COMPOSITIONS:
@@ -208,6 +213,8 @@ def main() -> int:
 
     summary = {
         "benchmark": "product_retrieval_baseline",
+        "source": source_identity(), "corpus_sha256": digest(questions),
+        "embedding_backends": sorted({row["embedding_backend"] for row in rows}),
         "n": len(rows),
         "top_k": TOP_K,
         "store_mode": "per-question fresh store (repo runner lineage)",

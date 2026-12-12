@@ -15,6 +15,7 @@ Single-thread assumption: optimistic lock is skipped.
 from __future__ import annotations
 
 import copy
+import heapq
 import io
 import json
 import logging
@@ -29,7 +30,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timezone
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any, Final, cast
 
@@ -64,7 +65,7 @@ from memplex.models import (
     validate_domain,
     validate_func_id,
 )
-from memplex.retrieval.bm25 import local_bm25_search
+from memplex.retrieval.bm25 import lexical_hash_weight, local_bm25_search
 from memplex.retrieval.session_evidence import has_dialogue, rank_session_passages
 from memplex.retrieval.trust_policy import (
     apply_trust_penalty as _shared_apply_trust_penalty,
@@ -96,6 +97,7 @@ from memplex.storage.lite.durability import LiteDurability, LitePair, LiteStorag
 from memplex.storage.lite.search_index import SQLiteFTSIndex
 from memplex.storage.lite.sqlite_v2 import SQLiteAuthorityError
 from memplex.storage.lite.vector_index import VectorSearchIndex
+from memplex.storage.lite.vector_snapshot import VectorSnapshot, discard_projection
 from memplex.sync_protocol import (
     SyncApplyResult,
     SyncBatch,
@@ -142,6 +144,7 @@ _EDGE_KEYS = {"source", "target", "edge_type", "weight", "evidence", "created_at
 _PARAGRAPH_KEYS = {
     "id",
     "raw_text",
+    "is_trajectory",
     "trust_tier",
     "created_at",
     "source",
@@ -214,6 +217,9 @@ def _validate_g002_historical_node_keys(raw: dict, memory_type: str) -> None:
         raise ValueError(f"invalid Lite recognized G002 {memory_type} schema")
 
 
+_WRITER_INIT_LOCK = threading.Lock()
+
+
 def _with_writer_lock(method: Callable[..., Any]) -> Callable[..., Any]:
     """Keep reload, COW mutation, and journal decision in one flock scope."""
 
@@ -278,8 +284,13 @@ def _with_writer_lock(method: Callable[..., Any]) -> Callable[..., Any]:
             if writer is None:
                 from memplex.storage.lite.single_writer import SingleWriterQueue
 
-                writer = SingleWriterQueue()
-                owner._single_writer = writer
+                # Different methods/facades may be the first caller. Publish
+                # exactly one queue per owner, never lock around submit().
+                with _WRITER_INIT_LOCK:
+                    writer = getattr(owner, "_single_writer", None)
+                    if writer is None:
+                        writer = SingleWriterQueue()
+                        owner._single_writer = writer
             return writer.submit(lambda: _locked_call(self, args, kwargs))
         return _locked_call(self, args, kwargs)
 
@@ -504,6 +515,8 @@ def _validate_raw_paragraph(row: Any) -> dict:
         raise ValueError("invalid Lite paragraph id")
     if type(row.get("raw_text")) is not str:
         raise ValueError("invalid Lite paragraph raw_text")
+    if "is_trajectory" in row and type(row["is_trajectory"]) is not bool:
+        raise ValueError("invalid Lite paragraph is_trajectory")
     for name in ("tenant_id", "owner_subject_id", "owner", "workspace_id", "visibility", "origin_session"):
         if name in row and row[name] is not None and type(row[name]) is not str:
             raise ValueError("invalid Lite paragraph identity")
@@ -739,6 +752,22 @@ def _normalize_name(name: str) -> str:
     return name.strip().lower()
 
 
+def _personal_slot_candidate(node: MemoryNode, context: AuthorizationContext) -> bool:
+    if (node.tenant_id, node.owner_subject_id, node.workspace_id) != (
+        context.principal.tenant_id, context.principal.subject_id, context.workspace_id,
+    ):
+        return False
+    namespace = node.namespace or {}
+    visibility = node.visibility or namespace.get("memplex_visibility")
+    if visibility != "session":
+        return visibility in ("user", "workspace")
+    agent = (
+        (node.provenance or {}).get("agent_id")
+        or namespace.get("memplex_source_agent") or namespace.get("memplex_agent")
+    )
+    return bool(agent and node.origin_session and agent == context.agent_id and node.origin_session == context.session_id)
+
+
 # ── LiteMemoryStore ──────────────────────────────────────────────────
 
 
@@ -840,6 +869,7 @@ class LiteMemoryStore:
         # via set_embedder; vectors are a lazy in-memory cache, never a
         # source of truth.
         self._vector_index = VectorSearchIndex()
+        self._vector_snapshot: VectorSnapshot | None = None
         self._embedder: Any = None
         self._durability.set_semantic_validator(self._decode_pair)
         self._load()
@@ -1006,6 +1036,7 @@ class LiteMemoryStore:
                 # the restore (external review: lateral consistency).
                 self._sqlite_authoritative_commit(base, committed, replace_all=True)
             self._publish_pair(committed)
+            discard_projection(self._path)
             self._fts_index.rebuild()
 
     # ── Public: Durable sync repository ────────────────────────────
@@ -1507,6 +1538,24 @@ class LiteMemoryStore:
         return copy.deepcopy(self._preferences.get(preference_id))
 
     @_with_writer_lock
+    def list_state_slot_nodes(
+        self, slots: set[str], *, limit: int, personal: AuthorizationContext | None = None,
+    ) -> list[MemoryNode]:
+        """Copy only matching committed nodes, including recent writes beyond page one."""
+        if not slots or limit < 1 or self._commit_defer_depth:
+            return []
+        self._refresh_for_read()
+        nodes = chain(self._functions.values(), self._facts.values(), self._preferences.values())
+        matches = (n for n in nodes if (n.namespace or {}).get("state_slot") in slots)
+        if personal is not None:
+            # Narrow the candidate pool *before* the cap. The normal read
+            # authorization and source checks still run in the pipeline.
+            matches = (n for n in matches if _personal_slot_candidate(n, personal))
+        return copy.deepcopy(heapq.nlargest(
+            limit, matches, key=lambda n: (n.updated_at or n.created_at or "", n.id),
+        ))
+
+    @_with_writer_lock
     def list_facts(
         self,
         offset: int = 0,
@@ -1830,10 +1879,9 @@ class LiteMemoryStore:
         The vector leg is the lite mirror of the postgres
         tsvector+pgvector hybrid: it activates only when an embedder was
         injected via :meth:`set_embedder`, embeds corpus documents lazily
-        on first search, and fuses with the lexical leg on a per-leg
-        normalized scale (each leg's best hit scores 1.0; a document
-        found by both legs takes its best contribution; ties break by
-        ``func_id`` deterministically). Without an embedder the behaviour
+        on first search, and fuses with the lexical leg by adding
+        confidence-weighted normalized scores. Ties break by
+        ``func_id`` deterministically. Without an embedder the behaviour
         is exactly the FTS path.
         """
         self._refresh_for_read()
@@ -1845,7 +1893,9 @@ class LiteMemoryStore:
             # 0.8045-tier harness numbers were built on.
             para_hits = self._search_paragraphs(text, top_k)
             vector_para = self._vector_search_leg(text, top_k=top_k, paragraphs_only=True)
-            merged = self._fuse_search_legs([para_hits, vector_para], top_k)
+            merged = self._fuse_search_legs(
+                [para_hits, vector_para], top_k, hashed_lexical=self._vector_index.hashed_lexical
+            )
             if len(merged) < top_k:
                 merged_ids = {r.func_id for r in merged}
                 results = self._search_with_fallback(text, top_k=top_k)
@@ -1856,9 +1906,9 @@ class LiteMemoryStore:
                 )
             for result in merged:
                 if result.vector_cache is None:
-                    result.vector_cache = self._vector_index.cached_vector(
+                    result.vector_cache = copy.copy(self._vector_index.cached_vector(
                         result.func_id, result.summary
-                    )
+                    ))
             return self._enforce_trust_quota(
                 self._premise_resolution(self._apply_trust_penalty(merged)), top_k
             )[:top_k]
@@ -1886,16 +1936,16 @@ class LiteMemoryStore:
             sparse_leg = self._sparse_search_leg(text, top_k)
             if sparse_leg:
                 legs.append(sparse_leg)
-        fused = self._fuse_search_legs(legs, fetch_k)
+        fused = self._fuse_search_legs(legs, fetch_k, hashed_lexical=self._vector_index.hashed_lexical)
         # Attach already-cached corpus vectors to the fused hits: the
         # retrieval layer's vector pre-fill (and the Reranker behind it)
         # otherwise re-embeds these same projections per query, which
         # was the dominant query-time cost on aggregate-task corpora.
         for result in fused:
             if result.vector_cache is None:
-                result.vector_cache = self._vector_index.cached_vector(
+                result.vector_cache = copy.copy(self._vector_index.cached_vector(
                     result.func_id, result.summary
-                )
+                ))
         resolved = self._enforce_trust_quota(
             self._premise_resolution(self._apply_trust_penalty(fused)), top_k
         )
@@ -2057,6 +2107,7 @@ class LiteMemoryStore:
         """
         self._embedder = embedder
         self._vector_index.set_embedder(embedder)
+        self._vector_snapshot = VectorSnapshot.for_store(self._path, embedder)
 
     def _historical_source_paragraphs(self) -> set[str]:
         """Raw evidence survives edits but is no longer a current answer body.
@@ -2284,9 +2335,14 @@ class LiteMemoryStore:
 
         sup_count = sum(1 for doc_id, _ in documents if self._premise_superseded_node_id(doc_id))
         search_k = self._superseded_overfetch_k(top_k, sup_count, len(documents))
+        snapshot = None if self._commit_defer_depth else self._vector_snapshot
+        if snapshot is None:
+            scores = self._vector_index.search(documents, text, search_k)
+        else:
+            scores = self._vector_index.search(documents, text, search_k, snapshot=snapshot)
         ranked = [
             (doc_id, sim)
-            for doc_id, sim in self._vector_index.search(documents, text, search_k)
+            for doc_id, sim in scores
             if sim > 0.0
         ]
         if not ranked:
@@ -2374,7 +2430,9 @@ class LiteMemoryStore:
         return results
 
     @staticmethod
-    def _fuse_search_legs(legs: list[list[SearchResult]], top_k: int) -> list[SearchResult]:
+    def _fuse_search_legs(
+        legs: list[list[SearchResult]], top_k: int, *, hashed_lexical: bool = False
+    ) -> list[SearchResult]:
         """Confidence-calibrated additive hybrid fusion across retrieval legs.
 
         Each leg normalizes by its maximum score and scales by a confidence
@@ -2387,11 +2445,13 @@ class LiteMemoryStore:
         best: dict[str, SearchResult] = {}
         best_single: dict[str, float] = {}
         fused: dict[str, float] = {}
-        for leg in legs:
+        for position, leg in enumerate(legs):
             leg_max = max((r.relevance_score for r in leg), default=0.0)
             if leg_max <= 0.0:
                 continue
             confidence = min(1.0, (leg_max / 0.45) ** 2)
+            if position == 1 and hashed_lexical and fused:
+                confidence *= lexical_hash_weight(hit.domain for pool in legs for hit in pool)
             for result in leg:
                 if result.relevance_score <= 0.0:
                     continue
@@ -3209,6 +3269,13 @@ class LiteMemoryStore:
                 f"Original error: {exc}"
             ) from exc
 
+    def close_sqlite_writers(self) -> None:
+        """Release lazy handles after draining. Each writer locks against concurrent commits."""
+        for name in ("_authority_writer", "_shadow_writer"):
+            writer = getattr(self, name, None)
+            if writer is not None:
+                writer.close()
+
     def _sqlite_authoritative_commit(
         self, base: LitePair, target: LitePair, *, replace_all: bool = False
     ) -> None:
@@ -3786,6 +3853,7 @@ class LiteMemoryStore:
         # FTS5 sidecar warm; content commits advance _content_version and drop
         # cached signatures so the next read incrementally refreshes once.
         if not self._skip_fts_invalidation:
+            discard_projection(self._path)
             self._content_version += 1
             self._pending_access_deltas.clear()
             self._pending_access_queries = 0

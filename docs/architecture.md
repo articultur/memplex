@@ -20,6 +20,7 @@ capture_identity.py  Capture-only canonical scope keys, typed rekeying and raw-s
 query_pipeline.py    QueryPipeline: 6-stage read-side query execution (service delegate)
 authorization.py     AuthorizationGate: tenant/workspace/user/session ACL ¹
 context.py           Current-source assembly and bounded candidate-only prefetch cache (leaf)
+memory_brief.py      Opt-in session summary from authorized current facts and pinned preferences
 serialization.py     Layer-neutral dataclass→JSON serializer (leaf) ¹
 temporal.py          Bi-temporal fact validity (supersede/as_of) ⁴
 improve.py           Proactive fact maintenance (dedupe/expire/reindex) ⁴
@@ -89,7 +90,16 @@ vector-bearing tables share HNSW ANN for `D <= 2000`; Migration `0009` adds
 `halfvec` HNSW cosine expression indexes and query routing for
 `2000 < D <= 4000` on pgvector >= 0.7),
 with explicit per-table ACL predicates, forced RLS, and positive cosine
-filtering. Inbound sync rows with `embedding IS NULL` can be re-embedded
+filtering. Migration `0011` adds nine partial hash indexes for the user,
+workspace and session branches on those three tables. A transaction-local
+HNSW search budget increases the initial candidate count. For a per-branch
+limit of k the target breadth is 4k on pgvector 0.x and 8k on 1.x, bounded
+to 128–512 and raised to any larger operator setting. The query disables
+pgvector 1.x's default strict iterative scan on its lease only. An explicit
+scan setting remains in effect. Each branch that
+returns fewer than its target rechecks visible records by exact cosine with
+the same ACL and shadowing rules. A filled branch can still be approximate.
+Inbound sync rows with `embedding IS NULL` can be re-embedded
 incrementally via ACL-scoped `PostgresMemoryStore.backfill_missing_embeddings()`
 (wired into `MemplexService.backfill_embeddings()`, `SleepTimeAgent.run_once()`,
 and `BackgroundTask.REFRESH_VECTOR`) without emitting outbox sync echo events.
@@ -103,6 +113,47 @@ Migration `0008` Phase-B paragraph outbound sync triggers + snapshot `UNION ALL`
 give `consolidation.py`, `entity_hubs.py`, and durable sync full PostgreSQL
 parity. Large-corpus (100k+ row) latency under GIN/HNSW/`pg_trgm` still needs
 dedicated production load benchmarking beyond the functional integration tests.
+
+### Retrieval and state
+
+Lite indexes adjacent pairs and individual characters in Chinese, kana and
+Hangul runs. Both function and typed FTS5 tables use the same boundaries.
+The original text remains in the authoritative records. SQLite stores the
+expanded search fields only in a rebuildable sidecar. Reopening a store
+refreshes those fields on the first search.
+
+The Lite vector cache keys each row by ID and a digest of the projected
+text. Small scans can reuse their score matrix and norms. Large scans keep
+rows in immutable NumPy blocks and score only the caller's candidate subset.
+Changing the embedder invalidates dense and sparse caches. By default these
+caches are process-local. `storage/lite/vector_snapshot.py` optionally
+persists one local ONNX matrix per store. Only the live store selects the
+ordered document IDs and text. A digest binds them to the projection, and
+an invalid snapshot falls back to encoding. The writer queue is initialized
+once per store and releases finished jobs so an abandoned store can release
+its worker thread. Shutdown drains queued writes before releasing SQLite
+writer handles. The next commit can reconnect. Standalone SQLite writers
+also release their handles when collected.
+
+`retrieval/current_state.py` recognizes narrow questions about the caller's
+present state. The storage backends can narrow a state-slot lookup to the
+caller before limiting candidates. The query pipeline then checks visibility,
+lineage, trust and injection flags, and uses the source date to prioritize
+an unambiguous report. `temporal.py` shares English and Chinese change
+phrases with slot assignment. Its scope checks keep time-limited roles,
+hypothetical reports and qualified statements from silently replacing an
+older value. A later filter can still remove the preferred hit. The read path
+leaves history intact. Separately, `premise_resolution.py` partitions
+maintenance candidates by identity and visibility before model calls and
+requires explicit replacement evidence to invalidate an older premise.
+
+`retrieval/session_evidence.py` ranks whole sources and passages separately.
+It can retain supporting replies for explicit questions about earlier
+answers. `context.py` re-reads active fields and restores dialogue order
+only when the reconstructed text matches its capture digest. Completed
+host turns retain user and assistant labels. Tool events keep their own
+observation format. See the [evaluation guide](guides/retrieval-evaluation.md)
+for the measurement boundaries.
 
 ### Top-level quick reference
 
@@ -141,7 +192,7 @@ query_explainer.py    Product-facing retrieval trace translator
 query_pipeline.py     QueryPipeline: 6-stage read-side query path delegated from service.query
 readiness_evidence.py G003/G004 fail-closed signed deployment evidence
 release.py            Fail-closed release metadata + artifact contracts
-retrieval/            Search and ranking (bm25, session_evidence, trust_policy, embedding, onnx_bootstrap, multi-path, reranker, dedup)
+retrieval/            Search and ranking (bm25, session_evidence, current_state, trust_policy, embedding, onnx_bootstrap, multi-path, reranker, dedup)
 serialization.py      Layer-neutral dataclass→JSON serializer (leaf) ¹
 service.py            MemplexService orchestration facade
 premise_resolution.py B1 maintenance pass: LLM inference-level stale-supersession stamps ⁴
@@ -233,6 +284,11 @@ Unknown and conflicting dates stay unspecified. Observation capture times and
 factual-capture reference dates can also be displayed. The model-facing view
 shows report dates outside the quoted memories and budgets any guidance about
 cumulative values. The prefetch cache stores IDs and source types only.
+
+[`memory_brief.build_memory_brief()`](guides/memory-brief.md) is a host opt-in.
+It groups eligible owner-bound sources, holds back visible conflicts and passes
+only source IDs to the final renderer. It owns no store, background job or ACL.
+Topic controls and source receipts stay with the requesting host.
 
 `service.assemble_context()` resolves candidate IDs through the scoped committed
 reader and the canonical authorization gate, including current source lineage.

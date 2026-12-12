@@ -19,6 +19,7 @@ import os
 import queue
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -47,25 +48,31 @@ class SingleWriterQueue:
         self._queue: queue.Queue[_Job | None] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._start_lock = threading.Lock()
-        self._writer_ident: int | None = None
         self._closed = False
+        # The thread owns only the mailbox. Keeping a bound self._run as
+        # its target would pin the owner (and the last store) forever.
+        self._stop_writer = weakref.finalize(self, self._queue.put, None)
 
-    def _ensure_thread(self) -> None:
+    def _ensure_thread(self, job: _Job) -> None:
         with self._start_lock:
             if self._closed:
                 raise RuntimeError("single-writer queue is closed")
             if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(
-                    target=self._run, name="lite-single-writer", daemon=True
+                thread = threading.Thread(
+                    target=self._run, args=(self._queue,), name="lite-single-writer", daemon=True
                 )
-                self._thread.start()
+                thread.start()
+                self._thread = thread
+            # Enqueue under the same lock as the close sentinel. A caller
+            # accepted just before close must never wait behind the sentinel.
+            self._queue.put(job)
 
-    def _run(self) -> None:
-        self._writer_ident = threading.get_ident()
+    @staticmethod
+    def _run(mailbox: queue.Queue[_Job | None]) -> None:
         while True:
-            job = self._queue.get()
+            job = mailbox.get()
             if job is None:  # shutdown sentinel
-                self._queue.task_done()
+                mailbox.task_done()
                 return
             try:
                 job.result = job.fn()
@@ -73,7 +80,9 @@ class SingleWriterQueue:
                 job.error = exc
             finally:
                 job.done.set()
-                self._queue.task_done()
+                # Mutation closures normally retain the entire store.
+                del job
+                mailbox.task_done()
 
     def submit(self, fn: Callable[[], Any]) -> Any:
         """Run *fn* on the writer thread and return its result.
@@ -81,11 +90,10 @@ class SingleWriterQueue:
         Raises whatever *fn* raised, on the calling thread. Submissions
         from the writer thread itself execute inline (reentrancy).
         """
-        if self._writer_ident is not None and threading.get_ident() == self._writer_ident:
+        if threading.current_thread() is self._thread:
             return fn()
-        self._ensure_thread()
         job = _Job(fn)
-        self._queue.put(job)
+        self._ensure_thread(job)
         job.done.wait()
         if job.error is not None:
             raise job.error
@@ -125,11 +133,15 @@ class SingleWriterQueue:
                 return
             self._closed = True
             thread = self._thread
+            if thread is None:
+                self._stop_writer.detach()
+                return
+            self._stop_writer()
+        if thread is threading.current_thread():
+            return
         if drain:
             self._queue.join()
-        self._queue.put(None)
-        if thread is not None:
-            thread.join(timeout=30)
+        thread.join(timeout=30)
 
     @property
     def depth(self) -> int:

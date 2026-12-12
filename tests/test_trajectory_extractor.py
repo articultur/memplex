@@ -753,3 +753,25 @@ def test_pre_action_bid_resolution_report_infeasible_and_single_slice_runbook() 
     assert "menuitem 'Export CSV'" in compacted
     assert overlays == ["menuitem 'Export CSV'"]
     assert len(compacted) < len(big_table)
+
+
+def test_identical_controls_at_distinct_visual_states_keep_independent_evidence():
+    def procedure(page, shot):
+        text = (
+            "[trajectory repeat env=workarena]\n"
+            f"[repeat @ https://desk.example/{page}] screenshot=shots/{shot}.png "
+            "action=click(save) thought=save changes obs=button 'Save'"
+        )
+        source = SourceDocument(type="text", content=text, source_type=SourceType.WIKI)
+        result = extract_trajectory_memories(text, source)
+        return next(fn for fn in result.functions if fn.domain == "procedure")
+
+    first = procedure("settings", "a")
+    again = procedure("settings", "a")
+    changed = procedure("settings", "b")
+    elsewhere = procedure("profile", "a")
+    assert first.id == again.id
+    assert len({first.id, changed.id, elsewhere.id}) == 3
+    assert len({first.name_normalized, changed.name_normalized, elsewhere.name_normalized}) == 3
+    assert "shots/b.png" in changed.namespace["screenshot_refs"]
+    assert "shots/a.png" not in changed.namespace["screenshot_refs"]

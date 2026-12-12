@@ -400,3 +400,48 @@ def test_counting_query_boosts_entity_hub_over_equal_score_note():
         "How many times did we mention Atlas Robotics across sessions?", [note_sr, hub_sr]
     )
     assert ranked[0].func_id == "hub-1"
+
+
+def test_trusted_dense_paraphrase_beats_incidental_keyword_with_normalized_maximum():
+    dense = SimpleNamespace(is_dense=True)
+    rows = [
+        SearchResult("noise", "", "", 1.0, "How to wash a silver coin", vector_cache=[0.42, 0.91]),
+        SearchResult("answer", "", "", 0.47, "Ag has the highest electrical conductivity.",
+                     vector_cache=[0.72, 0.69]),
+    ]
+    q = "Which metal carries electricity better than silver?"
+    ranked = Reranker(dense).rerank(q, rows, query_vector=[1, 0])
+    assert ranked[0].func_id == "answer"
+    assert [r.relevance_score for r in rows] == [1.0, 0.47]
+    for exact in ("How to wash a silver coin", "Check the silver_coin() service timeout",
+                  'Find the silver coin in "wash"'):
+        assert Reranker(dense).rerank(exact, rows, query_vector=[1, 0])[0].func_id == "noise"
+    assert Reranker(SimpleNamespace(is_dense=False)).rerank(q, rows, query_vector=[1, 0])[0].func_id == "noise"
+    rows[1].trust_tier = 1
+    assert Reranker(dense).rerank(q, rows, query_vector=[1, 0])[0].func_id == "noise"
+
+
+def test_lexical_hash_is_supporting_evidence_unless_weights_are_custom():
+    hashed = SimpleNamespace(is_dense=False, backend_kind="hashed_lexical")
+    rows = [
+        SearchResult("exact", "", "", 1.0, "saffron inventory at Dublin", vector_cache=[0., 1.]),
+        SearchResult("generic", "", "", 0.65, "paperback inventory", vector_cache=[1., 0.]),
+    ]
+    ranker = Reranker(hashed)
+    query = "Dublin saffron inventory"
+    assert ranker.rerank(query, rows, query_vector=[1., 0.])[0].func_id == "exact"
+    custom = {**ranker.weights, "frequency": 0.0, "recency_decay": 0.25}
+    assert Reranker(hashed, weights=custom).rerank(query, rows, query_vector=[1., 0.])[0].func_id == "generic"
+    assert ranker.weights["semantic_similarity"] == .30
+    assert [r.relevance_score for r in rows] == [1.0, .65]
+
+
+def test_trajectory_repetition_preserves_step_level_ranking():
+    ranker = Reranker(SimpleNamespace(is_dense=False, backend_kind="hashed_lexical"))
+    rows = [
+        SearchResult("open", "Export logs", "procedure", 1.0, "Open menu", vector_cache=[0., 1.]),
+        SearchResult("save", "Export logs", "procedure", .65, "Save report", vector_cache=[1., 0.]),
+    ]
+    assert ranker.rerank("save report", rows, query_vector=[1., 0.])[0].func_id == "save"
+    rows[0].domain = "other"
+    assert ranker.rerank("save report", rows, query_vector=[1., 0.])[0].func_id == "open"

@@ -6,13 +6,15 @@ import re
 import threading
 from collections import OrderedDict
 from collections.abc import Hashable, Iterable, Mapping
+from dataclasses import replace
 from datetime import date, datetime
+from itertools import islice, zip_longest
 from typing import Any
 from weakref import WeakKeyDictionary
 
 from memplex.auth import LOCAL_DEVELOPMENT_SUBJECT_ID
 from memplex.models import SearchResult, SourceType
-from memplex.retrieval.bm25 import local_bm25_search
+from memplex.retrieval.bm25 import _filter_query_terms, _tokenize_search_text, local_bm25_search
 
 _SPEAKER = re.compile(r"^(user|human|用户|使用者|assistant|agent|助手|助理)[ \t]*[:：]", re.IGNORECASE | re.MULTILINE)
 _USER_SPEAKERS = frozenset({"user", "human", "用户", "使用者"})
@@ -78,8 +80,12 @@ _DISTINCT_EVENTS = re.compile(r"\b(?:across|combined|each event|all the events|b
                               r"|各次|分别|每场|当时|在此之前", re.IGNORECASE)
 _TEMPORAL = re.compile(
     r"\b(?:before|after|first|earlier|ago|since|between|last (?:week|month|year)|when|"
+    r"most recent(?:ly)?|how long|how many (?:minutes|hours|days|weeks|months|years)|"
+    r"(?:which|what) (?:day|date|month|year)|(?:in what|in which|chronological) order|"
+    r"(?:what|which) (?:is|was) the order of|"
     r"chang(?:e|ed)|updat(?:e|ed)|switch(?:ed)?|migrat(?:e|ed)|mov(?:e|ed)\s+to|replac(?:e|ed)|latest\s+state)\b"
-    r"|之前|之后|最早|多久|上周|上个月|何时|变更|改成|换成|迁移到|最新状态",
+    r"|之前|之后|最早|多久|上周|上个月|何时|变更|改成|换成|迁移到|最新状态|最近一次|先后顺序|"
+    r"哪[天年月]|(?:多少|几)(?:天|周|个月|年|小时|分钟)",
     re.IGNORECASE,
 )
 _SOURCE_DATE = re.compile(r"(?:session date|conversation date|会话日期|对话日期)\s*[:：]\s*"
@@ -220,7 +226,7 @@ def session_coverage(ranked: list[SearchResult], sessions: Mapping[str, Hashable
 
 def has_dialogue(rows: Iterable[dict[str, Any]]) -> bool:
     """Recognize captured exchanges without relying on a host or import format."""
-    return has_dialogue_texts(row["raw_text"] for row in rows)
+    return has_dialogue_texts(row["raw_text"] for row in rows if not row.get("is_trajectory"))
 
 
 def _source_group(row: dict[str, Any]) -> tuple[Any, ...]:
@@ -320,7 +326,7 @@ def _dense_rank_items(
     try:
         embed_query = getattr(embedder, "embed_query", None)
         qvec = _coerce_float_vec(embed_query(query) if callable(embed_query) else embedder.embed(query))
-        if not qvec:
+        if not qvec or not any(qvec):
             return []
         doc_texts = [body[:2000] for _, body in bounded]
         dvecs = _embed_session_docs_cached(embedder, doc_texts)
@@ -362,24 +368,203 @@ def _fuse_session_legs(
     return [(items[key][0], items[key][1], scores[key] * (k + 1)) for key in ordered[:limit]]
 
 
+_USER_LINE = re.compile(
+    r"^[ \t]*(?:\[[^\]\n]{1,160}\][ \t]*)?(?:user|human|用户|使用者)[ \t]*[:：][ \t]*([^\r\n]*)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+_FAMILY_TERMS = {
+    "siblings": "brother brothers sister sisters",
+    "children": "child son sons daughter daughters kids",
+    "parents": "father mother mom dad mum",
+    "grandparents": "grandfather grandmother grandma grandpa",
+    "孩子": "儿子 女儿",
+    "父母": "父亲 母亲 爸爸 妈妈",
+    "兄弟姐妹": "哥哥 弟弟 姐姐 妹妹",
+}
+_SOFTWARE_RELATION = re.compile(
+    r"\b(?:tree|nodes?|director(?:y|ies)|process(?:es)?|threads?|classes?|commits?|dom|elements?|folders?)\b"
+    r"|进程|节点|目录|线程", re.IGNORECASE,
+)
+_AGE_QUESTION = re.compile(
+    r"\b(?:how old|age|older than|younger than|years? (?:older|younger)|years? (?:will|would) \w+ be)\b"
+    r"|几岁|多大|年龄|年纪", re.IGNORECASE,
+)
+_PERSONAL_AGE = re.compile(
+    r"\bi(?:['’]m| am) (?:now |already )?(?:[1-9]\d?|1[01]\d)(?=\s*(?:[,;.!]|$|years? old\b))"
+    r"|我(?:今年|已经|刚满)?\d{1,3}岁", re.IGNORECASE,
+)
+
+
+def _personal_terms(query: str) -> list[str]:
+    if not asks_about_user(query) or _SOFTWARE_RELATION.search(query):
+        return []
+    extra = []
+    words = set(re.findall(r"[a-z]+", query.lower()))
+    for family, roles in _FAMILY_TERMS.items():
+        if family in words or (not family.isascii() and family in query):
+            extra.extend(roles.split())
+    if _AGE_QUESTION.search(query):
+        extra.extend(("age", "birthday", "born", "turned", "turning", "old", "生日", "岁"))
+    return extra
+
+
+def _session_topic(topic: str, *, query: str = "") -> str:
+    """Expand inflections and personal categories only on the session retrieval leg."""
+    terms = topic.split()
+    extra: dict[str, None] = {}
+    for word in terms:
+        if len(word) < 5 or not word.isascii() or not word.isalpha():
+            continue
+        if word.endswith("ies"):
+            extra[word[:-3] + "y"] = None
+        elif word.endswith(("ches", "shes", "sses", "xes", "zes")):
+            extra[word[:-2]] = None
+        elif word.endswith("s") and not word.endswith(("ss", "us", "is", "ous")):
+            extra[word[:-1]] = None
+        elif word.endswith("ied"):
+            extra[word[:-3] + "y"] = None
+        elif word.endswith(("ing", "ed")):
+            stem = word[:-3] if word.endswith("ing") else word[:-2]
+            if len(stem) >= 3:
+                extra[stem] = extra[stem + "e"] = None
+                if len(stem) > 3 and stem[-1] == stem[-2]:
+                    extra[stem[:-1]] = None
+    for alias in _personal_terms(query):
+        extra[alias] = None
+    originals = set(terms)
+    return " ".join([*terms, *(term for term in extra if term not in originals)])
+
+
+def _report_span(body: str, terms: set[str]) -> str:
+    """Keep the contiguous original span from the first to last relevant user turn."""
+    start = end = None
+    for match in _USER_LINE.finditer(body):
+        if not terms.intersection(_tokenize_search_text(match[1])) and not (
+            "age" in terms and _PERSONAL_AGE.search(match[1])
+        ):
+            continue
+        if start is None:
+            start = match.start()
+        next_turn = _SPEAKER.search(body, match.end())
+        end = next_turn.start() if next_turn else len(body)
+    return body[start:end].rstrip() if start is not None else body
+
+
+_ANSWER_RECALL = re.compile(
+    r"\b(?:you (?:previously |originally |had )?(?:mentioned|replied|wrote|suggested|recommended|"
+    r"answered|explained|provided|listed|gave|proposed|said|told)|your (?:earlier |previous )?"
+    r"(?:answer|response|suggestion|recommendation|reply)|did you (?:recommend|suggest|say|mention|list)|"
+    r"our (?:previous|earlier|last|prior) (?:conversation|discussion|chat))\b"
+    r"|你(?:上次|刚才|之前|当时|曾经)?(?:说过|建议|提到|列出|推荐|回答|给出)|你(?:上次|之前)?的(?:答复|建议|回复)",
+    re.IGNORECASE,
+)
+_ASSISTANT_LINE = re.compile(r"^(?:assistant|agent|助手|助理)[ \t]*[:：]", re.IGNORECASE | re.MULTILINE)
+
+
+def _asks_for_reply(query: str) -> bool:
+    """Recall the other speaker's response, even after a first-person preface."""
+    return bool(_ANSWER_RECALL.search(query)) and not re.search(
+        r"\b(?:did I|I (?:mentioned|said|told|reported|chose|bought|decided)|my own)\b|我(?:说过|提到|决定|选择|买了)",
+        query, re.IGNORECASE,
+    )
+
+
+def fit_session_reports(
+    results: list[SearchResult], session_ids: set[str], query: str, max_tokens: int,
+) -> tuple[list[SearchResult], bool]:
+    """Trim surrounding dialogue only when entire sources would otherwise be lost."""
+    if len(session_ids) < 2 or not asks_about_user(query) or _asks_for_reply(query):
+        return results, False
+    costs = [max(r.token_estimate, len(r.summary) // 4 + 1) for r in results]
+    excess = sum(costs) - max_tokens
+    if excess <= 0:
+        return results, False
+    terms = set(_filter_query_terms(_tokenize_search_text(_session_topic(conversation_subject(query), query=query))))
+    options = []
+    for i, hit in enumerate(results):
+        if hit.func_id not in session_ids or hit.token_estimate > len(hit.summary) // 4 + 1:
+            continue
+        snippet = _report_span(hit.summary, terms)
+        saving = costs[i] - (len(snippet) // 4 + 1)
+        if saving > 0:
+            options.append((saving, i, snippet))
+    fitted = list(results)
+    for saving, i, snippet in sorted(options, reverse=True):
+        fitted[i] = replace(results[i], summary=snippet, token_estimate=costs[i] - saving)
+        excess -= saving
+        if excess <= 0:
+            break
+    return fitted, bool(options)
+
+
+def _rank_session_field(
+    topic: str, bodies: dict[Any, str], *, user_weight: float,
+) -> list[tuple[Any, str, float]]:
+    """Score full text and first-hand statements, returning only original bodies.
+
+    Speaker labels are relevance hints within the already visible corpus.
+    They never supply an identity, trust tier or permission.
+    """
+    keys = {key: key for key in bodies}
+    # A statement like "I'm 35." need not contain the noun "age".
+    # Index the hint only for age questions, never emit it as source text.
+    projected = bodies
+    if user_weight and "age" in topic.split():
+        projected = {
+            key: body + " age" if any(_PERSONAL_AGE.search(t) for t in _USER_LINE.findall(body)) else body
+            for key, body in bodies.items()
+        }
+    ranked = local_bm25_search(
+        text=topic, functions=keys, top_k=len(keys), bm25_only=True, text_factory=projected.__getitem__,
+    )
+    if projected is not bodies:
+        ranked = [(key, bodies[key], score) for key, _, score in ranked]
+    if not user_weight or not ranked:
+        return ranked
+    reports = {key: report for key, body in bodies.items() if (report := "\n".join(_USER_LINE.findall(body)))}
+    if not reports:
+        return ranked
+    evidence = local_bm25_search(
+        text=topic, functions={key: key for key in reports},
+        top_k=len(reports), bm25_only=True, text_factory=reports.__getitem__,
+    )
+    bonus = {key: score * user_weight for key, _, score in evidence}
+    scored = [(key, body, score + bonus.get(key, 0.0)) for key, body, score in ranked]
+    scored.sort(key=lambda item: item[2], reverse=True)
+    return scored
+
+
+def _dense_passage_candidates(
+    selected: list[tuple[dict[str, dict[str, Any]], str, float]], limit: int,
+) -> list[tuple[dict[str, Any], str]]:
+    # Interleave sources before applying the neural budget. A single long
+    # transcript must not monopolise every embedding slot.
+    waves = zip_longest(*(group.values() for group, _, _ in selected))
+    rows = (row for wave in waves for row in wave if row is not None)
+    return [(row, row["raw_text"]) for row in islice(rows, limit)]
+
+
 def _select_best_passage_per_group(
     text: str,
     topic: str,
     selected: list[tuple[dict[str, dict[str, Any]], str, float]],
     *,
     embedder: Any | None = None,
+    supporting: list[tuple[dict[str, Any], str]] | None = None,
 ) -> dict[tuple[Any, ...], tuple[dict[str, Any], str]]:
     candidates = {pid: row for group, _, _ in selected for pid, row in group.items()}
-    ranked = local_bm25_search(
-        text=topic,
-        functions=candidates,
-        top_k=len(candidates),
-        bm25_only=True,
-        text_factory=lambda row: row["raw_text"],
+    reply = _asks_for_reply(text)
+    user_question = asks_about_user(text) and not reply
+    lexical = _rank_session_field(
+        topic, {pid: row["raw_text"] for pid, row in candidates.items()},
+        user_weight=2.0 if user_question else 0.0,
     )
+    ranked = [(candidates[pid], body, score) for pid, body, score in lexical]
     dense_passages = _dense_rank_items(
         text,
-        [(row, row["raw_text"]) for row in candidates.values()],
+        _dense_passage_candidates(selected, 256),
         embedder,
         min_cosine=0.15,
         max_items=256,
@@ -395,22 +580,40 @@ def _select_best_passage_per_group(
             if row["id"] not in seen_ids:
                 combined.append((row, body, 2.0 * dscore))
         ranked = combined
-    user_question = asks_about_user(text)
     quantity = requested_quantity(text)
-    if user_question or quantity is not None:
+    if reply or user_question or quantity is not None:
 
         def passage_score(item: tuple[dict[str, Any], str, float]) -> float:
             _, body, score = item
+            if reply and _USER_LINE.search(body) and not _ASSISTANT_LINE.search(body):
+                score *= 0.2
             if user_question and starts_with_user_turn(body):
                 score *= 1.4
-            return score * quantity_report_weight(body, quantity) if quantity is not None else score
+            if quantity is None:
+                return score
+            report = "\n".join(_USER_LINE.findall(body)) if user_question else ""
+            weight = quantity_report_weight(report or body, quantity)
+            # A user question can repeat every query term without reporting
+            # anything. Do not compound the first-person bonus in that case.
+            if report and weight < 1.0:
+                weight *= 0.5
+            return score * weight
 
         ranked.sort(key=passage_score, reverse=True)
     elif dense_passages:
         ranked.sort(key=lambda item: item[2], reverse=True)
     best: dict[tuple[Any, ...], tuple[dict[str, Any], str]] = {}
+    lead = _source_group(next(iter(selected[0][0].values()))) if selected else None
     for row, body, _ in ranked:
-        best.setdefault(_source_group(row), (row, body))
+        key = _source_group(row)
+        if key not in best:
+            best[key] = row, body
+        elif (
+            supporting is not None and key == lead and reply and len(supporting) < 2
+            and body != best[key][1] and all(body != prior for _, prior in supporting)
+            and (_ASSISTANT_LINE.search(body) or not _USER_LINE.search(body))
+        ):
+            supporting.append((row, body))
     return best
 
 
@@ -435,27 +638,20 @@ def rank_session_passages(
         groups.setdefault(_source_group(row), {})[row["id"]] = row
     if len(groups) < 2 and not conversations_only:
         return []
-    topic = collection_subject(text) or conversation_subject(text)
-    bm25_selected = local_bm25_search(
-        text=topic,
-        functions=groups,
-        top_k=limit,
-        bm25_only=True,
-        text_factory=lambda group: "\n".join(row["raw_text"] for row in group.values()),
-    )
-    ordered_groups = sorted(groups.values(), key=_group_recency_key, reverse=True)
-    dense_selected = _dense_rank_items(
-        text,
-        [
-            (group, "\n".join(row["raw_text"] for row in group.values()))
-            for group in ordered_groups
-        ],
-        embedder,
-    )
+    topic = _session_topic(collection_subject(text) or conversation_subject(text), query=text)
+    bodies = {key: "\n".join(row["raw_text"] for row in group.values()) for key, group in groups.items()}
+    personal = asks_about_user(text) and not _asks_for_reply(text)
+    lexical = _rank_session_field(topic, bodies, user_weight=1.0 if personal else 0.0)
+    bm25_selected = [(groups[key], body, score) for key, body, score in lexical[:limit]]
+    dense_selected = []
+    if getattr(embedder, "is_dense", False):
+        recent = sorted(groups, key=lambda key: _group_recency_key(groups[key]), reverse=True)
+        dense_selected = _dense_rank_items(text, [(groups[key], bodies[key]) for key in recent[:128]], embedder)
     selected = _fuse_session_legs(bm25_selected, dense_selected, limit)
     if conversations_only and not any(has_dialogue(group.values()) for group, _, _ in selected):
         return []
-    best = _select_best_passage_per_group(text, topic, selected, embedder=embedder)
+    supporting: list[tuple[dict[str, Any], str]] = []
+    best = _select_best_passage_per_group(text, topic, selected, embedder=embedder, supporting=supporting)
     hits: list[SearchResult] = []
     dated_query = needs_source_dates(text)
     for group, _, score in selected:
@@ -478,4 +674,13 @@ def rank_session_passages(
                 report_date_reference=report_date_reference(group.values()) if dated_query else None,
             )
         )
-    return hits
+    # A long answer can span several independently authorized paragraphs.
+    # Keep at least two sources ahead of continuations and never join IDs.
+    if hits and supporting and has_dialogue(selected[0][0].values()):
+        for pos, (row, body) in enumerate(supporting, 2):
+            hits.insert(pos, replace(
+                hits[0], func_id=row["id"], name=body[:50], summary=body,
+                trust_tier=row.get("trust_tier", 3), created_at=row.get("created_at"),
+                updated_at=row.get("created_at"),
+            ))
+    return hits[:limit]

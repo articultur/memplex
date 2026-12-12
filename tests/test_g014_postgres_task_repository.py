@@ -43,16 +43,16 @@ def _task(task_id: str, *, max_retries: int = 1) -> TaskInfo:
 
 
 def test_0006_is_packaged_and_catalogue_verified(pg_function_dsn: str) -> None:
-    assert [(item.version, item.name) for item in discover_migrations()][-1] == (
-        10,
-        "functions_hnsw_index",
-    )
+    assert [(item.version, item.name) for item in discover_migrations()][-2:] == [
+        (10, "functions_hnsw_index"),
+        (11, "visibility_scope_indexes"),
+    ]
 
     runner = PostgresMigrationRunner(pg_function_dsn)
     applied = runner.apply()
 
     assert applied.state == "ready"
-    assert applied.current_version == 10
+    assert applied.current_version == 11
     assert runner.plan().state == "ready"
 
 

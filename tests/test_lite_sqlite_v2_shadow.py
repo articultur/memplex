@@ -8,6 +8,7 @@ and produces a row-for-row mirror that lite_v2_diff verifies as EQUAL.
 import json
 import os
 import sqlite3
+from contextlib import closing
 
 os.environ.setdefault("MEMPLEX_STORAGE_BACKEND", "lite")
 
@@ -30,19 +31,19 @@ def test_flush_and_row_shape(tmp_path):
     assert writer.flush_state(nodes, events, generation=7)
     writer.close()
 
-    conn = sqlite3.connect(str(tmp_path / "shadow_v2.sqlite3"))
-    rows = list(
-        conn.execute("SELECT id, kind, payload_json, content_hash FROM memories ORDER BY id")
-    )
+    with closing(sqlite3.connect(str(tmp_path / "shadow_v2.sqlite3"))) as conn:
+        rows = list(
+            conn.execute("SELECT id, kind, payload_json, content_hash FROM memories ORDER BY id")
+        )
+        events_out = [json.loads(r[0]) for r in conn.execute("SELECT event_json FROM change_log")]
+        generation = conn.execute("SELECT value FROM meta WHERE key='generation'").fetchone()
     assert [r[0] for r in rows] == ["f1", "x1"]
     assert rows[0][1] == "function" and rows[1][1] == "fact"
     import hashlib
 
     expected_hash = hashlib.sha256(rows[0][2].encode()).hexdigest()
     assert rows[0][3] == expected_hash
-    events_out = [json.loads(r[0]) for r in conn.execute("SELECT event_json FROM change_log")]
     assert events_out == events
-    generation = conn.execute("SELECT value FROM meta WHERE key='generation'").fetchone()
     assert generation[0] == "7"
 
 
@@ -51,8 +52,8 @@ def test_flush_is_replace_all(tmp_path):
     writer.flush_state({"function": [{"id": "f1", "name": "v1"}]}, [], generation=1)
     assert writer.flush_state({"function": [{"id": "f2", "name": "v2"}]}, [], generation=2)
     writer.close()
-    conn = sqlite3.connect(str(tmp_path / "shadow_v2.sqlite3"))
-    ids = [r[0] for r in conn.execute("SELECT id FROM memories")]
+    with closing(sqlite3.connect(str(tmp_path / "shadow_v2.sqlite3"))) as conn:
+        ids = [r[0] for r in conn.execute("SELECT id FROM memories")]
     assert ids == ["f2"], "stale shadow rows must not survive a flush"
 
 
@@ -182,6 +183,34 @@ def test_end_to_end_shadow_matches_pair(tmp_path, monkeypatch, capsys):
     spec.loader.exec_module(diff)
     monkeypatch.setattr("sys.argv", ["lite_v2_diff.py", str(store_dir)])
     assert diff.main() == 0, f"diff gate failed:\n{capsys.readouterr().out}"
+
+
+@pytest.mark.parametrize("broken", [True, False])
+def test_shadow_diff_releases_database_after_success_or_error(tmp_path, monkeypatch, broken):
+    from scripts import lite_v2_diff
+
+    path = tmp_path / "shadow_v2.sqlite3"
+    (tmp_path / "memory.json").write_text("{}", encoding="utf-8")
+    if not broken:
+        writer = ShadowSqliteWriter(path)
+        try:
+            assert writer.flush_state({}, [], generation=1)
+        finally:
+            writer.close()
+
+    handle = sqlite3.connect(path)
+    monkeypatch.setattr(sqlite3, "connect", lambda *_args, **_kwargs: handle)
+    monkeypatch.setattr("sys.argv", ["lite_v2_diff.py", str(tmp_path)])
+    try:
+        if broken:
+            with pytest.raises(sqlite3.OperationalError):
+                lite_v2_diff.main()
+        else:
+            assert lite_v2_diff.main() == 0
+        with pytest.raises(sqlite3.ProgrammingError):
+            handle.execute("SELECT 1")
+    finally:
+        handle.close()
 
 
 def test_authority_read_reconstructs_pair(tmp_path, monkeypatch):

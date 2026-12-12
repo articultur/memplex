@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -79,17 +80,19 @@ def main() -> int:
         return 2
 
     pair = _pair_records(memory_path)
-    conn = sqlite3.connect(str(shadow_path))
-    rows = {
-        (str(row[1]), str(row[0])): {
-            "kind": str(row[1]),
-            "payload": str(row[2]),
-            "hash": str(row[3]),
+    with closing(sqlite3.connect(str(shadow_path))) as conn:
+        rows = {
+            (str(row[1]), str(row[0])): {
+                "kind": str(row[1]),
+                "payload": str(row[2]),
+                "hash": str(row[3]),
+            }
+            for row in conn.execute("SELECT id, kind, payload_json, content_hash FROM memories")
         }
-        for row in conn.execute("SELECT id, kind, payload_json, content_hash FROM memories")
-    }
-    shadow_events = [str(r[0]) for r in conn.execute("SELECT event_json FROM change_log ORDER BY seq")]
-    generation = conn.execute("SELECT value FROM meta WHERE key = 'generation'").fetchone()
+        shadow_events = [
+            str(r[0]) for r in conn.execute("SELECT event_json FROM change_log ORDER BY seq")
+        ]
+        generation = conn.execute("SELECT value FROM meta WHERE key = 'generation'").fetchone()
 
     mismatch = 0
     only_pair = sorted(set(pair) - set(rows))

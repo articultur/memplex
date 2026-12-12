@@ -29,6 +29,7 @@ from memplex.storage.migrations._constants import (
     _MAX_HNSW_VECTOR_DIM,
     _MAX_VECTOR_DIM,
     _PREFS_SEARCH_TSV_GENERATION_DIGEST,
+    _SCOPE_INDEXES,
     _SEARCH_TSV_GENERATION_DIGEST,
     _SYNC_FUNCTIONS,
     _SYNC_TABLES,
@@ -124,6 +125,19 @@ def _index_signature(
 
 
 _INDEX_SIGNATURES: Final[dict[str, tuple[bool, str, bool, tuple[str, ...], tuple[str, ...], str, str]]] = {
+    **{
+        name: _index_signature(
+            unique=False,
+            method="hash",
+            keys=(key,),
+            definition=(
+                f"CREATE INDEX {name} ON {table} USING hash ({key}) "
+                f"WHERE visibility = '{scope}'::text"
+            ),
+            predicate=f"(visibility = '{scope}'::text)",
+        )
+        for name, (table, scope, key) in _SCOPE_INDEXES.items()
+    },
     "fts_functions_idx": _index_signature(
         unique=False,
         method="gin",
@@ -695,6 +709,7 @@ def _required_core_indexes(
     include_typed_lexical_indexes: bool = False,
     include_trgm_indexes: bool = False,
     include_halfvec_hnsw_indexes: bool = False,
+    include_scope_indexes: bool = False,
 ) -> dict[str, set[str]]:
     indexes = {
         "memplex_functions": {
@@ -713,6 +728,9 @@ def _required_core_indexes(
         "memplex_paragraphs": {"memplex_paragraphs_tenant_idx"},
         "memplex_changelog": {"memplex_changelog_tenant_idx"},
     }
+    if include_scope_indexes:
+        for name, (table, _, _) in _SCOPE_INDEXES.items():
+            indexes[table].add(name)
     if include_integrity_indexes:
         indexes["memplex_functions"] |= {
             "memplex_functions_workspace_normalized_name_key",
@@ -1166,7 +1184,7 @@ def _matches_post_core(
     snapshot: dict[str, Any],
     *,
     require_typed_vectors: bool = False,
-) -> tuple[str, bool, int | None, bool, bool, bool] | None:
+) -> tuple[str, bool, int | None, bool, bool, bool, bool] | None:
     # memplex_paragraphs (0007) is optional during classification: a
     # fully-migrated v6 schema (adoption-test intermediate states, and
     # any pre-0007 deployment snapshot) must stay recognisable, while a
@@ -1225,6 +1243,13 @@ def _matches_post_core(
     )
     if include_halfvec_hnsw is None:
         return None
+    # Any matching name commits the catalogue to the complete v11 set.
+    # _index_matches verifies the table, method, predicate, keys and owner.
+    scope_indexes = any(
+        row[0] in _SCOPE_INDEXES for name in validating for row in tables[name]["indexes"]
+    )
+    if scope_indexes and not has_typed_lexical:
+        return None
     vector_ext_schema = (
         snapshot["vector_extension"][0] if snapshot.get("vector_extension") is not None else None
     )
@@ -1241,6 +1266,7 @@ def _matches_post_core(
                         include_typed_lexical_indexes=has_typed_lexical,
                         include_trgm_indexes=include_trgm_indexes,
                         include_halfvec_hnsw_indexes=include_halfvec_hnsw,
+                        include_scope_indexes=scope_indexes,
                     )
                     if all(
                         _has_sequential_attnums(tables[table_name])
@@ -1314,6 +1340,7 @@ def _matches_post_core(
                             include_edge_integrity,
                             has_typed_lexical,
                             include_functions_hnsw,
+                            scope_indexes,
                         )
     return None
 
@@ -1831,6 +1858,10 @@ def _allowed_adoption_baselines(current_variant: str) -> frozenset[str]:
     A final runtime feedback layout cannot show whether feedback already existed
     before 0003, so only its two documented runtime ancestors are accepted.
     """
+    if "_scope_indexes_v11_vector_" in current_variant:
+        return _allowed_adoption_baselines(current_variant.replace("_scope_indexes_v11_vector_", "_vector_", 1))
+    if current_variant.endswith("_scope_indexes_v11"):
+        return _allowed_adoption_baselines(current_variant.removesuffix("_scope_indexes_v11"))
     if "_functions_hnsw_v10_vector_" in current_variant:
         return _allowed_adoption_baselines(
             current_variant.replace("_functions_hnsw_v10_vector_", "_vector_", 1)

@@ -19,6 +19,7 @@ PYTHON_VERSIONS = tuple(
     if item.strip()
 )
 PACKAGED_ASSETS = (
+    "core/dictionaries/base_terms.yaml",
     "_plugin/.claude-plugin/plugin.json",
     "_plugin/.codex-plugin/plugin.json",
     "_plugin/.mcp.json",
@@ -149,7 +150,7 @@ def test_wheel_fresh_install_reinstall_assets_and_uninstall_are_isolated(
     )
     payload = json.loads(smoke.stdout)
     assert payload["version"] == "3.4.1"
-    assert payload["migrations"] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert payload["migrations"] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     assert payload["assets"] == {
         name: hashlib.sha256((PROJECT_ROOT / "memplex" / name).read_bytes()).hexdigest()
         for name in PACKAGED_ASSETS
@@ -207,11 +208,21 @@ def test_sdist_installs_in_isolated_python_environment(
         env=env,
     )
     result = _run(
-        [str(python), "-c", "import importlib.metadata as m; print(m.version('memplex'))"],
+        [
+            str(python),
+            "-I",
+            "-c",
+            (
+                "from importlib.metadata import version; "
+                "from memplex.core.dictionaries import TermDictionary; "
+                "d = TermDictionary(); "
+                "print(version('memplex'), d.get_canonical('支付'), d.get_canonical('account'))"
+            ),
+        ],
         cwd=tmp_path,
         env=env,
     )
-    assert result.stdout.strip() == "3.4.1"
+    assert result.stdout.strip() == "3.4.1 payment user"
 
 
 def test_npm_tgz_fresh_install_reinstall_dry_run_and_uninstall_are_isolated(

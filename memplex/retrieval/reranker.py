@@ -54,6 +54,7 @@ def _recency_timestamp(value: datetime | str | None) -> float:
 
 from typing import TYPE_CHECKING, Any, ClassVar, Optional
 
+from memplex.config import RerankerConfig
 from memplex.intent import (
     is_counting_query,
     is_multi_session_query,
@@ -61,6 +62,7 @@ from memplex.intent import (
     is_procedural_query,
 )
 from memplex.models import SearchResult, SourceType
+from memplex.retrieval.bm25 import _filter_query_terms, _tokenize_search_text, lexical_hash_weight
 from memplex.retrieval.embedding import EmbeddingService, Vector
 from memplex.retrieval.session_evidence import asks_about_user, starts_with_user_turn
 
@@ -142,6 +144,34 @@ def cosine_similarity(a: Vector, b: Vector) -> float:
 # ── 6-dimensional Reranker ────────────────────────────────────────────
 
 
+_EXACT_LOOKUP = re.compile(r'[\x60"_/\\]|[a-zA-Z]\d|\w[.:]\w|\w\(\)|[a-z][A-Z]')
+
+
+_DEFAULT_WEIGHTS = RerankerConfig().weights
+
+
+def _semantic_transfer(query: str, results: list[SearchResult], weights: dict[str, float]) -> float:
+    """Calibrate the default hybrid weights when no candidate covers the query.
+
+    Relative-max fusion can assign 1.0 to a single incidental word. Scale
+    that signal by squared best term coverage and transfer only the residual
+    to dense cosine. Preserve custom weights, identifier searches, and raw
+    relevance penalties in any pool containing lower-trust sources.
+    """
+    if weights != _DEFAULT_WEIGHTS or _EXACT_LOOKUP.search(query) or any(hit.trust_tier < 3 for hit in results):
+        return 0.0
+    terms = set(_filter_query_terms(_tokenize_search_text(query)))
+    if len(terms) < 3:
+        return 0.0
+    best = 0
+    for hit in results:
+        words = _tokenize_search_text(f"{hit.name} {hit.summary[:2000]}")
+        best = max(best, len(terms.intersection(words)))
+        if best == len(terms):
+            return 0.0
+    return weights["raw_relevance"] * (1.0 - (best / len(terms)) ** 2)
+
+
 class Reranker:
     """Multi-path retrieval result re-ranker.
 
@@ -180,14 +210,7 @@ class Reranker:
     ) -> None:
         self.embedder = embedding_service
         self.storage = storage
-        self.weights = weights or {
-            "raw_relevance": 0.25,
-            "semantic_similarity": 0.30,
-            "recency_decay": 0.15,
-            "source_authority": 0.10,
-            "frequency": 0.10,
-            "confidence": 0.10,
-        }
+        self.weights = weights or _DEFAULT_WEIGHTS.copy()
         # Exponential recency half-life in days (Mnemosyne-style knob):
         # score = exp(-days_since_update / halflife).
         self.recency_halflife_days = max(1e-6, float(recency_halflife_days))
@@ -231,6 +254,12 @@ class Reranker:
         node_map: dict[str, Any] = self._hydrate_nodes(results)
 
         scored: list[tuple[float, float, SearchResult]] = []
+        transfer = 0.0
+        if getattr(self.embedder, "is_dense", False) is True and any(query_vector):
+            transfer = _semantic_transfer(query, results, self.weights)
+        elif self.weights == _DEFAULT_WEIGHTS and getattr(self.embedder, "backend_kind", None) == "hashed_lexical":
+            share = lexical_hash_weight(hit.domain for hit in results)
+            transfer = (share - 1.0) * self.weights["semantic_similarity"]
 
         for r in results:
             # 1. Raw relevance from the retrieval path
@@ -267,8 +296,8 @@ class Reranker:
 
             # Weighted sum
             final_score = (
-                raw_score * self.weights["raw_relevance"]
-                + semantic_score * self.weights["semantic_similarity"]
+                raw_score * (self.weights["raw_relevance"] - transfer)
+                + semantic_score * (self.weights["semantic_similarity"] + transfer)
                 + recency_score * self.weights["recency_decay"]
                 + source_weight * self.weights["source_authority"]
                 + frequency_score * self.weights["frequency"]

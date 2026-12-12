@@ -61,8 +61,9 @@ extractors = [
     "pytesseract>=0.3.10,<1",
 ]
 vector = [
-    "memplex[embedding]",
-    "chromadb>=0.4.0,<2",
+    # The Chroma adapter remains available for separately managed drivers.
+    # Avoid distributing the unpatched chromadb -> orjson chain (SECURITY.md).
+    "memplex[embedding,local-onnx]",
 ]
 # Zero-PyTorch local ONNX dense backend (``MEMPLEX_EMBEDDING_MODEL=local-onnx``
 # or auto-discovered ``~/.cache/memplex/onnx`` under ``model="default"``).
@@ -276,6 +277,7 @@ files = [
     "memplex/processing/merger/conflict_resolver.py",
     "memplex/retrieval/__init__.py",
     "memplex/retrieval/bm25.py",
+    "memplex/retrieval/current_state.py",
     "memplex/retrieval/onnx_bootstrap.py",
     "memplex/retrieval/session_evidence.py",
     "memplex/retrieval/trust_policy.py",
@@ -317,6 +319,7 @@ files = [
     "memplex/peer_mesh_transport.py",
     "memplex/premise_resolution.py",
     "memplex/storage/lite/single_writer.py",
+    "memplex/storage/lite/vector_snapshot.py",
 ]
 # Deliberately outside the gate (only 3 numpy-2.x Python>=3.12 stub modules
 # remain): memplex/retrieval/{embedding,dedup}.py and
@@ -338,6 +341,7 @@ memplex = "memplex:main"
 include = ["memplex*"]
 
 [tool.setuptools.package-data]
+"memplex.core.dictionaries" = ["*.yaml"]
 "memplex._plugin" = ["**/*", "**/.*", ".claude-plugin/*", ".codex-plugin/*"]
 "memplex.storage.migrations" = ["*.sql"]
 "memplex.operations_assets" = ["*.yml", "*.html"]

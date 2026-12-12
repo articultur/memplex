@@ -175,10 +175,12 @@ to pure-Python local BM25/trigram matching. The agent hot path does not need
 HuggingFace, so `npx memplex@latest setup`, capture, recall, MCP tools, and hooks
 continue to work when HuggingFace is blocked or unavailable.
 
-The embedding fallback is also local. To force that path explicitly:
+The fallback uses local feature hashing. Use `hashed` to pin that backend
+even on a machine with cached neural weights. The older `tfidf` encoder
+remains available separately.
 
 ```bash
-MEMPLEX_EMBEDDING_MODEL=tfidf memplex query "local memory"
+MEMPLEX_EMBEDDING_MODEL=hashed memplex query "local memory"
 ```
 
 To enhance semantic recall with a local zero-PyTorch ONNX model and no network downloads:
@@ -200,6 +202,26 @@ auto-discovery).
 explicitly and reports configuration errors. With the default auto-enhancement
 path, a missing local ONNX runtime or model keeps the SQLite
 FTS5/BM25+trigram retrieval path alive and falls back to local embedding.
+
+For multilingual handoffs, the source checkout also supports a managed
+BGE-M3 ONNX preset. The setup command downloads about 587 MB on first use.
+It uses CPU inference, 1,024 output dimensions and a 512-token input limit.
+Keep different projections in separate directories.
+
+```bash
+python -m pip install ".[local-onnx]"
+export MEMPLEX_LOCAL_ONNX_DIR="$HOME/.cache/memplex/bge-m3"
+export MEMPLEX_EMBEDDING_MODEL=local-onnx
+export MEMPLEX_EMBEDDING_DIMENSION=1024
+memplex embedding setup --backend local-onnx --preset bge-m3 --cache-dir "$MEMPLEX_LOCAL_ONNX_DIR"
+memplex --output json embedding status --probe
+```
+
+`status` inspects cache and runtime availability offline. `--probe` also
+encodes a test query and document. Compare its `space_sha256` with the
+fingerprint used at indexing time before switching a persistent vector
+store. See [retrieval setup and evaluation](docs/guides/retrieval-evaluation.md)
+for model selection, migrations and reproducible comparisons.
 
 For a managed zero-PyTorch ONNX dense model via `fastembed` (installed
 separately rather than in locked `pyproject.toml` extras so Python 3.13 lock

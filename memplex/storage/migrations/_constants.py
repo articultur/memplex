@@ -14,6 +14,22 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 _LEDGER_TABLE: Final[str] = "memplex_schema_migrations"
+# From PostgreSQL 18 the catalogue repeats column NOT NULL declarations
+# in pg_constraint. Collapse only validated, local declarations already
+# accounted for by the strict column checks. Earlier servers do not have
+# conenforced, so read that field by name via JSON only for 'n' rows.
+_CANONICAL_COLUMN_NOT_NULL_SQL: Final[str] = """
+    con.contype = 'n'
+    AND con.convalidated AND con.conislocal AND con.coninhcount = 0
+    AND NOT con.connoinherit AND NOT con.condeferrable AND NOT con.condeferred
+    AND pg_catalog.to_jsonb(con)->>'conenforced' = 'true'
+    AND EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_attribute AS col
+        WHERE col.attrelid = con.conrelid AND con.conkey = ARRAY[col.attnum]
+          AND col.attnum > 0 AND col.attnotnull AND NOT col.attisdropped
+    )
+"""
 _CAPABILITIES_TABLE: Final[str] = "memplex_schema_capabilities"
 _MAX_VECTOR_DIM: Final[int] = 16_000
 _MAX_HNSW_VECTOR_DIM: Final[int] = 2000
@@ -115,6 +131,17 @@ _ACL_COLUMNS: Final[tuple[str, ...]] = (
     "source_session",
 )
 
+# Exact keys as reported by pg_get_indexdef(..., column, true).
+_SCOPE_INDEXES: Final[dict[str, tuple[str, str, str]]] = {
+    f"{table}_{scope}_scope_idx": (table, scope, key)
+    for table in ("memplex_functions", "memplex_facts", "memplex_preferences")
+    for scope, key in (
+        ("workspace", "workspace"),
+        ("user", "owner_subject"),
+        ("session", "workspace"),
+    )
+}
+
 # ``pg_class`` is the authoritative managed-object namespace. PostgreSQL
 # represents primary-key backing indexes and BIGSERIAL sequences there too, so
 # scanning only ordinary relations would let a memplex-named object hide behind
@@ -164,6 +191,7 @@ _KNOWN_MEMPLEX_RELATION_KINDS: Final[dict[str, str]] = {
     "memplex_background_tasks_pkey": "i",
     "memplex_background_tasks_due_idx": "i",
     "memplex_background_tasks_lease_idx": "i",
+    **dict.fromkeys(_SCOPE_INDEXES, "i"),
 }
 
 _CORE_POLICY_DIGESTS: Final[tuple[str, str]] = (
@@ -232,6 +260,7 @@ class SchemaVariantFeatures:
     has_typed_lexical: bool = False
     has_functions_hnsw: bool = False
     vector_dim: int | None = None
+    has_scope_indexes: bool = False
 
     def display_name(self) -> str:
         """Render the canonical variant name for status output and digests."""
@@ -253,6 +282,8 @@ class SchemaVariantFeatures:
             name = f"{name}_typed_lexical_v9"
         if self.has_functions_hnsw:
             name = f"{name}_functions_hnsw_v10"
+        if self.has_scope_indexes:
+            name = f"{name}_scope_indexes_v11"
         if self.vector_dim is not None:
             name = f"{name}_vector_{self.vector_dim}"
         return name

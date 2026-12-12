@@ -46,6 +46,9 @@ __all__ = [
 
 _MAX_SQLITE_QUERY_TERMS = 64
 _MAX_TRIGRAM_INDEX_CHARS = 1024
+# unicode61 treats a continuous run as one token. Give both FTS tables
+# matching boundaries without altering the source or the shared tokenizer.
+_CJK_RUN = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fc\u3400-\u9fff\uac00-\ud7a3]+")
 # bm25() ranks differing by less than this are treated as tied, so identical
 # documents share one positional weight instead of decaying by row order.
 _BM25_TIE_EPSILON = 1e-9
@@ -71,6 +74,32 @@ def _encoded_trigram_tokens(text: str) -> list[str]:
     """Encode fuzzy trigrams as FTS-safe ASCII tokens (bounded for huge docs)."""
     bounded = text[:_MAX_TRIGRAM_INDEX_CHARS]
     return ["tri" + gram.encode("utf-8").hex() for gram in sorted(_character_ngrams(bounded)) if gram]
+
+
+def _bigrams(run: str) -> list[str]:
+    return [run[i : i + 2] for i in range(len(run) - 1)]
+
+
+def _fts_field(text: str) -> str:
+    """Index short terms even in passages with no space-delimited words."""
+    def segment(match: re.Match[str]) -> str:
+        run = match[0]
+        return " " + " ".join(_bigrams(run)) + " " + " ".join(run) + " "
+
+    return _CJK_RUN.sub(segment, text)
+
+
+def _fts_terms(text: str) -> tuple[list[str], list[str]]:
+    runs = _CJK_RUN.findall(text)
+    if not runs:
+        words = _filter_query_terms(_tokenize_search_text(text))
+        return words, _encoded_trigram_tokens(" ".join(words))
+    # Put the more specific pairs first, before the 64-term MATCH limit.
+    # Fuzzy trigrams must come from the original text, not concatenated pairs.
+    words = _filter_query_terms(_tokenize_search_text(_CJK_RUN.sub(" ", text)))
+    words.extend(term for run in runs for term in _bigrams(run))
+    words.extend(char for run in runs for char in run)
+    return words, _encoded_trigram_tokens(text)
 
 
 def _sqlite_match_query(tokens: list[str]) -> str:
@@ -118,8 +147,7 @@ class SQLiteFTSIndex:
 
     def search(self, text: str, top_k: int) -> list[tuple[str, float]]:
         """Return ``(func_id, score)`` matches from FTS5 BM25 plus trigrams."""
-        query_terms = _filter_query_terms(_tokenize_search_text(text))
-        trigram_terms = _encoded_trigram_tokens(" ".join(query_terms))
+        query_terms, trigram_terms = _fts_terms(text)
         if not query_terms and not trigram_terms:
             return []
 
@@ -178,8 +206,7 @@ class SQLiteFTSIndex:
             return []
         if not self._facts and not self._preferences:
             return []
-        query_terms = _filter_query_terms(_tokenize_search_text(text))
-        trigram_terms = _encoded_trigram_tokens(" ".join(query_terms))
+        query_terms, trigram_terms = _fts_terms(text)
         if not query_terms and not trigram_terms:
             return []
 
@@ -446,7 +473,7 @@ class SQLiteFTSIndex:
             if not cleared_stale_sidecar and fid in indexed:
                 conn.execute("DELETE FROM memplex_fts WHERE func_id = ?", (fid,))
                 conn.execute("DELETE FROM memplex_trigram WHERE func_id = ?", (fid,))
-            fts_inserts.append((fid, func.name, func.domain or "", func_text))
+            fts_inserts.append((fid, _fts_field(func.name), _fts_field(func.domain or ""), _fts_field(func_text)))
             tri_inserts.append((fid, " ".join(_encoded_trigram_tokens(func_text))))
         if fts_inserts:
             conn.executemany(
@@ -543,9 +570,10 @@ class SQLiteFTSIndex:
             if not cleared_stale and nid in indexed:
                 conn.execute("DELETE FROM memplex_typed_fts WHERE func_id = ?", (nid,))
                 conn.execute("DELETE FROM memplex_typed_trigram WHERE func_id = ?", (nid,))
-            fts_inserts.append(
-                (nid, getattr(node, "name", "") or "", getattr(node, "domain", "") or "", node_text)
-            )
+            fts_inserts.append((
+                nid, _fts_field(getattr(node, "name", "") or ""),
+                _fts_field(getattr(node, "domain", "") or ""), _fts_field(node_text),
+            ))
             tri_inserts.append((nid, " ".join(_encoded_trigram_tokens(node_text))))
         if fts_inserts:
             conn.executemany(
