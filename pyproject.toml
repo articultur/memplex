@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "memplex"
-version = "3.4.0"
+version = "3.4.1"
 description = "Memplex - Memory Complex: multi-agent knowledge graph memory system with 3-layer retrieval"
 readme = "README.md"
 license = "MIT"
@@ -227,6 +227,7 @@ files = [
     # Remaining clean adapters.  hermes_memory_provider stays out: it imports
     # the external Hermes ``agent.memory_provider`` package.
     "memplex/adapters/__init__.py",
+    "memplex/adapters/antigravity_plugin.py",
     "memplex/adapters/claude_skill.py",
     "memplex/adapters/codex_plugin.py",
     "memplex/adapters/jsonc_edit.py",
@@ -474,6 +475,7 @@ forbidden_modules = [
     "memplex.adapters.cli",
     "memplex.adapters.http_api",
     "memplex.adapters.mcp_server",
+    "memplex.adapters.antigravity_plugin",
     "memplex.adapters.claude_skill",
     "memplex.adapters.codex_plugin",
     "memplex.adapters.openclaw_plugin",

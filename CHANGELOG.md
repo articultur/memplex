@@ -23,6 +23,16 @@ to [Semantic Versioning](https://semver.org/).
   - Fixed JSON→`rw` first-write promotion data loss (atomic full bootstrap whenever SQLite has no generation or lags `base.generation`), fixed `restore_backup` equal-length changelog and stale `sync_state` replacement, upgraded `memories` primary key to `PRIMARY KEY (kind, id)` with in-place legacy upgrade so cross-kind same-ID records never overwrite each other, enforced `allow_nan=False` and pre-commit semantic validation on every SQLite `rw` commit, and added `timeout=30.0` / `PRAGMA busy_timeout=30000` on `AuthoritativeWriter`, `ShadowSqliteWriter`, and `read_authoritative_pair`.
   - Parameterized Lite durability, sync-repository, and backup rollback tests for dual-mode (`json` + `rw`) execution and added a 4-process concurrent contention soak test in `tests/test_rw_crash_matrix.py`.
 
+## [3.4.1] - 2026-12-11
+
+### Fixed
+
+- Recognize natural Chinese counting queries and surface evidence from distinct sessions.
+- Keep older Lite memory stores readable and report when recall reaches its context budget.
+- Read PostgreSQL context candidates in one authorized statement and snapshot.
+- Support current OpenClaw capture loading with the original managed identity.
+- Build release candidates from manual branch runs while keeping registry publication tag-only.
+
 ## [3.4.0] - 2026-10-24
 
 ### Added

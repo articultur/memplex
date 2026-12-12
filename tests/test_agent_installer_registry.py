@@ -53,6 +53,7 @@ def test_registry_needs_identity_flag_matches_signatures():
     assert _INSTALLERS["claude-code"].needs_identity is True
     assert _INSTALLERS["openclaw"].needs_identity is True
     assert _INSTALLERS["hermes"].needs_identity is True
+    assert _INSTALLERS["antigravity"].needs_identity is True
 
 
 def test_managed_identity_loader_enforces_the_exact_lifecycle_contract(tmp_path):
@@ -417,7 +418,7 @@ def test_claude_uninstall_preserves_registry_drift_and_removes_only_memplex(tmp_
     assert "caller@local" in json.loads(installed_path.read_text())["plugins"]
 
 
-@pytest.mark.parametrize("host", ["codex", "claude-code", "openclaw", "hermes"])
+@pytest.mark.parametrize("host", ["codex", "claude-code", "openclaw", "hermes", "antigravity"])
 def test_four_host_reinstall_upgrade_preserves_healthy_state_and_prestate(tmp_path, host):
     root = tmp_path / host
     root.mkdir()
@@ -440,6 +441,7 @@ def test_four_host_reinstall_upgrade_preserves_healthy_state_and_prestate(tmp_pa
             + "\n",
         ),
         "hermes": (root / "config.yaml", "memory:\n  provider: caller\n"),
+        "antigravity": (root / "config.json", '{"plugins":{"other":{"enabled":true}}}\n'),
     }
     config_path, original = originals[host]
     config_path.write_text(original)
@@ -475,12 +477,13 @@ def test_snapshot_cleanup_failure_is_visible_in_logs(tmp_path, monkeypatch, capl
     [
         ("openclaw", "openclaw.json", ("extensions/memplex",)),
         ("hermes", "config.yaml", ("memplex.json", "plugins/memplex")),
+        ("antigravity", "config.json", ("plugins/memplex-antigravity",)),
     ],
 )
 def test_configured_host_failure_restores_preinstall_state(
     tmp_path, monkeypatch, agent, config_name, managed_paths
 ):
-    original = "{}\n" if agent == "openclaw" else "model: test\n"
+    original = "{}\n" if agent in {"openclaw", "antigravity"} else "model: test\n"
     (tmp_path / config_name).write_text(original)
     original_atomic_write = agent_installer._write_text_atomic
 

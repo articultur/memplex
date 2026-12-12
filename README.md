@@ -64,38 +64,37 @@ configured warn threshold. Manual compaction remains available from the CLI.
 
 ## Install
 
-No source checkout is required. The public registry's latest stable
-release is **3.3.2** (published 2026-09-04):
+Install the public stable release from npm:
 
 ```bash
-npx memplex@3.3.2 setup
+npx memplex@latest setup
 ```
 
 Install into a specific agent:
 
 ```bash
-npx memplex@3.3.2 setup --agent codex --project-path "$PWD"
-npx memplex@3.3.2 setup --agent claude-code --project-path "$PWD"
-npx memplex@3.3.2 setup --agent openclaw --project-path "$PWD"
-npx memplex@3.3.2 setup --agent hermes --project-path "$PWD"
+npx memplex@latest setup --agent codex --project-path "$PWD"
+npx memplex@latest setup --agent claude-code --project-path "$PWD"
+npx memplex@latest setup --agent openclaw --project-path "$PWD"
+npx memplex@latest setup --agent hermes --project-path "$PWD"
+npx memplex@latest setup --agent antigravity --project-path "$PWD"
 ```
 
 Install every supported local agent:
 
 ```bash
-npx memplex@3.3.2 setup --agent all --project-path "$PWD"
+npx memplex@latest setup --agent all --project-path "$PWD"
 ```
 
 Uninstall is symmetrical:
 
 ```bash
-npx memplex@3.3.2 uninstall --agent all
+npx memplex@latest uninstall --agent all
 ```
 
-The current public stable release is `3.3.2`. Its npm wrapper creates a
-persistent Python environment at `~/.local/share/memplex/agent-venv`, installs
-`memplex==3.3.2`, detects local
-agent config directories, and registers Memplex into the selected hosts. It uses
+The npm wrapper creates a persistent Python environment at
+`~/.local/share/memplex/agent-venv`, installs the matching Python package,
+detects local agent config directories, and registers Memplex into the selected hosts. It uses
 `uv` when available and falls back to `python -m venv` plus `pip`.
 
 OpenClaw 入口对宿主有 `peerDependencies` 兼容约束：`openclaw >= 2026.5.17`。
@@ -103,7 +102,7 @@ OpenClaw 入口对宿主有 `peerDependencies` 兼容约束：`openclaw >= 2026.
 Python-first users can skip npm:
 
 ```bash
-uv tool install memplex==3.3.2
+uv tool install memplex
 memplex setup --agent all --project-path "$PWD"
 ```
 
@@ -114,6 +113,7 @@ memplex setup --agent all --project-path "$PWD"
 | Codex / Claude Code | MCP / host-native wrapper | Codex: managed marketplace + plugin cache; Claude Code: registered and enabled local marketplace + lifecycle hooks |
 | OpenClaw | JS plugin + bundled Python bridge | `extensions/memplex` JS 插件 + `python -m memplex.adapters.openclaw_plugin` + `plugins.slots.memory = "memplex"` |
 | Hermes | official MemoryProvider wrapper | provider descriptor and `plugins/memplex`（使用固定官方源码与真实 CLI 验证） |
+| Antigravity | Native plugin + MCP + lifecycle hooks + rules + skills | `plugins/memplex-antigravity`（`plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`、`skills/`）+ `config.json` 启用项 |
 
 All installers are reversible and refuse to overwrite unmanaged existing
 Memplex entries.
@@ -163,7 +163,7 @@ memplex --output json agent recall \
 For a no-write preview:
 
 ```bash
-npx memplex@3.3.2 setup --agent all --project-path "$PWD" --dry-run
+npx memplex@latest setup --agent all --project-path "$PWD" --dry-run
 ```
 
 ## Offline And Mainland China
@@ -172,7 +172,7 @@ Memplex's default local retrieval uses a SQLite FTS5 sidecar index with
 `bm25()` ranking plus generated trigram tokens for Chinese, code symbols,
 paths, and short memory fragments. If SQLite FTS5 is unavailable, it falls back
 to pure-Python local BM25/trigram matching. The agent hot path does not need
-HuggingFace, so `npx memplex@3.3.2 setup`, capture, recall, MCP tools, and hooks
+HuggingFace, so `npx memplex@latest setup`, capture, recall, MCP tools, and hooks
 continue to work when HuggingFace is blocked or unavailable.
 
 The embedding fallback is also local. To force that path explicitly:
@@ -262,10 +262,9 @@ reproduction commands.
 
 ## From Source
 
-The checkout declares `3.3.2`, which is also the current public stable
-release (see `## [3.3.2] - 2026-09-04` in CHANGELOG.md). Use editable
-installation for source testing; `npx memplex@latest` installs the published
-stable `3.3.2` build from the registry, not this checkout.
+The source version is declared in `pyproject.toml`. Use an editable
+installation to test this checkout. `npx memplex@latest` installs the current
+public stable release from the registry.
 
 ```bash
 git clone https://github.com/articultur/memplex.git

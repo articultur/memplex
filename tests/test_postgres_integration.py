@@ -9271,6 +9271,29 @@ def test_v5_ingress_preflight_rejects_later_bad_event_without_outbox_sequence_le
     _drop_unprivileged_role(migration_dsn, role)
 
 
+def test_context_read_batches_typed_and_raw_ids_with_getter_precedence(store, monkeypatch):
+    from memplex.models.paragraph import Paragraph, persisted_paragraph_id
+
+    paragraph = Paragraph(id="raw", source="notes", section="", raw_text="Current release checklist")
+    store.persist_paragraphs([paragraph], trust_tier=3, source_hint="release-checklist")
+    raw_id = persisted_paragraph_id("release-checklist", paragraph.id, paragraph.raw_text)
+    store.add(_func("collision", "function wins"), SRC)
+    store.add_fact(Fact(id="collision", subject="fallback", predicate="is", object_="shadowed"))
+    batches = []
+    bind = store._bind_transaction_scope
+
+    def track_batch(cur, context):
+        batches.append(context)
+        return bind(cur, context)
+
+    monkeypatch.setattr(store, "_bind_transaction_scope", track_batch)
+    nodes = store.read_context_nodes([raw_id, "missing", "collision", raw_id])
+    assert list(nodes) == [raw_id, "collision"]
+    assert nodes[raw_id]["raw_text"] == paragraph.raw_text
+    assert isinstance(nodes["collision"], Function)
+    assert len(batches) == 1
+
+
 @pytest.mark.parametrize("bob_tenant", ["context-tenant-a", "context-tenant-b"])
 def test_context_read_nodes_keeps_request_principal(pg_dsn, pgvector_available, monkeypatch, bob_tenant):
     """Real committed queries retain Alice/Bob scopes on the same store."""

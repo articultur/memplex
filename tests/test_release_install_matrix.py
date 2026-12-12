@@ -28,6 +28,7 @@ PACKAGED_ASSETS = (
     "_plugin/scripts/hook-runner.py",
     "_plugin/scripts/claude-hook.sh",
     "_plugin/scripts/codex-plugin.sh",
+    "_plugin/scripts/antigravity-plugin.sh",
     "_plugin/scripts/mcp-server.sh",
 )
 UV_PYTHON_INSTALL_DIR = subprocess.run(
@@ -70,7 +71,7 @@ def release_bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
             "--output",
             str(output),
             "--tag",
-            "v3.4.0",
+            "v3.4.1",
             "--source-date-epoch",
             "1704067200",
             "--allow-dirty",
@@ -93,6 +94,7 @@ def _isolated_env(root: Path) -> dict[str, str]:
         "CLAUDE_CONFIG_DIR": str(home / ".claude"),
         "OPENCLAW_CONFIG_DIR": str(home / ".openclaw"),
         "HERMES_CONFIG_DIR": str(home / ".hermes"),
+        "ANTIGRAVITY_CONFIG_DIR": str(home / ".gemini" / "config"),
         "UV_CACHE_DIR": str(root / "uv-cache"),
         "UV_PYTHON_INSTALL_DIR": UV_PYTHON_INSTALL_DIR,
         "npm_config_cache": str(root / "npm-cache"),
@@ -117,7 +119,7 @@ def test_wheel_fresh_install_reinstall_assets_and_uninstall_are_isolated(
     venv = tmp_path / "venv"
     _run(["uv", "venv", "--python", python, str(venv)], cwd=tmp_path, env=env)
     venv_python = _python_path(venv)
-    wheel = release_bundle / "memplex-3.4.0-py3-none-any.whl"
+    wheel = release_bundle / "memplex-3.4.1-py3-none-any.whl"
 
     for _ in range(2):
         _run(
@@ -146,7 +148,7 @@ def test_wheel_fresh_install_reinstall_assets_and_uninstall_are_isolated(
         env=env,
     )
     payload = json.loads(smoke.stdout)
-    assert payload["version"] == "3.4.0"
+    assert payload["version"] == "3.4.1"
     assert payload["migrations"] == [1, 2, 3, 4, 5, 6, 7, 8]
     assert payload["assets"] == {
         name: hashlib.sha256((PROJECT_ROOT / "memplex" / name).read_bytes()).hexdigest()
@@ -180,6 +182,7 @@ def test_wheel_fresh_install_reinstall_assets_and_uninstall_are_isolated(
             Path(env["CLAUDE_CONFIG_DIR"]),
             Path(env["OPENCLAW_CONFIG_DIR"]),
             Path(env["HERMES_CONFIG_DIR"]),
+            Path(env["ANTIGRAVITY_CONFIG_DIR"]),
         )
     )
 
@@ -198,7 +201,7 @@ def test_sdist_installs_in_isolated_python_environment(
             "install",
             "--python",
             str(python),
-            str(release_bundle / "memplex-3.4.0.tar.gz"),
+            str(release_bundle / "memplex-3.4.1.tar.gz"),
         ],
         cwd=tmp_path,
         env=env,
@@ -208,7 +211,7 @@ def test_sdist_installs_in_isolated_python_environment(
         cwd=tmp_path,
         env=env,
     )
-    assert result.stdout.strip() == "3.4.0"
+    assert result.stdout.strip() == "3.4.1"
 
 
 def test_npm_tgz_fresh_install_reinstall_dry_run_and_uninstall_are_isolated(
@@ -220,7 +223,7 @@ def test_npm_tgz_fresh_install_reinstall_dry_run_and_uninstall_are_isolated(
     # local developer hosts may run newer LTS lines such as Node 26+.
     assert node_major >= 22
     prefix = tmp_path / "npm-prefix"
-    package = release_bundle / "memplex-3.4.0.tgz"
+    package = release_bundle / "memplex-3.4.1.tgz"
     install = [
         "npm",
         "install",
@@ -266,7 +269,7 @@ def test_failed_npm_install_does_not_replace_verified_package(
 ) -> None:
     env = _isolated_env(tmp_path)
     prefix = tmp_path / "npm-prefix"
-    package = release_bundle / "memplex-3.4.0.tgz"
+    package = release_bundle / "memplex-3.4.1.tgz"
     _run(
         ["npm", "install", "--prefix", str(prefix), "--ignore-scripts", str(package)],
         cwd=tmp_path,

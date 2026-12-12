@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta, timezone
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -199,7 +200,7 @@ def test_capacity_chaos_writer_rejects_symlink_ancestor(tmp_path: Path) -> None:
 
 def test_capacity_chaos_offline_verifier_is_redacted(tmp_path: Path) -> None:
     report = tmp_path / "capacity-secret-path.json"
-    write_capacity_chaos_evidence(report, _report())
+    write_capacity_chaos_evidence(report, _report(memplex_version=version("memplex")))
     root = Path(__file__).resolve().parent.parent
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(root)

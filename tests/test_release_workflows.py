@@ -78,6 +78,25 @@ def test_release_builds_once_offline_and_publish_jobs_only_consume_artifacts() -
     assert "release/build-tools.txt" in _text(RELEASE)
 
 
+def test_manual_branch_run_uses_project_version_and_keeps_tag_only_publication() -> None:
+    jobs = _workflow(RELEASE)["jobs"]
+    step = next(step for step in jobs["build"]["steps"] if "Build twice" in step.get("name", ""))
+    select_tag = step["run"].split('epoch="', 1)[0] + 'printf "%s\\n" "$release_tag"\n'
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    env = {
+        **os.environ, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF_TYPE": "branch",
+        "GITHUB_REF_NAME": "main",
+    }
+    branch = subprocess.run(["bash"], input=select_tag, text=True, cwd=ROOT, env=env, capture_output=True, check=True)
+    assert branch.stdout.strip() == f"v{project['version']}"
+
+    env.update(GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", GITHUB_REF_NAME="v1.2.3")
+    tag = subprocess.run(["bash"], input=select_tag, text=True, cwd=ROOT, env=env, capture_output=True, check=True)
+    assert tag.stdout.strip() == "v1.2.3"
+    for job in ("publish-pypi", "publish-npm"):
+        assert jobs[job]["if"] == "startsWith(github.ref, 'refs/tags/v')"
+
+
 def test_release_requires_a_non_skippable_real_host_g008_lifecycle_gate() -> None:
     """Removing the protected macOS gate must block publication, not look green in CI."""
     release = _workflow(RELEASE)
@@ -429,6 +448,7 @@ def test_ci_type_postgres_and_supply_chain_gates_cover_real_release_boundaries()
         "memplex/sync_protocol.py",
         "memplex/worker.py",
         "memplex/adapters/__init__.py",
+        "memplex/adapters/antigravity_plugin.py",
         "memplex/adapters/claude_skill.py",
         "memplex/adapters/codex_plugin.py",
         "memplex/adapters/jsonc_edit.py",

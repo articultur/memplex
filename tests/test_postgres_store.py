@@ -5816,32 +5816,28 @@ def test_read_context_nodes_batches_multi_id_reads_in_single_transaction():
     fact = Fact(id="id-fact", name="fact-name", subject="u", predicate="likes", object_="tea")
     pref = Preference(id="id-pref", name="pref-name", subject_id="u", preference="dark mode")
     obs = Observation(id="id-obs", name="obs-name", event="deployed v2")
-    para_row = (
-        "id-para",
-        {"raw_text": "raw paragraph text"},
-        "tenant-a",
-        "alice",
-        "workspace",
-        "user",
-        "agent",
-        "session",
-        False,
-    )
+    para_payload = {"raw_text": "raw paragraph text"}
 
     class _BatchCursor(_PoolMockCursor):
         def fetchall(self):
-            sql, _ = self.executed[-1]
-            if "FROM memplex_functions WHERE" in sql:
-                return [("id-fn", fn.to_dict())]
-            if "FROM memplex_facts WHERE" in sql:
-                return [("id-fact", fact.to_dict())]
-            if "FROM memplex_preferences WHERE" in sql:
-                return [("id-pref", pref.to_dict())]
-            if "FROM memplex_observations WHERE" in sql:
-                return [("id-obs", obs.to_dict())]
-            if "FROM memplex_paragraphs WHERE" in sql:
-                return [para_row]
-            return super().fetchall()
+            return [
+                ("id-fn", fn.to_dict(), 0, *(None,) * 7),
+                ("id-fact", fact.to_dict(), 1, *(None,) * 7),
+                ("id-pref", pref.to_dict(), 2, *(None,) * 7),
+                ("id-obs", obs.to_dict(), 3, *(None,) * 7),
+                (
+                    "id-para",
+                    para_payload,
+                    4,
+                    "tenant-a",
+                    "alice",
+                    "workspace",
+                    "user",
+                    "agent",
+                    "session",
+                    False,
+                ),
+            ]
 
     mock_conn.cursor_instance = _BatchCursor()
     commits_before = mock_conn.commits
@@ -5858,42 +5854,40 @@ def test_read_context_nodes_batches_multi_id_reads_in_single_transaction():
     assert isinstance(nodes["id-obs"], Observation) and nodes["id-obs"].event == "deployed v2"
     assert nodes["id-para"]["raw_text"] == "raw paragraph text"
 
-    any_queries = [
-        (sql, params) for sql, params in mock_conn.cursor_instance.executed if "id = ANY(%s)" in sql
+    snapshot_queries = [
+        (sql, params) for sql, params in mock_conn.cursor_instance.executed if "WITH requested AS" in sql
     ]
-    assert len(any_queries) == 5
-    assert "memplex_functions" in any_queries[0][0]
-    assert "memplex_facts" in any_queries[1][0] and any_queries[1][1] == (
-        ["id-fact", "id-pref", "id-obs", "id-para", "id-missing"],
-    )
-    assert "memplex_paragraphs" in any_queries[4][0] and any_queries[4][1] == (
-        ["id-para", "id-missing"],
+    assert len(snapshot_queries) == 1
+    assert snapshot_queries[0][1] == (
+        ["id-fn", "id-fact", "id-pref", "id-obs", "id-para", "id-missing"],
     )
 
 
-def test_read_context_nodes_short_circuits_when_all_ids_found_in_functions():
-    from memplex.models import Function
+def test_read_context_nodes_preserves_precedence_in_single_statement():
+    from memplex.models import Fact, Function
 
     store = PostgresMemoryStore(dsn="dbname=fake", ready_pool=_test_ready_pool())
     mock_conn = store._pool_manager._pool.connection
 
     fn1 = Function(id="fn-1", name="one")
+    fact_dup = Fact(id="fn-1", name="shadowed", subject="u", predicate="p", object_="o")
     fn2 = Function(id="fn-2", name="two")
 
     class _FuncOnlyCursor(_PoolMockCursor):
         def fetchall(self):
-            sql, _ = self.executed[-1]
-            if "FROM memplex_functions WHERE" in sql:
-                return [("fn-1", fn1.to_dict()), ("fn-2", fn2.to_dict())]
-            return super().fetchall()
+            return [
+                ("fn-1", fn1.to_dict(), 0, *(None,) * 7),
+                ("fn-2", fn2.to_dict(), 0, *(None,) * 7),
+                ("fn-1", fact_dup.to_dict(), 1, *(None,) * 7),
+            ]
 
     mock_conn.cursor_instance = _FuncOnlyCursor()
     nodes = store.read_context_nodes(["fn-1", "fn-2"])
 
     assert list(nodes.keys()) == ["fn-1", "fn-2"]
-    any_queries = [sql for sql, _ in mock_conn.cursor_instance.executed if "id = ANY(%s)" in sql]
-    assert len(any_queries) == 1
-    assert "FROM memplex_functions" in any_queries[0]
+    assert isinstance(nodes["fn-1"], Function) and nodes["fn-1"].name == "one"
+    snapshot_queries = [sql for sql, _ in mock_conn.cursor_instance.executed if "WITH requested AS" in sql]
+    assert len(snapshot_queries) == 1
 
 
 def test_rrf_merge_filters_premise_superseded_functions_and_facts():

@@ -393,7 +393,7 @@ class CapabilityManifestContractTests(unittest.TestCase):
     def test_supports_exactly_the_four_documented_hosts(self) -> None:
         self.assertEqual(
             self.payload.get("supported_hosts"),
-            ["claude-code", "codex", "openclaw", "hermes"],
+            ["claude-code", "codex", "openclaw", "hermes", "antigravity"],
         )
 
     def test_does_not_assert_current_test_or_industrial_readiness(self) -> None:

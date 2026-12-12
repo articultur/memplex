@@ -554,6 +554,45 @@ def test_nonempty_legacy_pair_is_canonicalized_before_v2_adoption(tmp_path: Path
     assert LiteMemoryStore(path).get_timeline("legacy")[0].description == "legacy"
 
 
+@pytest.mark.parametrize("missing_required_field", [False, True], ids=["published-v2", "corrupt-v2"])
+def test_schema_v2_from_before_trust_tiers_reads_and_preserves_the_old_pair(
+    tmp_path: Path, missing_required_field: bool,
+) -> None:
+    path = tmp_path / "memory.json"
+    writer = LiteMemoryStore(path)
+    writer.add(_function("one"), _source())
+    writer.add_fact(Fact(id="fact", subject="release", predicate="needs", object_="review"))
+    writer.add_preference(Preference(id="pref", aspect="style", preference="brief"))
+    writer.add_observation(Observation(id="obs", event="review", context="completed"))
+    changelog_path = tmp_path / "changelog.json"
+    memory, changelog = (json.loads(item.read_text(encoding="utf-8")) for item in (path, changelog_path))
+    collections = ("functions", "facts", "preferences", "observations")
+    for name in collections:
+        memory["payload"][name][0].pop("trust_tier")
+    if missing_required_field:
+        memory["payload"]["functions"][0].pop("visibility")
+    changelog["peer_digest"] = durability_module._digest(memory["payload"])
+    path.write_text(json.dumps(memory), encoding="utf-8")
+    changelog_path.write_text(json.dumps(changelog), encoding="utf-8")
+    contents = path.read_bytes(), changelog_path.read_bytes()
+
+    if missing_required_field:
+        with pytest.raises(LiteStorageIntegrityError, match="invalid Lite authoritative payload"):
+            LiteMemoryStore(path)
+    else:
+        reader = LiteMemoryStore(path)
+        nodes = (reader.get("one"), reader.get_fact("fact"), reader.get_preference("pref"), reader.get_observation("obs"))
+        assert all(node and node.trust_tier == 3 for node in nodes)
+        assert reader.get_timeline("one")
+    assert (path.read_bytes(), changelog_path.read_bytes()) == contents
+
+    if not missing_required_field:
+        reader.add(_function("two"), _source())
+        upgraded = json.loads(path.read_text(encoding="utf-8"))["payload"]
+        assert all(row["trust_tier"] == 3 for name in collections for row in upgraded[name])
+        assert {node.id for node in LiteMemoryStore(path).list_functions()} == {"one", "two"}
+
+
 def test_schema_v1_envelope_is_canonicalized_to_schema_v2_with_empty_sync(tmp_path: Path) -> None:
     path = tmp_path / "memory.json"
     store = LiteMemoryStore(path)

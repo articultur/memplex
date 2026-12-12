@@ -202,11 +202,11 @@ def test_agent_installer_all_uses_transactional_cli_path(tmp_path):
 def test_npm_hermes_installer_package_shape():
     memplex_package = json.loads(NPM_MEMPLEX_PACKAGE.read_text())
     assert memplex_package["name"] == "memplex"
-    assert memplex_package["version"] == "3.4.0"
+    assert memplex_package["version"] == "3.4.1"
     assert memplex_package["bin"]["memplex"] == "bin/memplex.js"
     memplex_script = NPM_MEMPLEX_BIN.read_text()
     assert "npx memplex setup" in memplex_script
-    assert "memplex==3.4.0" in NPM_MEMPLEX_INSTALLER.read_text()
+    assert "memplex==3.4.1" in NPM_MEMPLEX_INSTALLER.read_text()
     assert "MEMPLEX_INSTALL_SCRIPT_URL" not in memplex_script
     assert "curl" not in memplex_script
     assert "bash" in memplex_script
@@ -216,7 +216,7 @@ def test_npm_hermes_installer_package_shape():
     assert agent_package["name"] == "@articultur/memplex-agent-installer"
     assert agent_package["version"] == "0.2.0"
     assert agent_package["bin"]["memplex-install-agent"] == "bin/memplex-install-agent.js"
-    assert agent_package["dependencies"] == {"memplex": "3.4.0"}
+    assert agent_package["dependencies"] == {"memplex": "3.4.1"}
     agent_script = NPM_AGENT_BIN.read_text()
     assert "MEMPLEX_INSTALL_SCRIPT_URL" not in agent_script
     assert "curl" not in agent_script
@@ -226,7 +226,7 @@ def test_npm_hermes_installer_package_shape():
     assert package["name"] == "@articultur/memplex-hermes-installer"
     assert package["version"] == "0.2.0"
     assert package["bin"]["memplex-install-hermes"] == "bin/memplex-install-hermes.js"
-    assert package["dependencies"] == {"memplex": "3.4.0"}
+    assert package["dependencies"] == {"memplex": "3.4.1"}
     script = NPM_BIN.read_text()
     assert "MEMPLEX_INSTALL_SCRIPT_URL" not in script
     assert "curl" not in script
@@ -260,7 +260,7 @@ def test_npm_memplex_setup_runs_packaged_installer_dry_run(tmp_path):
     
     )
     assert result.returncode == 0, result.stderr
-    assert "memplex==3.4.0" in result.stdout
+    assert "memplex==3.4.1" in result.stdout
     assert "attacker-package" not in result.stdout + result.stderr
     assert "-m memplex agent install --agent codex" in result.stdout
     assert "--project-path /repo/a" in result.stdout
@@ -326,9 +326,65 @@ def test_npm_memplex_pack_contains_only_version_bound_local_installer() -> None:
     )
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
+    assert isinstance(payload, (list, dict))
     assert len(payload) == 1
-    assert {item["path"] for item in payload[0]["files"]} == {
+    entry = payload[0] if isinstance(payload, list) else next(iter(payload.values()))
+    assert isinstance(entry, dict)
+    assert {item["path"] for item in entry["files"]} == {
         "bin/memplex.js",
         "install-agent.sh",
         "package.json",
     }
+
+
+def test_agent_installer_antigravity_dry_run_and_auto_detection(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    ag_dir = home / ".gemini" / "config"
+    ag_dir.mkdir(parents=True)
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+
+    auto_result = subprocess.run(
+        [
+            "bash",
+            str(AGENT_INSTALLER),
+            "--dry-run",
+            "--venv-dir",
+            str(tmp_path / "venv"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=env,
+        check=False,
+    )
+    assert auto_result.returncode == 0, auto_result.stderr
+    assert "detected agents: antigravity" in auto_result.stdout
+    assert "-m memplex agent install --agent antigravity" in auto_result.stdout
+
+    explicit_result = subprocess.run(
+        [
+            "bash",
+            str(AGENT_INSTALLER),
+            "--dry-run",
+            "--agent",
+            "antigravity",
+            "--antigravity-config-dir",
+            str(tmp_path / "custom-ag"),
+            "--project-path",
+            "/repo/a",
+            "--user-id",
+            "alice",
+            "--venv-dir",
+            str(tmp_path / "venv"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=env,
+        check=False,
+    )
+    assert explicit_result.returncode == 0, explicit_result.stderr
+    assert "-m memplex agent install --agent antigravity" in explicit_result.stdout
+    assert "--project-path /repo/a" in explicit_result.stdout
+    assert "--user-id alice" in explicit_result.stdout
+

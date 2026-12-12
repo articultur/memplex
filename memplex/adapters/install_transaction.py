@@ -39,6 +39,7 @@ def _agent_installation_paths(
         "claude-code": ("CLAUDE_CONFIG_DIR", ".claude"),
         "openclaw": ("OPENCLAW_CONFIG_DIR", ".openclaw"),
         "hermes": ("HERMES_CONFIG_DIR", ".hermes"),
+        "antigravity": ("ANTIGRAVITY_CONFIG_DIR", ".gemini/config"),
     }
     env_name, default_name = specs[agent]
     root = _target_dir(target_dir, env_name, default_name)
@@ -83,6 +84,21 @@ def _agent_installation_paths(
             "managed_marker": plugin / ".memplex-install-state.json",
             "identity": plugin / "memplex-agent.json",
         }
+    if agent == "antigravity":
+        plugin = root / "plugins" / "memplex-antigravity"
+        return root, {
+            "root": root,
+            "config": root / "config.json",
+            "plugin": plugin,
+            "plugin_manifest": plugin / "plugin.json",
+            "mcp_config": plugin / "mcp_config.json",
+            "hooks_config": plugin / "hooks.json",
+            "plugin_launcher": plugin / "scripts" / "antigravity-plugin.sh",
+            "rules_file": plugin / "rules" / "AGENTS.md",
+            "skills_dir": plugin / "skills",
+            "managed_marker": plugin / ".memplex-install-state.json",
+            "identity": plugin / "memplex-agent.json",
+        }
     plugin = root / "plugins" / "memplex"
     return root, {
         "root": root,
@@ -118,6 +134,8 @@ def _agent_install_mutation_paths(
             paths["plugin_cache_root"],
         ]
     if agent == "openclaw":
+        return root, [paths["config"], paths["plugin"]]
+    if agent == "antigravity":
         return root, [paths["config"], paths["plugin"]]
     return root, [
         paths["config"],

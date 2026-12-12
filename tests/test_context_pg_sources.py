@@ -25,7 +25,7 @@ def pg_raw_source(monkeypatch, tmp_path):
     state = {
         "payload": {"raw_text": "CURRENT-PG-RAW", "trust_tier": 2, "source": "source.md#1"},
         "identity": ("raw", "tenant", "alice", "workspace", "user", "agent", "session"),
-        "queries": [], "contexts": [], "absent": False, "context_historical": False,
+        "queries": [], "contexts": [], "facts": {}, "absent": False, "context_historical": False,
     }
 
     class Cursor:
@@ -40,6 +40,15 @@ def pg_raw_source(monkeypatch, tmp_path):
                 return (deepcopy(state["payload"]),)
             row_id, *identity = state["identity"]
             return (row_id, deepcopy(state["payload"]), *identity, state["context_historical"])
+
+        def fetchall(self):
+            (ids,) = state["queries"][-1][1]
+            facts = state["facts"]
+            rows = [(node_id, deepcopy(facts[node_id]), 1, *(None,) * 7) for node_id in ids if node_id in facts]
+            raw = self.fetchone() if "raw" in ids else None
+            if raw is not None:
+                rows.append((*raw[:2], 4, *raw[2:]))
+            return rows
 
     @contextmanager
     def transaction(_binder, authorization):
@@ -85,7 +94,7 @@ def test_fix1_actual_pg_payload_shape_renders_with_persisted_row_metadata(pg_raw
     sql, args = state["queries"][0]
     assert "tenant_id" in sql and "owner_subject" in sql and "source_session" in sql
     assert "current_setting('memplex.tenant_id'" in sql
-    assert args == ("raw",)
+    assert args == (["raw"],)
     assert state["contexts"][-1] == context
 
 
@@ -163,13 +172,13 @@ def test_pg_historical_raw_snapshot_remains_readable_without_current_body(pg_raw
     assert assembled.dropped["empty"] == 1
 
 
-def test_pg_historical_raw_source_still_authorizes_derived_lineage(pg_raw_source, monkeypatch):
+def test_pg_historical_raw_source_still_authorizes_derived_lineage(pg_raw_source):
     service, store, context, state = pg_raw_source
     state["context_historical"] = True
     derived = Fact(id="derived", subject="Related policy", predicate="is", object_="STILL-CURRENT")
     bind_node_identity(derived, context)
     derived.namespace.update(memplex_source_refs="raw", memplex_derivation="test")
-    monkeypatch.setattr(store, "get_fact", lambda node_id: deepcopy(derived) if node_id == derived.id else None)
+    state["facts"][derived.id] = derived.to_dict()
     assert derived.id in service.resolve_context_nodes([derived.id], authorization=context)
     assembled = service.assemble_context(
         [ContextCandidate(derived.id, "retrieval"), ContextCandidate("raw", "retrieval")],

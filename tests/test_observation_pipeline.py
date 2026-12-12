@@ -371,6 +371,20 @@ def test_agent_recall_output_exposes_est_tokens_and_tokens_used(tmp_path):
     assert "tokens_used" in recalled.__dict__
 
 
+def test_agent_recall_reports_when_token_budget_omits_a_memory(tmp_path):
+    service = _make_service(tmp_path / "memory.json")
+    try:
+        runtime = _make_runtime(service, token_budget=1)
+        runtime.after_response("The release checklist requires two reviewers.", "Saved the requirement.")
+        recalled = runtime.before_prompt("What does the release checklist require?")
+        assert recalled.max_tokens == 1
+        assert recalled.truncated
+        assert recalled.context == ""
+        assert recalled.tokens_used == 0
+    finally:
+        service.stop()
+
+
 # ── wiki observation page category ────────────────────────────────────
 
 

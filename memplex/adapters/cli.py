@@ -1716,7 +1716,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
                     {
                         "status": "error",
                         "error": (
-                            "--target-dir cannot represent four different host roots with "
+                            "--target-dir cannot represent multiple different host roots with "
                             "--agent all; omit it or inspect each host separately."
                         ),
                     },
@@ -2112,7 +2112,7 @@ def _add_agent_parsers(sub: argparse._SubParsersAction) -> None:
     p_agent_manifest.add_argument(
         "--agent",
         default="codex",
-        help="Agent id: codex | claude-code | openclaw | hermes | all",
+        help="Agent id: codex | claude-code | openclaw | hermes | antigravity | all",
     )
 
     p_agent_status = agent_sub.add_parser(
@@ -2121,7 +2121,7 @@ def _add_agent_parsers(sub: argparse._SubParsersAction) -> None:
     p_agent_status.add_argument(
         "--agent",
         default="codex",
-        help="Agent id: codex | claude-code | openclaw | hermes | all",
+        help="Agent id: codex | claude-code | openclaw | hermes | antigravity | all",
     )
     p_agent_status.add_argument("--target-dir", default=None)
     p_agent_status.add_argument("--user-id", default=None)
@@ -2132,7 +2132,7 @@ def _add_agent_parsers(sub: argparse._SubParsersAction) -> None:
     p_agent_install.add_argument(
         "--agent",
         default="all",
-        help="Agent id: auto | codex | claude-code | openclaw | hermes | all",
+        help="Agent id: auto | codex | claude-code | openclaw | hermes | antigravity | all",
     )
     p_agent_install.add_argument(
         "--target-dir",
@@ -2151,7 +2151,7 @@ def _add_agent_parsers(sub: argparse._SubParsersAction) -> None:
     p_agent_uninstall.add_argument(
         "--agent",
         default="all",
-        help="Agent id: auto | codex | claude-code | openclaw | hermes | all",
+        help="Agent id: auto | codex | claude-code | openclaw | hermes | antigravity | all",
     )
     p_agent_uninstall.add_argument(
         "--target-dir",
@@ -2212,7 +2212,7 @@ def _add_one_setup_parser(
     p_setup.add_argument(
         "--agent",
         default="auto",
-        help="Agent id: auto | codex | claude-code | openclaw | hermes | all",
+        help="Agent id: auto | codex | claude-code | openclaw | hermes | antigravity | all",
     )
     p_setup.add_argument(
         "--target-dir",

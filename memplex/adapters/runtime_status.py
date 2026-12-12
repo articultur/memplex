@@ -19,7 +19,7 @@ from typing import Any
 
 RUNTIME_STATUS_FILENAME = ".memplex-runtime-status.json"
 RUNTIME_STATUS_SCHEMA_VERSION = 2
-_SUPPORTED_AGENTS = frozenset({"codex", "claude-code", "hermes", "openclaw"})
+_SUPPORTED_AGENTS = frozenset({"antigravity", "codex", "claude-code", "hermes", "openclaw"})
 _SUPPORTED_OPERATIONS = frozenset(
     {
         "capture",

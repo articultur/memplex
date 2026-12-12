@@ -21,7 +21,7 @@ from memplex.product import run_agent_diagnostics, run_doctor, scope_explain, sc
 from memplex.service import MemplexService
 
 
-@pytest.mark.parametrize("agent", ["codex", "claude-code", "openclaw", "hermes"])
+@pytest.mark.parametrize("agent", ["codex", "claude-code", "openclaw", "hermes", "antigravity"])
 def test_installation_diagnostics_report_managed_selected_host(tmp_path: Path, agent: str):
     root = tmp_path / agent
     workspace = tmp_path / "workspace"
@@ -75,7 +75,7 @@ def test_installation_diagnostics_detect_config_drift(tmp_path: Path):
     assert "memory provider is not selected" in status["drift_reasons"]
 
 
-@pytest.mark.parametrize("agent", ["codex", "claude-code", "openclaw", "hermes"])
+@pytest.mark.parametrize("agent", ["codex", "claude-code", "openclaw", "hermes", "antigravity"])
 def test_installation_diagnostics_require_reinstall_for_damaged_identity(
     tmp_path: Path, agent: str
 ):
@@ -98,7 +98,7 @@ def test_installation_diagnostics_require_reinstall_for_damaged_identity(
     assert any("managed identity" in reason for reason in damaged["drift_reasons"])
 
 
-@pytest.mark.parametrize("agent", ["codex", "claude-code", "openclaw", "hermes"])
+@pytest.mark.parametrize("agent", ["codex", "claude-code", "openclaw", "hermes", "antigravity"])
 def test_installation_diagnostics_reject_identity_bound_to_another_host_root(
     tmp_path: Path, agent: str
 ):
@@ -409,4 +409,4 @@ def test_agent_status_all_rejects_one_shared_target_root(capsys):
     assert result == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "error"
-    assert "four different host roots" in payload["error"]
+    assert "different host roots" in payload["error"]

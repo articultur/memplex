@@ -11,9 +11,9 @@ the import contracts that must not be broken silently.
 adapters/            Host + transport boundary (one port per agent platform)
   agent_installer.py   Install/uninstall orchestrator + per-host installers
   install_transaction.py  Path enumeration + snapshot/rollback machinery ¹
-  agent_assets.py      Embedded OpenClaw extension JS + Hermes plugin ¹
+  agent_assets.py      Embedded OpenClaw JS, Hermes plugin & Antigravity plugin ¹
   cli.py / http_api.py / mcp_server.py   Human / HTTP / MCP transports
-  codex_plugin / claude_skill / openclaw_plugin / hermes_memory_provider
+  codex_plugin / claude_skill / openclaw_plugin / hermes_memory_provider / antigravity_plugin
   agent_runtime.py     Shared recall/capture runtime used by every host
 service.py           MemplexService: orchestration facade over collaborators
 capture_identity.py  Capture-only canonical scope keys, typed rekeying and raw-source identity

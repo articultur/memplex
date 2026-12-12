@@ -301,6 +301,28 @@ def test_openclaw_generated_launcher_rejects_identity_for_another_host_root(tmp_
     assert "reinstall required" in result.stderr
 
 
+def test_openclaw_staged_package_checks_identity_against_installed_extension(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is not installed")
+    target = tmp_path / "openclaw"
+    install_agent("openclaw", target_dir=target, user_id="alice", project_path=tmp_path)
+    original = target / "extensions" / "memplex"
+    staged = target / "tmp" / "plugin-captures" / "runtime" / "node_modules" / "memplex"
+    shutil.copytree(original, staged)
+    command = [node, "--input-type=module", "-e", 'await import(process.argv[1]);', (staged / "index.js").as_uri()]
+    loaded = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+    assert loaded.returncode == 0, loaded.stderr
+
+    identity_path = staged / "memplex-agent.json"
+    identity = json.loads(identity_path.read_text())
+    identity["user_id"] = "other-user"
+    identity_path.write_text(json.dumps(identity))
+    rejected = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+    assert rejected.returncode != 0
+    assert "capture does not match the installed identity" in rejected.stderr
+
+
 def test_openclaw_python_adapter_rechecks_managed_plugin_root(tmp_path, monkeypatch):
     """The Python bridge cannot be invoked with a copied host-B identity either."""
 
@@ -614,6 +636,23 @@ def test_openclaw_uninstall_keeps_operator_edits_made_after_install(tmp_path):
     assert "memplex" not in parsed["plugins"].get("allow", [])
 
 
+@pytest.mark.parametrize("managed_key", [False, True], ids=["operator-owned", "memplex-owned"])
+def test_openclaw_upgrade_only_removes_memplex_owned_legacy_discovery_key(tmp_path, managed_key):
+    target = tmp_path / "openclaw"
+    install_agent("openclaw", target_dir=target, user_id="alice", project_path=tmp_path)
+    path = target / "openclaw.json"
+    legacy = json.loads(path.read_text())
+    legacy["plugins"]["bundledDiscovery"] = "allowlist"
+    managed = legacy["plugins"]["entries"]["memplex"]["config"]["managed"]
+    managed["addedBundledDiscovery"] = managed_key
+    path.write_text(json.dumps(legacy))
+
+    install_agent("openclaw", target_dir=target, user_id="alice", project_path=tmp_path)
+    plugins = json.loads(path.read_text())["plugins"]
+    assert ("bundledDiscovery" not in plugins) is managed_key
+    assert plugins["slots"]["memory"] == "memplex"
+
+
 def test_openclaw_cli_loads_memplex_runtime_from_an_isolated_profile(tmp_path):
     openclaw_cli = _openclaw_cli_path()
     target = tmp_path / "openclaw"
@@ -657,4 +696,7 @@ def test_openclaw_cli_loads_memplex_runtime_from_an_isolated_profile(tmp_path):
         "agent_end",
         "session_end",
     }
-    assert payload["diagnostics"] == []
+    for diagnostic in payload["diagnostics"]:
+        assert diagnostic["level"] == "warn" and diagnostic["pluginId"] == "memplex"
+        assert plugin["trust"]["reason"] == "record-missing"
+        assert "installSource=null; installSpec=null" in diagnostic["message"]

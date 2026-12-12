@@ -24,6 +24,7 @@ _PLUGIN_LAYOUTS: dict[str, tuple[tuple[str, ...], ...]] = {
     "claude-code": (("plugins", "marketplaces", "articultur", "plugin"),),
     "openclaw": (("extensions", "memplex"),),
     "hermes": (("plugins", "memplex"),),
+    "antigravity": (("plugins", "memplex-antigravity"),),
 }
 _VERSIONED_PLUGIN_LAYOUTS: dict[str, tuple[str, ...]] = {
     "codex": ("plugins", "cache", "memplex", "memplex"),

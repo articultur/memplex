@@ -41,7 +41,7 @@ def _build(output: Path, *, locale: str, umask: str) -> dict[str, str]:
             "--output",
             str(output),
             "--tag",
-            "v3.4.0",
+            "v3.4.1",
             "--source-date-epoch",
             "1704067200",
             "--allow-dirty",
@@ -69,9 +69,9 @@ def test_release_artifacts_are_reproducible_across_paths_locale_and_umask(tmp_pa
 
     assert first == second
     assert set(first) == {
-        "memplex-3.4.0-py3-none-any.whl",
-        "memplex-3.4.0.tar.gz",
-        "memplex-3.4.0.tgz",
+        "memplex-3.4.1-py3-none-any.whl",
+        "memplex-3.4.1.tar.gz",
+        "memplex-3.4.1.tgz",
         "release-checksums.json",
         "release-manifest.json",
         "release-sbom.cdx.json",
@@ -82,7 +82,7 @@ def test_release_archives_are_sorted_normalized_and_private_asset_free(tmp_path:
     output = tmp_path / "dist"
     _build(output, locale="C", umask="022")
 
-    wheel = output / "memplex-3.4.0-py3-none-any.whl"
+    wheel = output / "memplex-3.4.1-py3-none-any.whl"
     with zipfile.ZipFile(wheel) as archive:
         names = archive.namelist()
         assert names == sorted(names)
@@ -91,7 +91,7 @@ def test_release_archives_are_sorted_normalized_and_private_asset_free(tmp_path:
         assert not any("tests/" in name or ".superpowers" in name for name in names)
         assert not any(b"/Users/nonon/" in archive.read(name) for name in names if not name.endswith("/"))
 
-    for name in ("memplex-3.4.0.tar.gz", "memplex-3.4.0.tgz"):
+    for name in ("memplex-3.4.1.tar.gz", "memplex-3.4.1.tgz"):
         with tarfile.open(output / name, "r:gz") as archive:
             members = archive.getmembers()
             assert [member.name for member in members] == sorted(member.name for member in members)
@@ -101,11 +101,11 @@ def test_release_archives_are_sorted_normalized_and_private_asset_free(tmp_path:
 
     manifest = json.loads((output / "release-manifest.json").read_text())
     assert manifest["schema_version"] == 1
-    assert manifest["tag"] == "v3.4.0"
+    assert manifest["tag"] == "v3.4.1"
     assert [item["name"] for item in manifest["artifacts"]] == [
-        "memplex-3.4.0-py3-none-any.whl",
-        "memplex-3.4.0.tar.gz",
-        "memplex-3.4.0.tgz",
+        "memplex-3.4.1-py3-none-any.whl",
+        "memplex-3.4.1.tar.gz",
+        "memplex-3.4.1.tgz",
         "release-checksums.json",
         "release-sbom.cdx.json",
     ]
@@ -138,3 +138,33 @@ def test_release_builder_rejects_source_tree_symlinks(
 
     assert exc_info.value.code == "release_source_invalid"
     assert "outside-secret" not in str(exc_info.value)
+
+
+def test_extract_npm_pack_filename_supports_npm_list_and_object_shapes() -> None:
+    module = _build_module()
+
+    assert module._extract_npm_pack_filename('[{"filename": "memplex-3.4.1.tgz"}]') == (
+        "memplex-3.4.1.tgz"
+    )
+    assert (
+        module._extract_npm_pack_filename('{"memplex": {"filename": "memplex-3.4.1.tgz"}}')
+        == "memplex-3.4.1.tgz"
+    )
+
+    invalid_payloads = (
+        "[]",
+        "{}",
+        '[{"filename": "a.tgz"}, {"filename": "b.tgz"}]',
+        '{"a": {"filename": "a.tgz"}, "b": {"filename": "b.tgz"}}',
+        '["not-a-dict"]',
+        '{"memplex": "not-a-dict"}',
+        '"unexpected-string"',
+        '[{"other": "value"}]',
+        '{"memplex": {"filename": ""}}',
+        '{"memplex": {"filename": "../evil.tgz"}}',
+    )
+    for raw_payload in invalid_payloads:
+        with pytest.raises(ReleaseIntegrityError) as exc_info:
+            module._extract_npm_pack_filename(raw_payload)
+        assert exc_info.value.code == "release_build_failed"
+

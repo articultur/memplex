@@ -8,35 +8,35 @@ memory loop can both capture and recall context.
 - macOS, Linux, or another shell environment with Bash.
 - Python 3.11 or newer.
 - One of `uv`, `python -m venv`, or an existing Python environment.
-- Optional: Node.js/npm for the `npx memplex@3.3.2 setup` entrypoint.
+- Optional: Node.js/npm for the `npx memplex@latest setup` entrypoint.
 
 ## Fast Path
 
 Install into detected local agents:
 
 ```bash
-npx memplex@3.3.2 setup
+npx memplex@latest setup
 ```
 
 Install into every supported agent config on the machine:
 
 ```bash
-npx memplex@3.3.2 setup --agent all --project-path "$PWD"
+npx memplex@latest setup --agent all --project-path "$PWD"
 ```
 
 Preview without writing files:
 
 ```bash
-npx memplex@3.3.2 setup --agent all --project-path "$PWD" --dry-run
+npx memplex@latest setup --agent all --project-path "$PWD" --dry-run
 ```
 
 ## Choose One Agent
 
 ```bash
-npx memplex@3.3.2 setup --agent codex --project-path "$PWD"
-npx memplex@3.3.2 setup --agent claude-code --project-path "$PWD"
-npx memplex@3.3.2 setup --agent openclaw --project-path "$PWD"
-npx memplex@3.3.2 setup --agent hermes --project-path "$PWD"
+npx memplex@latest setup --agent codex --project-path "$PWD"
+npx memplex@latest setup --agent claude-code --project-path "$PWD"
+npx memplex@latest setup --agent openclaw --project-path "$PWD"
+npx memplex@latest setup --agent hermes --project-path "$PWD"
 ```
 
 Supported agent ids are:
@@ -50,7 +50,7 @@ Supported agent ids are:
 | `openclaw` | OpenClaw memory plugin slot |
 | `hermes` | Hermes memory provider plugin |
 
-In the 3.4.0 source build, Claude Code announces available project memory
+Starting with Memplex 3.4.1, Claude Code announces available project memory
 on a fresh launch and retrieves the matching records when you submit a task.
 Resumed and compacted sessions can load context immediately. Set
 `MEMPLEX_SESSION_QUERY` for a specific startup briefing. A prompt such as
@@ -62,14 +62,14 @@ finishes. A prompt that also asks about a previous decision triggers recall.
 If npm is unavailable, install the Python package directly:
 
 ```bash
-uv tool install memplex==3.3.2
+uv tool install memplex
 memplex setup --agent all --project-path "$PWD"
 ```
 
 If you are already inside a Python environment:
 
 ```bash
-python -m pip install --upgrade memplex==3.3.2
+python -m pip install --upgrade memplex
 python -m memplex setup --agent all --project-path "$PWD"
 ```
 
@@ -78,13 +78,13 @@ python -m memplex setup --agent all --project-path "$PWD"
 通过 npm 使用与发布版本绑定的包内安装器：
 
 ```bash
-npx memplex@3.3.2 setup --agent all --project-path "$PWD"
+npx memplex@latest setup --agent all --project-path "$PWD"
 ```
 
 也可以先安装 Python 工具，再执行相同的 setup 命令：
 
 ```bash
-uv tool install memplex==3.3.2
+uv tool install memplex
 memplex setup --agent codex --project-path "$PWD"
 ```
 
@@ -105,7 +105,7 @@ export PATH="${MEMPLEX_VENV_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/memplex/ag
 ```
 
 If you passed `--venv-dir` to setup, set `MEMPLEX_VENV_DIR` to that path first.
-The 3.4.0 development package also accepts commands such as
+Memplex 3.4.1 also accepts commands such as
 `npx memplex --output json doctor --agent codex --smoke` directly.
 
 ## Verify The Install
@@ -304,16 +304,16 @@ memory loop.
 Remove every Memplex-managed local agent integration:
 
 ```bash
-npx memplex@3.3.2 uninstall --agent all
+npx memplex@latest uninstall --agent all
 ```
 
 Or remove one host:
 
 ```bash
-npx memplex@3.3.2 uninstall --agent codex
-npx memplex@3.3.2 uninstall --agent claude-code
-npx memplex@3.3.2 uninstall --agent openclaw
-npx memplex@3.3.2 uninstall --agent hermes
+npx memplex@latest uninstall --agent codex
+npx memplex@latest uninstall --agent claude-code
+npx memplex@latest uninstall --agent openclaw
+npx memplex@latest uninstall --agent hermes
 ```
 
 Python-first uninstall:
@@ -367,17 +367,16 @@ hermes memory status
 
 ### Public release versus source checkout
 
-The public npm and Python stable release is `3.3.2`. Pin that version instead
-of relying on `@latest`:
+For reproducible installs, pin a version available in the public registry:
 
 ```bash
-npx --yes memplex@3.3.2 setup --agent codex --project-path "$PWD"
+npx --yes memplex@3.4.1 setup --agent codex --project-path "$PWD"
 ```
 
 If npm cache permissions are broken, use a temporary cache:
 
 ```bash
-npx --yes --cache /tmp/memplex-npm-cache memplex@3.3.2 setup
+npx --yes --cache /tmp/memplex-npm-cache memplex@latest setup
 ```
 
 ### Python Package Install Fails
@@ -385,21 +384,20 @@ npx --yes --cache /tmp/memplex-npm-cache memplex@3.3.2 setup
 Install with `uv` directly:
 
 ```bash
-uv tool install --force memplex==3.3.2
+uv tool install --force memplex
 ```
 
 Or use a project-local venv:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install --upgrade memplex==3.3.2
+.venv/bin/python -m pip install --upgrade memplex
 .venv/bin/python -m memplex setup --agent codex --project-path "$PWD"
 ```
 
-This source checkout declares `3.3.0`; it is an unreleased development version.
-To test it, install the checkout itself (for example, `uv tool install .` or an
-editable project environment). `npx memplex@latest` resolves the public stable
-package and does not install the checkout's `3.3.0` sources.
+To test the source checkout, install it directly with `uv tool install .`
+or use an editable project environment. `npx memplex@latest` installs the
+public stable package from npm.
 
 ### The Agent Does Not See Memplex
 

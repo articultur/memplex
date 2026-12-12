@@ -1,11 +1,11 @@
 ---
 name: mem-turn
-description: 在 Codex 回合开始/结束时使用 Memplex 共享记忆。适用于需要召回历史决策、跨 Claude Code/OpenClaw/Hermes 复用上下文，或显式保存本轮结论的任务。
+description: 在 Codex 或 Antigravity 回合开始/结束时使用 Memplex 共享记忆。适用于需要召回历史决策、跨 Antigravity/Claude Code/OpenClaw/Hermes/Codex 复用上下文，或显式保存本轮结论的任务。
 ---
 
 # Memplex 回合联动
 
-Codex 原生 Hook 已自动执行回合级召回与捕获。只有在 Hook 不可用、用户要求显式验证，或需要指定可见性时，才直接调用 MCP 工具。
+原生 Hook 已自动执行回合级召回与捕获。只有在 Hook 不可用、用户要求显式验证，或需要指定可见性时，才直接调用 MCP 工具。
 
 ## 回合开始
 
@@ -15,7 +15,7 @@ Codex 原生 Hook 已自动执行回合级召回与捕获。只有在 Hook 不�
 - 未受管 MCP 只使用 OS 用户、当前进程会话与工作目录；
 - MCP tool arguments 不能覆盖这些身份字段。
 
-同一 `user_id + canonical project_path` 的 workspace 记忆可由 Claude Code、OpenClaw、Hermes 与 Codex 共同召回；session 私有记忆不会跨会话扩散。
+同一 `user_id + canonical project_path` 的 workspace 记忆可由 Antigravity、Claude Code、OpenClaw、Hermes 与 Codex 共同召回；session 私有记忆不会跨会话扩散。
 
 ## 回合结束
 
