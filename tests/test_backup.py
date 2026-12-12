@@ -21,6 +21,7 @@ from memplex.backup import (
     verify_backup_artifact,
 )
 from memplex.models import Function, SourceDocument, SourceType
+from memplex.storage.lite.sqlite_v2 import sqlite_v2_path_for
 from memplex.storage.lite.store import LiteMemoryStore
 from scripts.verify_g005_backup_restore import main as verify_g005_main
 
@@ -403,9 +404,16 @@ def test_lite_backup_is_development_only_before_artifact_mutation(tmp_path: Path
     assert not (tmp_path / "backups").exists()
 
 
+@pytest.mark.parametrize("authority", ("json", "rw"))
 def test_lite_restore_rejects_tampered_artifact_without_touching_current_pair(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authority: str,
 ) -> None:
+    if authority == "rw":
+        monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    else:
+        monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
     path = tmp_path / "store" / "memory.json"
     store = LiteMemoryStore(path, deployment_profile="development")
     source = SourceDocument(type="test", source_type=SourceType.WIKI)
@@ -414,13 +422,21 @@ def test_lite_restore_rejects_tampered_artifact_without_touching_current_pair(
         tmp_path / "backups", bytes(range(32)), "lite-key"
     )
     artifact = tmp_path / "backups" / manifest.backup_id
-    before = (path.read_bytes(), path.with_name("changelog.json").read_bytes())
+
+    def _snapshot_bytes() -> tuple[bytes, bytes]:
+        if authority == "rw":
+            db_path = sqlite_v2_path_for(path)
+            wal_path = db_path.with_name(f"{db_path.name}-wal")
+            return (db_path.read_bytes(), wal_path.read_bytes() if wal_path.exists() else b"")
+        return (path.read_bytes(), path.with_name("changelog.json").read_bytes())
+
+    before = _snapshot_bytes()
     (artifact / "payload.dump").write_bytes(b"tampered")
 
     with pytest.raises(BackupIntegrityError, match="backup_artifact_invalid"):
         store.restore_backup(artifact, bytes(range(32)))
 
-    assert (path.read_bytes(), path.with_name("changelog.json").read_bytes()) == before
+    assert _snapshot_bytes() == before
     assert store.get("stable") is not None
 
 

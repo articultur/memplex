@@ -299,11 +299,95 @@ def _index_matches(
     )
 
 
-def _has_exact_indexes(table: dict[str, Any], expected_names: set[str]) -> bool:
+_MAX_HNSW_VECTOR_DIM: Final[int] = 2000
+
+
+def _hnsw_vector_index_matches(
+    row: tuple[Any, ...],
+    *,
+    index_name: str,
+    table_name: str,
+    ext_schema: str | None,
+) -> bool:
+    """Verify one pgvector HNSW cosine index with schema-aware operator class."""
+    (
+        name,
+        unique,
+        method,
+        valid,
+        key_count,
+        total_count,
+        keys,
+        included,
+        definition,
+        predicate,
+        owner_is_current_user,
+        acl_is_default,
+        persistence,
+        is_not_partition,
+    ) = row
+    if (
+        name != index_name
+        or unique
+        or method != "hnsw"
+        or not valid
+        or key_count != 1
+        or total_count != 1
+        or tuple(_normalise_sql(k) for k in keys) != ("embedding",)
+        or included
+        or predicate is not None
+        or not owner_is_current_user
+        or not acl_is_default
+        or persistence != "p"
+        or not is_not_partition
+    ):
+        return False
+    norm_def = _normalise_sql(definition)
+    allowed_defs = {
+        _normalise_sql(
+            f"CREATE INDEX {index_name} ON {table_name} USING hnsw (embedding vector_cosine_ops)"
+        ),
+    }
+    if ext_schema:
+        quoted = '"' + ext_schema.replace('"', '""') + '"'
+        allowed_defs.add(
+            _normalise_sql(
+                f"CREATE INDEX {index_name} ON {table_name} USING hnsw (embedding {ext_schema}.vector_cosine_ops)"
+            )
+        )
+        allowed_defs.add(
+            _normalise_sql(
+                f"CREATE INDEX {index_name} ON {table_name} USING hnsw (embedding {quoted}.vector_cosine_ops)"
+            )
+        )
+    return norm_def in allowed_defs
+
+
+def _has_exact_indexes(
+    table: dict[str, Any],
+    expected_names: set[str],
+    *,
+    table_name: str = "",
+    vector_ext_schema: str | None = None,
+) -> bool:
     indexes = {row[0]: row for row in table["indexes"]}
-    return set(indexes) == expected_names and all(
-        _index_matches(indexes[name], _INDEX_SIGNATURES[name]) for name in expected_names
-    )
+    if set(indexes) != expected_names:
+        return False
+    for name in expected_names:
+        if name in _INDEX_SIGNATURES:
+            if not _index_matches(indexes[name], _INDEX_SIGNATURES[name]):
+                return False
+        elif name in {"memplex_facts_embedding_hnsw_idx", "memplex_preferences_embedding_hnsw_idx"}:
+            if not _hnsw_vector_index_matches(
+                indexes[name],
+                index_name=name,
+                table_name=table_name,
+                ext_schema=vector_ext_schema,
+            ):
+                return False
+        else:
+            return False
+    return True
 
 
 def _managed_table_catalogue_matches(table: dict[str, Any]) -> bool:
@@ -400,7 +484,10 @@ def _post_primary_key(table_name: str) -> tuple[str, ...]:
 
 
 def _required_core_indexes(
-    include_integrity_indexes: bool, *, include_edge_integrity: bool = False
+    include_integrity_indexes: bool,
+    *,
+    include_edge_integrity: bool = False,
+    include_typed_hnsw_indexes: bool = False,
 ) -> dict[str, set[str]]:
     indexes = {
         "memplex_functions": {
@@ -427,6 +514,9 @@ def _required_core_indexes(
         }
     if include_edge_integrity:
         indexes["memplex_edges"].add("memplex_edges_tenant_target_function_idx")
+    if include_typed_hnsw_indexes:
+        indexes["memplex_facts"].add("memplex_facts_embedding_hnsw_idx")
+        indexes["memplex_preferences"].add("memplex_preferences_embedding_hnsw_idx")
     return indexes
 
 
@@ -469,7 +559,7 @@ def _post_core_columns(
         columns = (acl[0], *base[:-1], *acl[1:], base[-1])
     else:
         columns = (acl[0], *base, *acl[1:])
-    if table_name == "memplex_functions" and has_embedding:
+    if table_name in {"memplex_functions", "memplex_facts", "memplex_preferences"} and has_embedding:
         columns = (*columns, ("embedding", "__vector__", False, ""))
     if table_name == "memplex_edges" and has_edge_integrity:
         columns = (*columns, ("target_function", "text", False, "s"))
@@ -681,8 +771,34 @@ def _has_expected_core_constraints(
     return _edge_integrity_matches(table)
 
 
+def _validate_vector_column(
+    table: dict[str, Any], snapshot: dict[str, Any]
+) -> int | None:
+    """Validate an optional pgvector embedding column and return its dimension."""
+    columns = {column[0]: column for column in table["columns"]}
+    embedding = columns.get("embedding")
+    if embedding is None:
+        return None
+    match = re.fullmatch(r"(?:.+\.)?vector\(([1-9][0-9]*)\)", str(embedding[2]))
+    if (
+        snapshot["vector_extension"] is None
+        or match is None
+        or int(match.group(1)) > _MAX_VECTOR_DIM
+        or table["type_oids"].get("embedding") != snapshot["vector_extension"][1]
+        or table["type_mods"].get("embedding") != int(match.group(1))
+        or embedding[3]
+        or embedding[5]
+        or embedding[4] is not None
+    ):
+        return -1
+    return int(match.group(1))
+
+
 def _matches_post_core(
-    tables: dict[str, Any], snapshot: dict[str, Any]
+    tables: dict[str, Any],
+    snapshot: dict[str, Any],
+    *,
+    require_typed_vectors: bool = False,
 ) -> tuple[str, bool, int | None, bool] | None:
     # memplex_paragraphs (0007) is optional during classification: a
     # fully-migrated v6 schema (adoption-test intermediate states, and
@@ -695,24 +811,28 @@ def _matches_post_core(
     validating = tuple(
         name for name in _CORE_TABLES if name != "memplex_paragraphs" or name in tables
     )
-    function_columns = {column[0]: column for column in tables["memplex_functions"]["columns"]}
-    embedding = function_columns.get("embedding")
-    vector_dim: int | None = None
-    if embedding is not None:
-        match = re.fullmatch(r"(?:.+\.)?vector\(([1-9][0-9]*)\)", str(embedding[2]))
-        if (
-            snapshot["vector_extension"] is None
-            or match is None
-            or int(match.group(1)) > _MAX_VECTOR_DIM
-            or tables["memplex_functions"]["type_oids"].get("embedding")
-            != snapshot["vector_extension"][1]
-            or tables["memplex_functions"]["type_mods"].get("embedding") != int(match.group(1))
-            or embedding[3]
-            or embedding[5]
-            or embedding[4] is not None
-        ):
+    fn_vec_dim = _validate_vector_column(tables["memplex_functions"], snapshot)
+    if fn_vec_dim == -1:
+        return None
+    vector_dim: int | None = fn_vec_dim
+    typed_has_embedding = False
+    if require_typed_vectors:
+        fact_vec_dim = _validate_vector_column(tables["memplex_facts"], snapshot)
+        pref_vec_dim = _validate_vector_column(tables["memplex_preferences"], snapshot)
+        if fact_vec_dim != vector_dim or pref_vec_dim != vector_dim:
             return None
-        vector_dim = int(match.group(1))
+        typed_has_embedding = vector_dim is not None
+    else:
+        for typed_table in ("memplex_facts", "memplex_preferences"):
+            if any(col[0] == "embedding" for col in tables[typed_table]["columns"]):
+                return None
+
+    include_typed_hnsw = (
+        typed_has_embedding and vector_dim is not None and vector_dim <= _MAX_HNSW_VECTOR_DIM
+    )
+    vector_ext_schema = (
+        snapshot["vector_extension"][0] if snapshot.get("vector_extension") is not None else None
+    )
     for layout in ("migration_v2", "runtime_v1"):
         changelog_forms = (False, True) if layout == "migration_v2" else (True,)
         for changelog_bigint in changelog_forms:
@@ -721,6 +841,7 @@ def _matches_post_core(
                     expected_indexes = _required_core_indexes(
                         include_integrity_indexes,
                         include_edge_integrity=include_edge_integrity,
+                        include_typed_hnsw_indexes=include_typed_hnsw,
                     )
                     if all(
                         _has_sequential_attnums(tables[table_name])
@@ -738,8 +859,16 @@ def _matches_post_core(
                                 if table_name == "memplex_paragraphs"
                                 else layout
                             ),
-                            has_embedding=embedding is not None
-                            and table_name == "memplex_functions",
+                            has_embedding=(
+                                vector_dim is not None
+                                and (
+                                    table_name == "memplex_functions"
+                                    or (
+                                        typed_has_embedding
+                                        and table_name in {"memplex_facts", "memplex_preferences"}
+                                    )
+                                )
+                            ),
                             changelog_bigint=changelog_bigint,
                             has_edge_integrity=include_edge_integrity,
                         )
@@ -747,7 +876,12 @@ def _matches_post_core(
                         and _has_expected_core_constraints(
                             table_name, table, has_edge_integrity=include_edge_integrity
                         )
-                        and _has_exact_indexes(table, expected_indexes[table_name])
+                        and _has_exact_indexes(
+                            table,
+                            expected_indexes[table_name],
+                            table_name=table_name,
+                            vector_ext_schema=vector_ext_schema,
+                        )
                         and _policy_matches_core(table_name, table)
                         and _post_core_defaults_match(
                             table_name,
@@ -1024,8 +1158,21 @@ def _sync_table_signature(table: dict[str, Any]) -> str:
     return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
 
 
-def _sync_table_catalogue_matches(name: str, table: dict[str, Any]) -> bool:
-    """Verify the v5 durable-state boundary from parsed catalogues, not SQL text."""
+_SYNC_TABLE_SIGNATURE_DIGESTS_V8: Final[dict[str, str]] = {
+    **_SYNC_TABLE_SIGNATURE_DIGESTS,
+    "memplex_sync_outbox": "265dfe3957d36a9de2842811a08a297c9de7172e07269dd8016e0f4eadcfc0a8",
+    "memplex_sync_entity_versions": "56bc1c9358c72685420e781096c5c9ff168481a9149bddba9be3568a4d7e78b1",
+    "memplex_sync_snapshot_items": "3add90706410027cd69fa0ce8baab81b16ea4695293ae52b07a749cd64e134ba",
+}
+
+
+def _sync_table_catalogue_matches(
+    name: str,
+    table: dict[str, Any],
+    *,
+    signature_digests: dict[str, str] = _SYNC_TABLE_SIGNATURE_DIGESTS,
+) -> bool:
+    """Verify the v5/v8 durable-state boundary from parsed catalogues, not SQL text."""
     return bool(
         _has_sequential_attnums(table)
         and _managed_table_catalogue_matches(table)
@@ -1037,8 +1184,8 @@ def _sync_table_catalogue_matches(name: str, table: dict[str, Any]) -> bool:
         and table["policies"][0][0] == f"{name}_scope"
         and table["policies"][0][1:4] == ("*", True, (0,))
         and {index[0] for index in table["indexes"]} == _SYNC_INDEXES[name]
-        and _SYNC_TABLE_SIGNATURE_DIGESTS[name]
-        and _sync_table_signature(table) == _SYNC_TABLE_SIGNATURE_DIGESTS[name]
+        and signature_digests[name]
+        and _sync_table_signature(table) == signature_digests[name]
     )
 
 
@@ -1057,6 +1204,11 @@ _SYNC_FUNCTION_DEFINITION_DIGESTS: Final[dict[str, str]] = {
     "memplex_sync_encode_string_array": "4653737a1d04efda6cd07a15859f2b573e99a4107fa014ddfaa4290d1c491de4",
 }
 
+_SYNC_FUNCTION_DEFINITION_DIGESTS_V8: Final[dict[str, str]] = {
+    **_SYNC_FUNCTION_DEFINITION_DIGESTS,
+    "memplex_sync_apply_inbound": "3b9944ed83a425259ffd5b97c2b0f84bab1fa7f7e26ecad9ba4d3afc5a54c000",
+}
+
 
 def _sync_function_digest(definition: str) -> str:
     canonical = re.sub(r"CREATE OR REPLACE FUNCTION [^(]+", "CREATE OR REPLACE FUNCTION <schema>", definition, count=1)
@@ -1069,9 +1221,19 @@ def _sync_function_digest(definition: str) -> str:
     return sha256(_normalise_sql(canonical).encode("utf-8")).hexdigest()
 
 
-def _reliable_sync_catalogue_matches(tables: dict[str, Any], snapshot: dict[str, Any]) -> bool:
-    """Recognise v5 only when every durable table and core capture hook exists."""
-    if not all(name in tables and _sync_table_catalogue_matches(name, tables[name]) for name in _SYNC_TABLES):
+def _sync_catalogue_matches_version(
+    tables: dict[str, Any],
+    snapshot: dict[str, Any],
+    *,
+    include_paragraphs: bool,
+) -> bool:
+    table_digests = _SYNC_TABLE_SIGNATURE_DIGESTS_V8 if include_paragraphs else _SYNC_TABLE_SIGNATURE_DIGESTS
+    func_digests = _SYNC_FUNCTION_DEFINITION_DIGESTS_V8 if include_paragraphs else _SYNC_FUNCTION_DEFINITION_DIGESTS
+    if not all(
+        name in tables
+        and _sync_table_catalogue_matches(name, tables[name], signature_digests=table_digests)
+        for name in _SYNC_TABLES
+    ):
         return False
     function_oids = {row[0]: row[1] for row in snapshot["sync_functions"]}
     expected_trigger_rows = {
@@ -1096,6 +1258,15 @@ def _reliable_sync_catalogue_matches(tables: dict[str, Any], snapshot: dict[str,
             ("memplex_sync_preferences_after", 29, "O", function_oids.get("memplex_sync_capture_local_change"), "707265666572656e636500"),
         },
     }
+    if include_paragraphs:
+        if "memplex_paragraphs" not in tables:
+            return False
+        expected_trigger_rows["memplex_paragraphs"] = {
+            ("memplex_sync_paragraphs_before", 31, "O", function_oids.get("memplex_sync_capture_before"), "70617261677261706800"),
+            ("memplex_sync_paragraphs_after", 29, "O", function_oids.get("memplex_sync_capture_local_change"), "70617261677261706800"),
+        }
+    elif "memplex_paragraphs" in tables and tables["memplex_paragraphs"]["triggers"]:
+        return False
     triggers_match = all(
         set(tables[table_name]["triggers"]) == rows
         for table_name, rows in expected_trigger_rows.items()
@@ -1107,12 +1278,24 @@ def _reliable_sync_catalogue_matches(tables: dict[str, Any], snapshot: dict[str,
         and all(
             row[2] and row[3] and row[5]
             and row[4] == (f"search_path=pg_catalog, {snapshot['schema_path']}",)
-            and _SYNC_FUNCTION_DEFINITION_DIGESTS[row[0]]
-            and _sync_function_digest(row[6]) == _SYNC_FUNCTION_DEFINITION_DIGESTS[row[0]]
+            and func_digests[row[0]]
+            and _sync_function_digest(row[6]) == func_digests[row[0]]
             for row in function_rows
         )
     )
     return triggers_match and functions_match
+
+
+def _reliable_sync_catalogue_matches(tables: dict[str, Any], snapshot: dict[str, Any]) -> bool:
+    """Recognise v5-v7 or v8 when every durable table and capture hook exists."""
+    return _sync_catalogue_matches_version(
+        tables, snapshot, include_paragraphs=True
+    ) or _sync_catalogue_matches_version(tables, snapshot, include_paragraphs=False)
+
+
+def _paragraph_sync_v8_catalogue_matches(tables: dict[str, Any], snapshot: dict[str, Any]) -> bool:
+    """Recognise v8 only when paragraph sync constraints, inbound fn, and triggers match."""
+    return _sync_catalogue_matches_version(tables, snapshot, include_paragraphs=True)
 
 
 _BACKGROUND_TASK_SIGNATURE_DIGEST: Final[str] = (
@@ -1204,7 +1387,17 @@ def _is_reliable_sync_current_variant(variant: str) -> bool:
 
 
 def _is_background_tasks_current_variant(variant: str) -> bool:
-    return variant.endswith("_background_tasks_v6") or "_background_tasks_v6_vector_" in variant
+    return (
+        variant.endswith("_background_tasks_v6")
+        or "_background_tasks_v6_" in variant
+    )
+
+
+def _is_paragraph_sync_current_variant(variant: str) -> bool:
+    return (
+        variant.endswith("_paragraph_sync_v8")
+        or "_paragraph_sync_v8_vector_" in variant
+    )
 
 
 def _allowed_adoption_baselines(current_variant: str) -> frozenset[str]:
@@ -1213,6 +1406,14 @@ def _allowed_adoption_baselines(current_variant: str) -> frozenset[str]:
     A final runtime feedback layout cannot show whether feedback already existed
     before 0003, so only its two documented runtime ancestors are accepted.
     """
+    if "_paragraph_sync_v8_vector_" in current_variant:
+        return _allowed_adoption_baselines(
+            current_variant.replace("_paragraph_sync_v8_vector_", "_vector_", 1)
+        )
+    if current_variant.endswith("_paragraph_sync_v8"):
+        return _allowed_adoption_baselines(
+            current_variant.removesuffix("_paragraph_sync_v8")
+        )
     if "_background_tasks_v6_vector_" in current_variant:
         return _allowed_adoption_baselines(
             current_variant.replace("_background_tasks_v6_vector_", "_vector_", 1)

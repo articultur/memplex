@@ -267,3 +267,178 @@ def test_T6_unknown_kind_fails_closed_under_rw(tmp_path, monkeypatch):
     with pytest.raises(SQLiteAuthorityError, match="unknown record kind"):
         LiteMemoryStore(path, deployment_profile="development")
     monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY")
+
+
+def test_T7_sibling_custom_stores_isolate_rw_authority_files(tmp_path, monkeypatch):
+    """P3 regression test: two custom-named sibling Lite stores in one
+    directory (ta.json, tb.json) must never share shadow_v2.sqlite3 under rw."""
+    monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    from memplex.models import Function, SourceDocument, SourceType
+    from memplex.storage.lite.store import LiteMemoryStore
+
+    source = SourceDocument(type="test", source_type=SourceType.WIKI)
+    store_a = LiteMemoryStore(tmp_path / "ta.json")
+    store_b = LiteMemoryStore(tmp_path / "tb.json")
+    store_a.add(Function(id="only-a", name="only-a", name_normalized="only-a"), source)
+    store_b.add(Function(id="only-b", name="only-b", name_normalized="only-b"), source)
+
+    assert (tmp_path / "ta.shadow_v2.sqlite3").exists()
+    assert (tmp_path / "tb.shadow_v2.sqlite3").exists()
+    assert not (tmp_path / "shadow_v2.sqlite3").exists()
+
+    reopened_a = LiteMemoryStore(tmp_path / "ta.json")
+    reopened_b = LiteMemoryStore(tmp_path / "tb.json")
+    assert {f.id for f in reopened_a.list_functions()} == {"only-a"}
+    assert {f.id for f in reopened_b.list_functions()} == {"only-b"}
+
+
+def test_T8_rw_authority_rejects_nan_and_invalid_model_on_every_commit(tmp_path, monkeypatch):
+    """P3 regression test: non-audit commits (between _FULL_DECODE_AUDIT_INTERVAL
+    cadence) under rw authority must still reject NaN/Infinity and semantically
+    invalid models before touching SQLite, leaving the store reopenable."""
+    monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    from memplex.models import FieldValue, Function, SourceDocument, SourceType
+    from memplex.storage.lite.durability import LiteStorageIntegrityError
+    from memplex.storage.lite.store import LiteMemoryStore
+
+    path = tmp_path / "s" / "memory.json"
+    source = SourceDocument(type="test", source_type=SourceType.WIKI)
+    store = LiteMemoryStore(path)
+    # Seed 3 normal commits so _commits_since_full_decode_audit is in the
+    # fast-path (non-audit) window where rw previously skipped semantic validation.
+    for i in range(3):
+        store.add(Function(id=f"ok-{i}", name=f"ok-{i}", name_normalized=f"ok-{i}"), source)
+
+    nan_node = Function(
+        id="bad-nan",
+        name="bad-nan",
+        name_normalized="bad-nan",
+        action=[FieldValue(desc="bad", weight=float("nan"))],
+    )
+    with pytest.raises(LiteStorageIntegrityError):
+        store.add(nan_node, source)
+
+    bad_ts = Function(
+        id="bad-ts",
+        name="bad-ts",
+        name_normalized="bad-ts",
+        action=[FieldValue(desc="bad", created_at="not-a-datetime")],
+    )
+    with pytest.raises(LiteStorageIntegrityError):
+        store.add(bad_ts, source)
+
+    reopened = LiteMemoryStore(path)
+    assert {f.id for f in reopened.list_functions()} == {"ok-0", "ok-1", "ok-2"}
+
+
+def test_T9_json_to_rw_promotion_preserves_all_existing_records_and_changelog(tmp_path, monkeypatch):
+    """Critical regression: enabling MEMPLEX_LITE_SQLITE_AUTHORITY=rw on a
+    pre-existing JSON store must bootstrap SQLite atomically on the first write
+    rather than losing all pre-existing functions, facts, edges, and changelog."""
+    from memplex.models import Fact, Function, GraphData, GraphEdge, SourceDocument, SourceType
+    from memplex.storage.lite.store import LiteMemoryStore
+
+    path = tmp_path / "promo" / "memory.json"
+    source = SourceDocument(type="test", source_type=SourceType.WIKI)
+    monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
+    s_json = LiteMemoryStore(path)
+    s_json.add(Function(id="f1", name="Alpha", name_normalized="alpha"), source)
+    s_json.add(Function(id="f2", name="Beta", name_normalized="beta"), source)
+    s_json.add_fact(Fact(id="fact-1", subject="Alice", predicate="lives_in", object_="Vienna"))
+    s_json.merge(GraphData(nodes=[], edges=[GraphEdge(source="f1", target="f2", edge_type="DEPENDS_ON")]))
+    orig_events = len(s_json._durability._load_authoritative_locked().changelog)
+
+    monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    s_rw = LiteMemoryStore(path)
+    s_rw.add(Function(id="f3", name="Gamma", name_normalized="gamma"), source)
+
+    reopened = LiteMemoryStore(path)
+    assert {f.id for f in reopened.list_functions()} == {"f1", "f2", "f3"}
+    assert reopened.get_fact("fact-1") is not None
+    assert len(reopened._edges) == 1
+    assert len(reopened._durability._load_authoritative_locked().changelog) == orig_events + 1
+
+
+def test_T10_rw_restore_backup_replaces_equal_length_changelog_and_clears_sync_state(
+    tmp_path, monkeypatch
+):
+    """Critical regression: restore_backup under rw mode must replace equal-length
+    different changelogs cleanly and delete stale meta.sync_state if absent."""
+    monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    from memplex.models import Function, SourceDocument, SourceType
+    from memplex.storage.lite.store import LiteMemoryStore
+
+    source = SourceDocument(type="test", source_type=SourceType.WIKI)
+    p_src = tmp_path / "src" / "memory.json"
+    s_src = LiteMemoryStore(p_src, deployment_profile="development")
+    s_src.add(Function(id="orig-1", name="orig-1", name_normalized="orig-1"), source)
+    s_src.add(Function(id="orig-2", name="orig-2", name_normalized="orig-2"), source)
+    manifest = s_src.create_backup(tmp_path / "backups", bytes(range(32)), "k1")
+
+    p_dst = tmp_path / "dst" / "memory.json"
+    s_dst = LiteMemoryStore(p_dst, deployment_profile="development")
+    s_dst.add(Function(id="other-1", name="other-1", name_normalized="other-1"), source)
+    s_dst.add(Function(id="other-2", name="other-2", name_normalized="other-2"), source)
+    s_dst.restore_backup(tmp_path / "backups" / manifest.backup_id, bytes(range(32)))
+
+    reopened = LiteMemoryStore(p_dst, deployment_profile="development")
+    assert {f.id for f in reopened.list_functions()} == {"orig-1", "orig-2"}
+    restored_log = reopened._durability._load_authoritative_locked().changelog
+    assert [e.get("func_id") for e in restored_log] == ["orig-1", "orig-2"]
+
+
+def test_T11_rw_cross_kind_same_id_and_legacy_pk_upgrade(tmp_path, monkeypatch):
+    """Critical regression:
+    1) Function and Fact sharing the same id must both survive under rw authority
+       (PRIMARY KEY (kind, id) rather than id alone).
+    2) A legacy shadow_v2.sqlite3 carrying id TEXT PRIMARY KEY upgrades seamlessly."""
+    import sqlite3 as sq
+
+    from memplex.models import Fact, Function, SourceDocument, SourceType
+    from memplex.storage.lite.sqlite_v2 import (
+        AuthoritativeWriter,
+        _content_hash,
+        sqlite_v2_path_for,
+    )
+    from memplex.storage.lite.store import LiteMemoryStore
+
+    monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    source = SourceDocument(type="test", source_type=SourceType.WIKI)
+    path = tmp_path / "cross" / "memory.json"
+    store = LiteMemoryStore(path)
+    store.add(Function(id="shared-id", name="SharedFunc", name_normalized="sharedfunc"), source)
+    store.add_fact(Fact(id="shared-id", subject="S", predicate="is", object_="O"))
+
+    reopened = LiteMemoryStore(path)
+    assert reopened.get("shared-id") is not None
+    assert reopened.get_fact("shared-id") is not None
+
+    # Verify legacy single-column PK DB upgrades in-place without losing rows.
+    legacy_db = tmp_path / "legacy.shadow_v2.sqlite3"
+    cn = sq.connect(str(legacy_db))
+    cn.executescript(
+        "CREATE TABLE memories (id TEXT PRIMARY KEY, kind TEXT NOT NULL, "
+        "payload_json TEXT NOT NULL, content_hash TEXT NOT NULL, updated_at TEXT);"
+        "CREATE TABLE change_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_json TEXT NOT NULL);"
+        "CREATE TABLE graph_edges (source TEXT NOT NULL, target TEXT NOT NULL, edge_type TEXT NOT NULL, "
+        "payload_json TEXT NOT NULL, content_hash TEXT NOT NULL, PRIMARY KEY (source, target, edge_type));"
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+    )
+    payload = '{"id":"legacy-1"}'
+    cn.execute(
+        "INSERT INTO memories VALUES (?, ?, ?, ?, ?)",
+        ("legacy-1", "function", payload, _content_hash(payload), ""),
+    )
+    cn.commit()
+    cn.close()
+
+    writer = AuthoritativeWriter(legacy_db)
+    try:
+        conn = writer._connection()
+        info = conn.execute("PRAGMA table_info(memories)").fetchall()
+        pk_cols = [str(r[1]) for r in sorted(info, key=lambda r: int(r[5])) if int(r[5]) > 0]
+        assert pk_cols == ["kind", "id"]
+        assert conn.execute("SELECT id, kind FROM memories").fetchall() == [("legacy-1", "function")]
+    finally:
+        writer.close()
+    assert sqlite_v2_path_for(tmp_path / "custom.json") == tmp_path / "custom.shadow_v2.sqlite3"

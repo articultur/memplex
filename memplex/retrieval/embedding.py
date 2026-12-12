@@ -159,6 +159,8 @@ class _SentenceTransformerEmbedder:
     behaviour identical for environments that never set the variable.
     """
 
+    is_dense: ClassVar[bool] = True
+
     def __init__(self, model_name: str, dimension: int) -> None:
         from sentence_transformers import SentenceTransformer  # type: ignore
 
@@ -298,7 +300,14 @@ class _HashedLexicalEmbedder(_SimpleTFIDFEmbedder):
 
 
 class _LocalONNXEmbedder:
-    """Offline ONNX embedding backend for locally cached models."""
+    """Offline ONNX embedding backend for locally cached dense models.
+
+    Supports true padded batch inference (falling back safely to single-item
+    inference for static batch-1 exports), configurable CLS/mean pooling, and
+    optional query instruction prefixes.
+    """
+
+    is_dense: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -306,6 +315,8 @@ class _LocalONNXEmbedder:
         dimension: int,
         tokenizer_path: str | None = None,
         max_length: int = 256,
+        pooling: str = "auto",
+        query_prefix: str = "",
     ) -> None:
         import numpy as np
         import onnxruntime as ort  # type: ignore
@@ -326,31 +337,91 @@ class _LocalONNXEmbedder:
         self.model_path = str(resolved_model)
         self.dimension = dimension
         self.max_length = max(1, max_length)
+        self.pooling = self._resolve_pooling(pooling, resolved_model)
+        self.query_prefix = query_prefix or ""
         self._np = np
         self._tokenizer = Tokenizer.from_file(str(resolved_tokenizer))
+        self._pad_token_id = self._resolve_pad_token_id(self._tokenizer)
         self._session = ort.InferenceSession(
             str(resolved_model),
             providers=["CPUExecutionProvider"],
         )
         self._input_names = [item.name for item in self._session.get_inputs()]
 
+    @staticmethod
+    def _resolve_pad_token_id(tokenizer: object) -> int:
+        padding = getattr(tokenizer, "padding", None)
+        if isinstance(padding, dict):
+            pad_id = padding.get("pad_id")
+            if type(pad_id) is int and pad_id >= 0:
+                return pad_id
+        token_to_id = getattr(tokenizer, "token_to_id", None)
+        if callable(token_to_id):
+            for token in ("<pad>", "[PAD]"):
+                resolved = token_to_id(token)
+                if type(resolved) is int and resolved >= 0:
+                    return resolved
+        return 0
+
+    @staticmethod
+    def _resolve_pooling(pooling: str, resolved_model: Path) -> str:
+        mode = (pooling or "auto").strip().lower()
+        if mode in {"mean", "cls"}:
+            return mode
+        hint = f"{resolved_model.parent.name}/{resolved_model.name}".lower()
+        return "cls" if "bge" in hint else "mean"
+
     def encode(self, text: str) -> Vector:
         inputs = self._encode_inputs(text)
         outputs = self._session.run(None, inputs)
         return self._normalize_output(outputs[0], inputs.get("attention_mask"))
 
+    def encode_query(self, text: str) -> Vector:
+        prefixed = f"{self.query_prefix}{text}" if self.query_prefix else text
+        return self.encode(prefixed)
+
     def encode_batch(self, texts: list[str], batch_size: int = 32) -> list[Vector]:
-        return [self.encode(text) for text in texts]
+        if not texts:
+            return []
+        if len(texts) == 1:
+            return [self.encode(texts[0])]
+        size = max(1, batch_size)
+        vectors: list[Vector] = []
+        for start in range(0, len(texts), size):
+            chunk = texts[start : start + size]
+            vectors.extend(self._encode_chunk(chunk))
+        return vectors
 
     def encode_query_batch(self, texts: list[str]) -> list[Vector]:
-        """Stateless ONNX backend: identical to :meth:`encode_batch`."""
+        """Stateless ONNX query batch (applies query_prefix when configured)."""
+        if not texts:
+            return []
+        if self.query_prefix:
+            return self.encode_batch([f"{self.query_prefix}{t}" for t in texts])
         return self.encode_batch(texts)
 
-    def _encode_inputs(self, text: str) -> dict:
+    def _encode_chunk(self, chunk: list[str]) -> list[Vector]:
+        if len(chunk) == 1:
+            return [self.encode(chunk[0])]
+        try:
+            inputs = self._encode_batch_inputs(chunk)
+            outputs = self._session.run(None, inputs)
+            batch_vecs = self._normalize_batch_output(
+                outputs[0], inputs.get("attention_mask"), expected_batch=len(chunk)
+            )
+            if batch_vecs is not None:
+                return batch_vecs
+        except Exception as exc:  # noqa: BLE001 - static batch-1 ONNX export fallback
+            logger.debug("ONNX batched run fell back to per-item encode: %s", exc)
+        return [self.encode(text) for text in chunk]
+
+    def _tokenize_ids(self, text: str) -> list[int]:
         encoding = self._tokenizer.encode(text)
         ids = list(getattr(encoding, "ids", []) or [])[: self.max_length]
-        if not ids:
-            ids = [0]
+        return ids if ids else [0]
+
+    def _encode_inputs(self, text: str) -> dict:
+        ids = self._tokenize_ids(text)
         attention_mask = [1] * len(ids)
 
         inputs = {}
@@ -370,21 +441,31 @@ class _LocalONNXEmbedder:
             inputs[self._input_names[0]] = self._np.array([ids], dtype=self._np.int64)
         return inputs
 
-    def _normalize_output(self, output, attention_mask=None) -> Vector:
-        arr = self._np.asarray(output, dtype=float)
-        if arr.ndim == 3:
-            token_embeddings = arr[0]
-            if attention_mask is not None:
-                mask = self._np.asarray(attention_mask[0], dtype=float)[:, None]
-                denom = max(float(mask.sum()), 1.0)
-                vec = (token_embeddings * mask).sum(axis=0) / denom
-            else:
-                vec = token_embeddings.mean(axis=0)
-        elif arr.ndim == 2:
-            vec = arr[0]
-        else:
-            vec = arr.reshape(-1)
+    def _encode_batch_inputs(self, texts: list[str]) -> dict:
+        token_lists = [self._tokenize_ids(text) for text in texts]
+        max_len = max(len(ids) for ids in token_lists)
+        padded_ids: list[list[int]] = []
+        padded_masks: list[list[int]] = []
+        for ids in token_lists:
+            pad_len = max_len - len(ids)
+            padded_ids.append(ids + [self._pad_token_id] * pad_len)
+            padded_masks.append([1] * len(ids) + [0] * pad_len)
 
+        inputs = {}
+        if "input_ids" in self._input_names:
+            inputs["input_ids"] = self._np.array(padded_ids, dtype=self._np.int64)
+        if "attention_mask" in self._input_names:
+            inputs["attention_mask"] = self._np.array(padded_masks, dtype=self._np.int64)
+        if "token_type_ids" in self._input_names:
+            inputs["token_type_ids"] = self._np.zeros(
+                (len(texts), max_len),
+                dtype=self._np.int64,
+            )
+        if not inputs:
+            inputs[self._input_names[0]] = self._np.array(padded_ids, dtype=self._np.int64)
+        return inputs
+
+    def _finalize_vector(self, vec) -> Vector:
         values = [float(value) for value in vec.tolist()]
         if len(values) < self.dimension:
             values.extend([0.0] * (self.dimension - len(values)))
@@ -395,6 +476,42 @@ class _LocalONNXEmbedder:
         if norm > 0:
             values = [value / norm for value in values]
         return values
+
+    def _pool_tokens(self, token_embeddings, mask_row=None):
+        if self.pooling == "cls":
+            return token_embeddings[0]
+        if mask_row is not None:
+            mask = self._np.asarray(mask_row, dtype=float)[:, None]
+            denom = max(float(mask.sum()), 1.0)
+            return (token_embeddings * mask).sum(axis=0) / denom
+        return token_embeddings.mean(axis=0)
+
+    def _normalize_output(self, output, attention_mask=None) -> Vector:
+        arr = self._np.asarray(output, dtype=float)
+        if arr.ndim == 3:
+            mask_row = attention_mask[0] if attention_mask is not None else None
+            vec = self._pool_tokens(arr[0], mask_row)
+        elif arr.ndim == 2:
+            vec = arr[0]
+        else:
+            vec = arr.reshape(-1)
+        return self._finalize_vector(vec)
+
+    def _normalize_batch_output(
+        self, output, attention_mask, *, expected_batch: int
+    ) -> list[Vector] | None:
+        arr = self._np.asarray(output, dtype=float)
+        if arr.ndim not in (2, 3) or arr.shape[0] != expected_batch:
+            return None
+        vectors: list[Vector] = []
+        for idx in range(expected_batch):
+            if arr.ndim == 3:
+                mask_row = attention_mask[idx] if attention_mask is not None else None
+                vec = self._pool_tokens(arr[idx], mask_row)
+            else:
+                vec = arr[idx]
+            vectors.append(self._finalize_vector(vec))
+        return vectors
 
 
 # ── Remote embedding service boundary ───────────────────────────────
@@ -413,6 +530,8 @@ class RemoteEmbedder:
     dimension mismatches raise -- this backend never silently degrades
     to TF-IDF (a deployment labelled semantic must stay semantic).
     """
+
+    is_dense: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -543,6 +662,9 @@ class EmbeddingService:
         "minilm": "sentence-transformers/all-MiniLM-L6-v2",
         "bge-m3": "BAAI/bge-m3",
         "bge-small": "BAAI/bge-small-en-v1.5",
+        "bge-small-zh": "BAAI/bge-small-zh-v1.5",
+        "bge-base": "BAAI/bge-base-en-v1.5",
+        "e5-small": "intfloat/multilingual-e5-small",
     }
 
     def __init__(
@@ -586,6 +708,26 @@ class EmbeddingService:
     def supports_stateless_query(self) -> bool:
         """True when transform-only query encoding works without prior fitting."""
         return type(self._embedder) is not _SimpleTFIDFEmbedder
+
+    @property
+    def backend_kind(self) -> str:
+        """Canonical label for the active embedder backend."""
+        if isinstance(self._embedder, _SentenceTransformerEmbedder):
+            return "sentence_transformers"
+        if isinstance(self._embedder, _LocalONNXEmbedder):
+            return "local_onnx"
+        if isinstance(self._embedder, RemoteEmbedder):
+            return "remote"
+        if isinstance(self._embedder, _HashedLexicalEmbedder):
+            return "hashed_lexical"
+        if isinstance(self._embedder, _SimpleTFIDFEmbedder):
+            return "tfidf"
+        return "custom"
+
+    @property
+    def is_dense(self) -> bool:
+        """True when backed by a neural/dense semantic encoder rather than lexical hashing."""
+        return not isinstance(self._embedder, _SimpleTFIDFEmbedder)
 
     def embed(self, text: str) -> Vector:
         """Generate an embedding vector for a single text."""
@@ -658,6 +800,33 @@ class EmbeddingService:
             batch_size = self.batch_size
         with self._model_lock:
             return self._embedder.encode_batch(texts, batch_size=batch_size)
+
+    def embed_document(self, text: str) -> Vector:
+        """Embed a document/passage without mutating TF-IDF stats or adding query prefixes."""
+        if self.is_dense:
+            return self.embed(text)
+        return self.embed_query(text)
+
+    def embed_documents(
+        self, texts: list[str], batch_size: int | None = None
+    ) -> list[Vector]:
+        """Batch embed documents/passages without mutating TF-IDF stats or adding query prefixes."""
+        if not texts:
+            return []
+        if not self.is_dense:
+            return self.embed_query_batch(texts, batch_size=batch_size)
+        clamped = [t[:8192] if len(t) > 8192 else t for t in texts]
+        chunk = min(batch_size or self.batch_size, 16) or 16
+        with self._model_lock:
+            encode_batch = getattr(self._embedder, "encode_batch", None)
+            vectors: list[Vector] = []
+            for start in range(0, len(clamped), chunk):
+                part = clamped[start : start + chunk]
+                if callable(encode_batch):
+                    vectors.extend(encode_batch(part, batch_size=chunk))
+                else:
+                    vectors.extend(self._embedder.encode(item) for item in part)
+            return vectors
 
     def embed_query_batch(self, texts: list[str], batch_size: int | None = None) -> list[Vector]:
         """Batch transform-only embeddings (see :meth:`embed_query`).
@@ -798,6 +967,8 @@ class EmbeddingService:
                     tokenizer_path=os.getenv("MEMPLEX_LOCAL_ONNX_TOKENIZER"),
                     max_length=self._local_onnx_max_length(),
                     dimension=dimension,
+                    pooling=os.getenv("MEMPLEX_LOCAL_ONNX_POOLING", "auto"),
+                    query_prefix=os.getenv("MEMPLEX_LOCAL_ONNX_QUERY_PREFIX", ""),
                 )
             except Exception as exc:
                 if onnx_explicit:
@@ -877,6 +1048,20 @@ class EmbeddingService:
             ) from exc
 
     @classmethod
+    def _discover_onnx_model_in_dir(cls, raw_dir: str) -> str:
+        directory = raw_dir.strip()
+        if not directory:
+            return ""
+        root = Path(directory).expanduser()
+        if not root.is_dir():
+            return ""
+        for filename in ("model_quantized.onnx", "model_int8.onnx", "model.onnx"):
+            candidate = root / filename
+            if candidate.is_file():
+                return str(candidate)
+        return ""
+
+    @classmethod
     def _resolve_local_onnx_model_path(
         cls,
         model_key: str,
@@ -885,13 +1070,21 @@ class EmbeddingService:
         """Resolve a local ONNX model path from model string or environment."""
         for prefix in cls._LOCAL_ONNX_PREFIXES:
             if model_lookup_key.startswith(prefix):
-                return model_key.split(":", 1)[1].strip(), True
+                raw_target = model_key.split(":", 1)[1].strip()
+                resolved = cls._discover_onnx_model_in_dir(raw_target) or raw_target
+                return resolved, True
+
+        env_model = os.getenv("MEMPLEX_LOCAL_ONNX_MODEL", "").strip()
+        if env_model:
+            env_model = cls._discover_onnx_model_in_dir(env_model) or env_model
+        else:
+            env_model = cls._discover_onnx_model_in_dir(os.getenv("MEMPLEX_LOCAL_ONNX_DIR", ""))
 
         if model_lookup_key in cls._LOCAL_ONNX_MODELS:
-            return os.getenv("MEMPLEX_LOCAL_ONNX_MODEL", "").strip(), True
+            return env_model, True
 
         if model_lookup_key == "default":
-            return os.getenv("MEMPLEX_LOCAL_ONNX_MODEL", "").strip(), False
+            return env_model, False
 
         return "", False
 

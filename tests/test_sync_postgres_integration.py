@@ -52,6 +52,7 @@ from tests.test_postgres_integration import (
     _provision_application_role,
     _provision_ingress_role,
     _required_capture_store,
+    _vector_extension_is_available,
     psycopg2,
 )
 
@@ -921,4 +922,481 @@ def test_sigkill_after_remote_commit_recovers_postgres_lease_without_duplicate(
             ]
         ) == 1
     finally:
+        resources.close()
+
+
+def test_migration_0008_paragraph_outbound_sync_triggers_snapshot_and_inbound(
+    pg_function_dsn: str, tmp_path: Path
+) -> None:
+    """P2 Phase-B: local PostgreSQL paragraph writes/updates/deletes emit
+    outbound sync events via Migration 0008 triggers, materialize in snapshots,
+    and replicate cleanly to a remote peer."""
+    from memplex.models.paragraph import Paragraph, persisted_paragraph_id
+
+    resources, store = _required_capture_store(
+        pg_function_dsn,
+        local_node_id="pg-para-sync-local",
+    )
+    remote = _remote_store(tmp_path / "remote-para-sync")
+    try:
+        store.sync_register_target("remote-b")
+        para_text = "Phase-B paragraph outbound sync proof over PostgreSQL triggers."
+        store.persist_paragraphs(
+            [Paragraph(id="p-sync-1", source="chat#9", section="", raw_text=para_text)],
+            trust_tier=4,
+            source_hint="chat",
+        )
+        para_id = persisted_paragraph_id("chat", "p-sync-1", para_text)
+
+        # Outbound trigger emitted an upsert event for node_type='paragraph'.
+        page = store.sync_page("remote-b", "consumer-b", None, 20)
+        para_events = [
+            item.event for item in page.items if item.event.node_type is SyncNodeType.PARAGRAPH
+        ]
+        assert len(para_events) == 1
+        assert para_events[0].operation is SyncOperation.UPSERT
+        assert para_events[0].entity_key == SyncEntityKey.node(para_id)
+        assert para_events[0].payload["raw_text"] == para_text
+
+        # Snapshot materialization includes the persisted paragraph row!
+        snap = store.sync_create_snapshot("remote-b", "consumer-para", "req-para-1", 50)
+        assert any(
+            item.node_type is SyncNodeType.PARAGRAPH
+            and item.entity_key == SyncEntityKey.node(para_id)
+            for item in snap.events
+        )
+
+        # Marking superseded emits an updated paragraph upsert.
+        assert (
+            store.mark_paragraphs_superseded(
+                [para_id], "2026-10-25T00:00:00+00:00", superseded_by="fn-replacement"
+            )
+            == 1
+        )
+        # Deleting emits a paragraph tombstone.
+        assert store.delete_paragraph(para_id) is True
+
+        full_page = store.sync_page("remote-b", "consumer-b2", None, 20)
+        all_events = [item.event for item in full_page.items]
+        ops = [e.operation for e in all_events if e.node_type is SyncNodeType.PARAGRAPH]
+        assert ops == [SyncOperation.UPSERT, SyncOperation.UPSERT, SyncOperation.TOMBSTONE]
+
+        # Replicate snapshot upsert first to verify PG -> Lite wire parity,
+        # then replicate the full upsert + supersede + tombstone stream.
+        from memplex.sync_protocol import SyncBatch
+
+        snap_batch = SyncBatch(
+            protocol_version=1,
+            batch_id=str(uuid.uuid4()),
+            origin_node_id="pg-para-sync-local",
+            events=tuple(snap.events),
+        )
+        assert remote.sync_apply_batch(snap_batch).outcome == "accepted"
+        assert remote._paragraphs[para_id]["raw_text"] == para_text
+        assert "source_document_id" in remote._paragraphs[para_id].get("provenance", {})
+
+        batch = SyncBatch(
+            protocol_version=1,
+            batch_id=str(uuid.uuid4()),
+            origin_node_id="pg-para-sync-local",
+            events=tuple(all_events),
+        )
+        applied = remote.sync_apply_batch(batch)
+        assert applied.outcome == "accepted"
+        assert para_id not in remote._paragraphs
+    finally:
+        resources.close()
+
+
+def test_migration_0008_paragraph_reobserve_outbox_matches_db_and_pg_inbound_rpc(
+    pg_function_dsn: str,
+) -> None:
+    """Regressions:
+    1) Re-observing an already-persisted paragraph under required sync capture
+       must emit an outbox event carrying the incremented observation_count and
+       preserved created_at/consolidated_into matching memplex_paragraphs.data.
+    2) Real unprivileged PG ingress role calling memplex_sync_apply_inbound
+       accepts valid paragraph upsert/tombstone and rejects blank raw_text."""
+    from memplex.models.paragraph import Paragraph, persisted_paragraph_id
+    from memplex.sync_protocol import _canonical_json_bytes
+
+    resources, store = _required_capture_store(
+        pg_function_dsn,
+        local_node_id="pg-para-reobs",
+    )
+    ingress_role = f"memplex_para_ing_{uuid.uuid4().hex[:8]}"
+    ingress_created = False
+    try:
+        store.sync_register_target("remote-b")
+        para = Paragraph(id="p-reobs", source="chat#1", section="", raw_text="Re-observed text.")
+        pid = persisted_paragraph_id("chat", "p-reobs", para.raw_text)
+        store.persist_paragraphs([para], trust_tier=4, source_hint="chat")
+        assert store.mark_paragraphs_consolidated({pid: "fn-consolidated"}) == 1
+        # Re-observe the SAME paragraph!
+        store.persist_paragraphs([para], trust_tier=4, source_hint="chat")
+
+        db_row = store.get_paragraph(pid)
+        assert db_row is not None
+        assert db_row["observation_count"] == 2
+        assert db_row["consolidated_into"] == "fn-consolidated"
+
+        page = store.sync_page("remote-b", "consumer-reobs", None, 20)
+        para_events = [
+            it.event for it in page.items if it.event.node_type is SyncNodeType.PARAGRAPH
+        ]
+        assert len(para_events) == 3
+        latest_payload = para_events[-1].payload
+        assert latest_payload is not None
+        assert latest_payload["observation_count"] == 2
+        assert latest_payload["created_at"] == db_row["created_at"]
+        assert latest_payload["consolidated_into"] == "fn-consolidated"
+
+        # Verify unprivileged PG ingress memplex_sync_apply_inbound for 'paragraph'.
+        _provision_ingress_role(pg_function_dsn, ingress_role, "peer-in")
+        ingress_created = True
+        ing_dsn = psycopg2.extensions.make_dsn(pg_function_dsn, user=ingress_role)
+        cn = psycopg2.connect(ing_dsn)
+        try:
+            with cn.cursor() as cur:
+                t1 = datetime.now(UTC)
+                eid1 = str(uuid.uuid4())
+                ev1 = SyncEvent(
+                    1,
+                    eid1,
+                    "peer-in",
+                    SyncNodeType.PARAGRAPH,
+                    SyncEntityKey.node("para-rpc-1"),
+                    SyncOperation.UPSERT,
+                    str(SyncVersion.create(t1, "peer-in", eid1)),
+                    SyncScope("t-rpc", "alice", "w1", "workspace", None, None),
+                    {"id": "para-rpc-1", "raw_text": "Inbound PG paragraph.", "trust_tier": 4},
+                )
+                raw1 = _canonical_json_bytes(
+                    SyncBatch(1, str(uuid.uuid4()), "peer-in", (ev1,)).to_dict()
+                )
+                cur.execute(
+                    "SELECT memplex_sync_apply_inbound(%s, %s)",
+                    (psycopg2.Binary(raw1), hashlib.sha256(raw1).hexdigest()),
+                )
+                assert cur.fetchone()[0]["accepted"] == 1
+
+                # Blank raw_text rejected with SQLSTATE 22023.
+                eid_bad = str(uuid.uuid4())
+                ev_bad = SyncEvent(
+                    1,
+                    eid_bad,
+                    "peer-in",
+                    SyncNodeType.PARAGRAPH,
+                    SyncEntityKey.node("para-rpc-bad"),
+                    SyncOperation.UPSERT,
+                    str(SyncVersion.create(t1 + timedelta(seconds=1), "peer-in", eid_bad)),
+                    SyncScope("t-rpc", "alice", "w1", "workspace", None, None),
+                    {"id": "para-rpc-bad", "raw_text": "   "},
+                )
+                raw_bad = _canonical_json_bytes(
+                    SyncBatch(1, str(uuid.uuid4()), "peer-in", (ev_bad,)).to_dict()
+                )
+                cur.execute("SAVEPOINT sp_bad_para")
+                with pytest.raises(psycopg2.Error) as exc_info:
+                    cur.execute(
+                        "SELECT memplex_sync_apply_inbound(%s, %s)",
+                        (psycopg2.Binary(raw_bad), hashlib.sha256(raw_bad).hexdigest()),
+                    )
+                assert exc_info.value.pgcode == "22023"
+                cur.execute("ROLLBACK TO SAVEPOINT sp_bad_para")
+
+                # Paragraph tombstone accepted cleanly.
+                eid2 = str(uuid.uuid4())
+                ev2 = SyncEvent(
+                    1,
+                    eid2,
+                    "peer-in",
+                    SyncNodeType.PARAGRAPH,
+                    SyncEntityKey.node("para-rpc-1"),
+                    SyncOperation.TOMBSTONE,
+                    str(SyncVersion.create(t1 + timedelta(seconds=2), "peer-in", eid2)),
+                    SyncScope("t-rpc", "alice", "w1", "workspace", None, None),
+                    None,
+                )
+                raw2 = _canonical_json_bytes(
+                    SyncBatch(1, str(uuid.uuid4()), "peer-in", (ev2,)).to_dict()
+                )
+                cur.execute(
+                    "SELECT memplex_sync_apply_inbound(%s, %s)",
+                    (psycopg2.Binary(raw2), hashlib.sha256(raw2).hexdigest()),
+                )
+                assert cur.fetchone()[0]["accepted"] == 1
+            cn.commit()
+        finally:
+            cn.close()
+    finally:
+        if ingress_created:
+            _drop_unprivileged_role(pg_function_dsn, ingress_role)
+        resources.close()
+
+
+def test_migration_0008_inbound_sync_clears_stale_embeddings(
+    pg_function_dsn: str,
+) -> None:
+    """Migration 0008 regression: inbound sync upserts updating data on
+    memplex_functions, memplex_facts, and memplex_preferences must reset
+    embedding = NULL so vector-enabled replicas never keep stale vectors."""
+    if not _vector_extension_is_available(pg_function_dsn):
+        pytest.skip("pgvector is unavailable in this PostgreSQL build")
+
+    from memplex.models import Fact, FieldValue, Preference
+    from memplex.sync_protocol import SyncPage, SyncStreamItem, _canonical_json_bytes
+
+    class _CityEmbedder:
+        def embed(self, text: str) -> list[float]:
+            low = text.lower()
+            return [
+                1.0 if "vienna" in low else 0.0,
+                1.0 if "oslo" in low else 0.0,
+                0.01,
+                0.0,
+            ]
+
+        def embed_query(self, text: str) -> list[float]:
+            return self.embed(text)
+
+    resources = PostgresStorageResources(pg_function_dsn)
+    ingress_role = f"memplex_vec_ing_{uuid.uuid4().hex[:8]}"
+    ingress_created = False
+    try:
+        resources.ensure_ready(VectorCapabilityRequest(dim=4, policy="best_effort"), "development")
+        with psycopg2.connect(pg_function_dsn) as cn, cn.cursor() as cur:
+            cur.execute("SELECT memplex_configure_sync_local_identity(%s)", ("pg-vec-replica",))
+            cn.commit()
+
+        store = PostgresMemoryStore(
+            dsn=pg_function_dsn,
+            ready_pool=resources.ready_pool,
+            sync_capture_policy=SyncCapturePolicy("required", local_node_id="pg-vec-replica"),
+        )
+        store.set_embedder(_CityEmbedder())
+        ctx = _authorization(tenant="t-vec-sync", subject="alice", workspace="w1", session="s1")
+        alice = store.authorized(ctx)
+
+        fn = Function(
+            id="fn-sync-vec",
+            name="Vienna Travel Guide",
+            domain="travel",
+            action=[FieldValue(desc="Visit Vienna cafes")],
+        )
+        fact = Fact(id="fact-sync-vec", subject="Alice", predicate="lives_in", object_="Vienna")
+        pref = Preference(id="pref-sync-vec", aspect="city", preference="Vienna")
+        page_fact = Fact(id="fact-page-vec", subject="Bob", predicate="lives_in", object_="Vienna")
+        alice.add(fn, SourceDocument(type="test"))
+        alice.add_fact(fact)
+        alice.add_preference(pref)
+        alice.add_fact(page_fact)
+
+        before_hits = {h.func_id for h in alice.vector_search("vienna", top_k=10)}
+        assert {"fn-sync-vec", "fact-sync-vec", "pref-sync-vec", "fact-page-vec"} <= before_hits
+
+        _provision_ingress_role(pg_function_dsn, ingress_role, "peer-vec")
+        ingress_created = True
+        ing_dsn = psycopg2.extensions.make_dsn(pg_function_dsn, user=ingress_role)
+        t_later = datetime.now(UTC) + timedelta(seconds=10)
+        scope = SyncScope("t-vec-sync", "alice", "w1", "workspace", None, None)
+
+        updated_fn = Function(
+            id="fn-sync-vec",
+            name="Oslo Travel Guide",
+            domain="travel",
+            action=[FieldValue(desc="Visit Oslo fjords")],
+        ).to_dict()
+        updated_fact = Fact(
+            id="fact-sync-vec", subject="Alice", predicate="lives_in", object_="Oslo"
+        ).to_dict()
+        updated_pref = Preference(
+            id="pref-sync-vec", aspect="city", preference="Oslo"
+        ).to_dict()
+
+        events = []
+        for idx, (node_type, node_id, payload) in enumerate(
+            (
+                (SyncNodeType.FUNCTION, "fn-sync-vec", updated_fn),
+                (SyncNodeType.FACT, "fact-sync-vec", updated_fact),
+                (SyncNodeType.PREFERENCE, "pref-sync-vec", updated_pref),
+            )
+        ):
+            eid = str(uuid.uuid4())
+            events.append(
+                SyncEvent(
+                    1,
+                    eid,
+                    "peer-vec",
+                    node_type,
+                    SyncEntityKey.node(node_id),
+                    SyncOperation.UPSERT,
+                    str(SyncVersion.create(t_later + timedelta(seconds=idx), "peer-vec", eid)),
+                    scope,
+                    payload,
+                )
+            )
+
+        raw_batch = _canonical_json_bytes(
+            SyncBatch(1, str(uuid.uuid4()), "peer-vec", tuple(events)).to_dict()
+        )
+        with psycopg2.connect(ing_dsn) as cn, cn.cursor() as cur:
+            cur.execute(
+                "SELECT memplex_sync_apply_inbound(%s, %s)",
+                (psycopg2.Binary(raw_batch), hashlib.sha256(raw_batch).hexdigest()),
+            )
+            assert cur.fetchone()[0]["accepted"] == 3
+            cn.commit()
+
+        # Also exercise PostgresSyncRepository.sync_apply_page path on fact-page-vec.
+        page_eid = str(uuid.uuid4())
+        page_event = SyncEvent(
+            1,
+            page_eid,
+            "peer-page",
+            SyncNodeType.FACT,
+            SyncEntityKey.node("fact-page-vec"),
+            SyncOperation.UPSERT,
+            str(SyncVersion.create(t_later + timedelta(seconds=5), "peer-page", page_eid)),
+            scope,
+            Fact(id="fact-page-vec", subject="Bob", predicate="lives_in", object_="Oslo").to_dict(),
+        )
+        page_res = alice.sync_apply_page(
+            "peer-page",
+            SyncPage(
+                items=(SyncStreamItem(stream_seq=1, event=page_event),),
+                snapshot_seq=1,
+                next_after_seq=1,
+                has_more=False,
+            ),
+        )
+        assert page_res.applied == 1
+
+        # Every updated row must now have embedding IS NULL and carry Oslo data.
+        with psycopg2.connect(pg_function_dsn) as cn, cn.cursor() as cur:
+            for table, row_id, expected_marker in (
+                ("memplex_functions", "fn-sync-vec", "Oslo Travel Guide"),
+                ("memplex_facts", "fact-sync-vec", "Oslo"),
+                ("memplex_preferences", "pref-sync-vec", "Oslo"),
+                ("memplex_facts", "fact-page-vec", "Oslo"),
+            ):
+                cur.execute(
+                    f"SELECT embedding IS NULL, data::text FROM {table} "
+                    "WHERE tenant_id = %s AND id = %s",
+                    ("t-vec-sync", row_id),
+                )
+                row = cur.fetchone()
+                assert row is not None, f"missing row {table}:{row_id}"
+                assert row[0] is True, f"stale embedding retained on {table}:{row_id}"
+                assert expected_marker in row[1]
+
+        # Vector search for the pre-update topic must not return any updated node.
+        after_hits = {h.func_id for h in alice.vector_search("vienna", top_k=10)}
+        assert after_hits.isdisjoint(
+            {"fn-sync-vec", "fact-sync-vec", "pref-sync-vec", "fact-page-vec"}
+        )
+
+        # Metadata/ACL-only inbound upsert with identical `data` must PRESERVE
+        # the existing valid embedding on both memplex_sync_apply_inbound and
+        # PostgresSyncRepository.sync_apply_page.
+        unchanged_fact = Fact(
+            id="fact-keep-vec", subject="Carol", predicate="lives_in", object_="Vienna"
+        )
+        alice.add_fact(unchanged_fact)
+        keep_before = {h.func_id for h in alice.vector_search("vienna", top_k=10)}
+        assert "fact-keep-vec" in keep_before
+        with psycopg2.connect(pg_function_dsn) as cn, cn.cursor() as cur:
+            cur.execute(
+                "SELECT data FROM memplex_facts WHERE tenant_id = %s AND id = %s",
+                ("t-vec-sync", "fact-keep-vec"),
+            )
+            stored_data = cur.fetchone()[0]
+        keep_eid = str(uuid.uuid4())
+        keep_scope = SyncScope("t-vec-sync", "alice", None, "user", None, None)
+        keep_ev = SyncEvent(
+            1,
+            keep_eid,
+            "peer-vec",
+            SyncNodeType.FACT,
+            SyncEntityKey.node("fact-keep-vec"),
+            SyncOperation.UPSERT,
+            str(SyncVersion.create(t_later + timedelta(seconds=10), "peer-vec", keep_eid)),
+            keep_scope,
+            stored_data,
+        )
+        keep_batch = _canonical_json_bytes(
+            SyncBatch(1, str(uuid.uuid4()), "peer-vec", (keep_ev,)).to_dict()
+        )
+        with psycopg2.connect(ing_dsn) as cn, cn.cursor() as cur:
+            cur.execute(
+                "SELECT memplex_sync_apply_inbound(%s, %s)",
+                (psycopg2.Binary(keep_batch), hashlib.sha256(keep_batch).hexdigest()),
+            )
+            assert cur.fetchone()[0]["accepted"] == 1
+            cn.commit()
+        with psycopg2.connect(pg_function_dsn) as cn, cn.cursor() as cur:
+            cur.execute(
+                "SELECT embedding IS NOT NULL, visibility FROM memplex_facts "
+                "WHERE tenant_id = %s AND id = %s",
+                ("t-vec-sync", "fact-keep-vec"),
+            )
+            assert cur.fetchone() == (True, "user")
+
+        # Vector-disabled writer (vector_policy="disabled", _vector_dim == 0)
+        # sharing this vector-enabled schema must ALSO clear stale embeddings on
+        # both sync_apply_page and direct add_fact/add_preference updates.
+        dis_resources = PostgresStorageResources(pg_function_dsn)
+        try:
+            dis_resources.ensure_ready(VectorCapabilityRequest(dim=0, policy="disabled"), "development")
+            dis_store = PostgresMemoryStore(
+                dsn=pg_function_dsn,
+                ready_pool=dis_resources.ready_pool,
+                sync_capture_policy=SyncCapturePolicy("required", local_node_id="pg-vec-replica"),
+            )
+            dis_alice = dis_store.authorized(ctx)
+            alice.add_fact(Fact(id="fact-dis-direct", subject="Dan", predicate="lives_in", object_="Vienna"))
+            alice.add_preference(Preference(id="pref-dis-direct", aspect="city", preference="Vienna"))
+            alice.add_fact(Fact(id="fact-dis-sync", subject="Eve", predicate="lives_in", object_="Vienna"))
+            dis_alice.add_fact(Fact(id="fact-dis-direct", subject="Dan", predicate="lives_in", object_="Oslo"))
+            dis_alice.add_preference(Preference(id="pref-dis-direct", aspect="city", preference="Oslo"))
+            dis_eid = str(uuid.uuid4())
+            dis_ev = SyncEvent(
+                1,
+                dis_eid,
+                "peer-dis",
+                SyncNodeType.FACT,
+                SyncEntityKey.node("fact-dis-sync"),
+                SyncOperation.UPSERT,
+                str(SyncVersion.create(t_later + timedelta(seconds=15), "peer-dis", dis_eid)),
+                scope,
+                Fact(id="fact-dis-sync", subject="Eve", predicate="lives_in", object_="Oslo").to_dict(),
+            )
+            dis_res = dis_alice.sync_apply_page(
+                "peer-dis",
+                SyncPage(
+                    items=(SyncStreamItem(stream_seq=1, event=dis_ev),),
+                    snapshot_seq=1,
+                    next_after_seq=1,
+                    has_more=False,
+                ),
+            )
+            assert dis_res.applied == 1
+            with psycopg2.connect(pg_function_dsn) as cn, cn.cursor() as cur:
+                for table, row_id in (
+                    ("memplex_facts", "fact-dis-direct"),
+                    ("memplex_preferences", "pref-dis-direct"),
+                    ("memplex_facts", "fact-dis-sync"),
+                ):
+                    cur.execute(
+                        f"SELECT embedding IS NULL FROM {table} WHERE tenant_id = %s AND id = %s",
+                        ("t-vec-sync", row_id),
+                    )
+                    assert cur.fetchone() == (True,), f"disabled writer left stale vector on {table}:{row_id}"
+            final_hits = {h.func_id for h in alice.vector_search("vienna", top_k=10)}
+            assert final_hits.isdisjoint({"fact-dis-direct", "pref-dis-direct", "fact-dis-sync"})
+        finally:
+            dis_resources.close()
+    finally:
+        if ingress_created:
+            _drop_unprivileged_role(pg_function_dsn, ingress_role)
         resources.close()

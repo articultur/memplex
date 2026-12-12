@@ -65,8 +65,8 @@ from memplex.context import (
     assemble_context as _assemble_context,
 )
 from memplex.core import CoreEngine
+from memplex.intent import classify_orchestration_trigger, detect_scope_by_keywords
 from memplex.intent import detect_memory_type as _detect_memory_type
-from memplex.intent import detect_scope_by_keywords
 from memplex.llm import LLMEnhancer
 from memplex.llm.injection_guard import (
     IndirectInjectionGuard,
@@ -74,6 +74,7 @@ from memplex.llm.injection_guard import (
     InjectionScanCounter,
 )
 from memplex.llm.provider import create_provider
+from memplex.llm.providers.rule_based import RuleBasedProvider
 from memplex.models import (
     CompactionResult,
     CompactionScope,
@@ -1000,38 +1001,13 @@ class MemplexService:
         authorization, binds the current collaborators, and delegates.
         """
         context = self._require_authorization(authorization)
-        detect_scope: Callable[[str], QueryScope] = self._detect_scope
-        compute_hyde_vector: Callable[[str], Vector | None] = self._compute_hyde_vector
-        sub_queries: list[str] | None = None
-        if orchestrated is None:
-            orchestrated = bool(self._config.retrieval.orchestrated)
-        if orchestrated:
-            # Run query enhancement (scope + expanded sub-queries), the PAR
-            # hypothetical-answer leg, and (when enabled) HyDE text generation
-            # concurrently on one persistent event loop; each leg fails closed
-            # independently.
-            enhanced, pseudo, hyde_vector, hyde_attempted = self._orchestrate_query_expansion(text)
-            if enhanced is not None:
-                sub_queries = self._orchestration_sub_queries(text, enhanced)
-                detect_scope = self._scope_from_enhanced(enhanced)
-            elif (
-                self._llm is not None
-                and bool(self._llm.config.query_enhancement)
-                and "_detect_scope" not in self.__dict__
-                and type(self)._detect_scope is MemplexService._detect_scope
-            ):
-                # Avoid re-calling the same failing/timed-out LLM inside _detect_scope.
-                detect_scope = detect_scope_by_keywords
-            if hyde_attempted:
-                def _precomputed_hyde(_t: str, _vec: Vector | None = hyde_vector) -> Vector | None:
-                    return _vec
-
-                compute_hyde_vector = _precomputed_hyde
-            if pseudo is not None:
-                if sub_queries:
-                    sub_queries = sub_queries[:2] + [pseudo]
-                else:
-                    sub_queries = [pseudo]
+        (
+            detect_scope,
+            compute_hyde_vector,
+            sub_queries,
+            orchestration_trigger,
+            adaptive_expander,
+        ) = self._prepare_query_orchestration(text, orchestrated=orchestrated)
         # The pipeline is built per call from the service's current
         # attributes so monkeypatched instance attributes (reranker /
         # retriever / _detect_scope in tests) stay live.
@@ -1058,6 +1034,8 @@ class MemplexService:
             explain=explain,
             context=context,
             sub_queries=sub_queries,
+            orchestration_trigger=orchestration_trigger,
+            adaptive_expander=adaptive_expander,
         )
 
     async def query_async(
@@ -1122,6 +1100,104 @@ class MemplexService:
         if runner is not None:
             return runner.run(coro_factory, timeout=timeout)
         return self._run_coro_sync(coro_factory, timeout=timeout)
+
+    def _has_real_expansion_llm(self) -> bool:
+        """True when a real (non-rule-based) LLM provider or test hook can expand queries."""
+        cls = type(self)
+        if (
+            "_enhanced_query_once" in self.__dict__
+            or cls._enhanced_query_once is not MemplexService._enhanced_query_once
+            or "_pseudo_answer_sub_query" in self.__dict__
+            or cls._pseudo_answer_sub_query is not MemplexService._pseudo_answer_sub_query
+        ):
+            return True
+        enhancer = self._llm
+        if enhancer is None or not bool(enhancer.config.query_enhancement):
+            return False
+        provider = getattr(enhancer, "llm", None)
+        if provider is None or isinstance(provider, RuleBasedProvider):
+            return False
+        sub_providers = getattr(provider, "_providers", None)
+        return not (
+            isinstance(sub_providers, (list, tuple))
+            and all(isinstance(p, RuleBasedProvider) for p in sub_providers)
+        )
+
+    def _combine_orchestrated_sub_queries(
+        self,
+        text: str,
+        enhanced: EnhancedQuery | None,
+        pseudo: str | None,
+    ) -> list[str] | None:
+        sub_queries = (
+            self._orchestration_sub_queries(text, enhanced)
+            if enhanced is not None
+            else None
+        )
+        if pseudo is not None:
+            if sub_queries:
+                return sub_queries[:2] + [pseudo]
+            return [pseudo]
+        return sub_queries
+
+    def _prepare_query_orchestration(
+        self,
+        text: str,
+        *,
+        orchestrated: bool | None,
+    ) -> tuple[
+        Callable[[str], QueryScope],
+        Callable[[str], Vector | None],
+        list[str] | None,
+        str | None,
+        Callable[[str], list[str] | None] | None,
+    ]:
+        """Resolve upfront or adaptive Stage-B orchestrated query expansion."""
+        detect_scope: Callable[[str], QueryScope] = self._detect_scope
+        compute_hyde_vector: Callable[[str], Vector | None] = self._compute_hyde_vector
+        if orchestrated is False:
+            return detect_scope, compute_hyde_vector, None, None, None
+
+        always_on = bool(orchestrated) or (
+            orchestrated is None and bool(self._config.retrieval.orchestrated)
+        )
+        trigger: str | None = "explicit" if always_on else None
+        adaptive_expander: Callable[[str], list[str] | None] | None = None
+
+        if not always_on:
+            adaptive_enabled = bool(
+                getattr(self._config.retrieval, "adaptive_orchestrated", True)
+            )
+            if not adaptive_enabled or not self._has_real_expansion_llm():
+                return detect_scope, compute_hyde_vector, None, None, None
+            trigger = classify_orchestration_trigger(text)
+            if trigger is None:
+                # Stage B: defer expansion unless fast first-pass local hits
+                # come back empty or low-confidence.
+                def _lazy_expand(query_text: str) -> list[str] | None:
+                    enh, par, _, _ = self._orchestrate_query_expansion(query_text)
+                    return self._combine_orchestrated_sub_queries(query_text, enh, par)
+
+                return detect_scope, compute_hyde_vector, None, None, _lazy_expand
+
+        enhanced, pseudo, hyde_vector, hyde_attempted = self._orchestrate_query_expansion(text)
+        sub_queries = self._combine_orchestrated_sub_queries(text, enhanced, pseudo)
+        if enhanced is not None:
+            detect_scope = self._scope_from_enhanced(enhanced)
+        elif (
+            self._llm is not None
+            and bool(self._llm.config.query_enhancement)
+            and "_detect_scope" not in self.__dict__
+            and type(self)._detect_scope is MemplexService._detect_scope
+        ):
+            # Avoid re-calling the same failing/timed-out LLM inside _detect_scope.
+            detect_scope = detect_scope_by_keywords
+        if hyde_attempted:
+            def _precomputed_hyde(_t: str, _vec: Vector | None = hyde_vector) -> Vector | None:
+                return _vec
+
+            compute_hyde_vector = _precomputed_hyde
+        return detect_scope, compute_hyde_vector, sub_queries, trigger, adaptive_expander
 
     def _orchestrate_query_expansion(
         self, text: str
@@ -2864,6 +2940,43 @@ class MemplexService:
         # Graph-builder cache must not serve pre-maintenance adjacency.
         self._graph_builder.invalidate_cache()
         return report
+
+    def build_entity_hubs(
+        self,
+        *,
+        authorization: AuthorizationContext | None = None,
+        complete_fn: Callable[[str], str] | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Materialize cross-session entity hubs for the authorized scope."""
+        from memplex.entity_hubs import HubReport
+        from memplex.entity_hubs import build_entity_hubs as _build_entity_hubs
+
+        context = self._require_authorization(authorization)
+        store = self._store_for(context)
+        fn = complete_fn
+        if fn is None:
+            provider = getattr(self._llm, "llm", None) if self._llm is not None else None
+            sub_providers = getattr(provider, "_providers", None)
+            is_rule_only = provider is None or isinstance(provider, RuleBasedProvider) or (
+                isinstance(sub_providers, (list, tuple))
+                and all(isinstance(p, RuleBasedProvider) for p in sub_providers)
+            )
+            raw_complete = None if is_rule_only else getattr(provider, "complete", None)
+            if not callable(raw_complete):
+                return HubReport(enabled=force, note="no real LLM provider available").to_dict()
+            raw_timeout = float(self._config.llm.enhancement_timeout_seconds)
+            timeout = raw_timeout if raw_timeout > 0.0 else 5.0
+
+            def _sync_complete(prompt: str) -> str:
+                return str(self._run_async(lambda: raw_complete(prompt), timeout=timeout))
+
+            fn = _sync_complete
+
+        report = _build_entity_hubs(store, fn, force=force)
+        if report.created:
+            self._graph_builder.invalidate_cache()
+        return report.to_dict()
 
     def compact(self, scope: str = "project") -> CompactionResult:
         """Run the compaction pipeline synchronously.

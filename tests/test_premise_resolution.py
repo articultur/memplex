@@ -519,3 +519,189 @@ def test_lite_search_paragraphs_resorts_consolidated_and_legs_never_starve_at_to
     )
     primary_hits = store.vector_search("home", top_k=5)
     assert any("Vienna" in h.summary for h in primary_hits)
+
+
+def test_resolve_premises_pairs_oov_entities_via_vector_neighbors_and_state_slots(tmp_path):
+    """P1.2: Vector-neighbor recall pairs zero-overlap OOV entities and
+    state-slot normalization pairs same-slot env/preference memories."""
+    from memplex.premise_resolution import _is_yes_verdict, extract_state_slot
+
+    store = LiteMemoryStore(path=tmp_path / "vec_premise.json")
+    old_oov = Fact(
+        id="oov-old",
+        name="",
+        subject="I",
+        predicate="states",
+        object_="AlphaKestrel",
+        updated_at="2026-01-01T00:00:00+00:00",
+    )
+    new_oov = Fact(
+        id="oov-new",
+        name="",
+        subject="I",
+        predicate="states",
+        object_="BetaFalcon",
+        updated_at="2026-02-01T00:00:00+00:00",
+    )
+    unrelated = Fact(
+        id="unrelated",
+        name="",
+        subject="I",
+        predicate="states",
+        object_="SourdoughBread",
+        updated_at="2026-01-15T00:00:00+00:00",
+    )
+    store.add_fact(old_oov)
+    store.add_fact(unrelated)
+    store.add_fact(new_oov)
+
+    class _SemanticStubEmbedder:
+        supports_stateless_query = True
+
+        def embed_query_batch(self, texts: list[str]) -> list[list[float]]:
+            vecs: list[list[float]] = []
+            for t in texts:
+                if "AlphaKestrel" in t or "BetaFalcon" in t:
+                    vecs.append([1.0, 0.0])
+                else:
+                    vecs.append([0.0, 1.0])
+            return vecs
+
+    seen_pairs: list[str] = []
+
+    def _judge(prompt: str) -> str:
+        seen_pairs.append(prompt)
+        return "**YES**, BetaFalcon replaces AlphaKestrel"
+
+    stamped = resolve_premises(store, _judge, embedder=_SemanticStubEmbedder())
+    assert stamped == 1
+    assert len(seen_pairs) == 1
+    assert "AlphaKestrel" in seen_pairs[0] and "BetaFalcon" in seen_pairs[0]
+    assert store.get_fact("oov-old").namespace.get("premise_superseded")
+    assert not store.get_fact("unrelated").namespace.get("premise_superseded")
+
+    # Canonical env_slot and preference aspect extraction.
+    env_node = Fact(
+        id="e1",
+        subject="host",
+        predicate="state",
+        object_="v2",
+        namespace={"env_slot": "prod:host"},
+    )
+    assert extract_state_slot(env_node) == "env:prod:host"
+    pref_node = Preference(id="p1", aspect="Theme", preference="dark")
+    assert extract_state_slot(pref_node) == "pref:theme"
+
+    # Strict leading YES check prevents "NO, yes ..." false positives.
+    assert _is_yes_verdict("  **Yes** ") is True
+    assert _is_yes_verdict("NO — yes it adds context") is False
+
+
+def test_resolve_premises_camel_case_and_all_stale_scenarios_pair_for_llm():
+    """Verify general camelCase splitting + semantic facets + transition cues
+    pair all 25 diverse implicit-update scenarios cleanly without hardcoding brands."""
+    from memplex.premise_resolution import _rank_older_candidates, extract_state_slot
+    from scripts.stale_memory_eval import SCENARIOS
+
+    paired = 0
+    for idx, (_q, old_text, new_text, _old_ans, _new_ans) in enumerate(SCENARIOS):
+        older = Fact(
+            id=f"old-{idx}",
+            subject="I",
+            predicate="states",
+            object_=old_text,
+            updated_at="2026-01-01T00:00:00+00:00",
+        )
+        newer = Fact(
+            id=f"new-{idx}",
+            subject="I",
+            predicate="states",
+            object_=new_text,
+            updated_at="2026-02-01T00:00:00+00:00",
+        )
+        slots = {id(older): extract_state_slot(older), id(newer): extract_state_slot(newer)}
+        matched = _rank_older_candidates(
+            newer, [older], slots=slots, vectors={}, vector_top_k=4, vector_threshold=0.35
+        )
+        if older in matched:
+            paired += 1
+    assert paired == len(SCENARIOS), f"only {paired}/{len(SCENARIOS)} scenarios paired"
+
+
+def test_default_hashed_embedder_does_not_false_pair_and_sleep_time_unwraps_enhancer(
+    tmp_path, monkeypatch
+):
+    """Regressions:
+    1) Default hashed lexical EmbeddingService (is_dense=False) must NOT create
+       bogus vector pairings on unrelated facts sharing subject/predicate ('I states ...').
+    2) SleepTimeAgent._resolve_premises must unwrap LLMEnhancer.llm so real
+       MemplexService LLM configurations actually run premise resolution."""
+    from memplex.config import MemplexConfig
+    from memplex.llm.enhancer import LLMEnhancer
+    from memplex.retrieval.embedding import EmbeddingService
+    from memplex.service import MemplexService
+    from memplex.sleep_time import SleepTimeAgent
+
+    store = LiteMemoryStore(path=tmp_path / "lexical_guard.json")
+    store.add_fact(
+        Fact(id="f-tea", subject="I", predicate="states", object_="I like tea", updated_at="2026-01-01")
+    )
+    store.add_fact(
+        Fact(id="f-vim", subject="I", predicate="states", object_="I use vim", updated_at="2026-02-01")
+    )
+    store.add_fact(
+        Fact(id="f-sail", subject="I", predicate="states", object_="I enjoy sailing", updated_at="2026-01-02")
+    )
+    store.add_fact(
+        Fact(id="f-pasta", subject="I", predicate="states", object_="I cook Italian pasta", updated_at="2026-02-02")
+    )
+    calls = 0
+
+    def _never_called(_prompt: str) -> str:
+        nonlocal calls
+        calls += 1
+        return "NO"
+
+    default_embedder = EmbeddingService(model="default")
+    assert default_embedder.is_dense is False
+    resolve_premises(store, _never_called, embedder=default_embedder)
+    assert calls == 0, f"default hashed embedder falsely paired unrelated facts ({calls} LLM calls)"
+
+    # Verify SleepTimeAgent unwraps LLMEnhancer to invoke provider.complete().
+    monkeypatch.setenv("MEMPLEX_PREMISE_RESOLUTION", "1")
+    cfg = MemplexConfig()
+    cfg.storage.backend = "lite"
+    cfg.storage.path = str(tmp_path / "sleep")
+    cfg.llm.query_enhancement = False
+    svc = MemplexService(config=cfg)
+    svc.start()
+    try:
+        svc.store.add_fact(
+            Fact(
+                id="city-old",
+                subject="I",
+                predicate="states",
+                object_="I live in Berlin",
+                updated_at="2026-01-01T00:00:00+00:00",
+            )
+        )
+        svc.store.add_fact(
+            Fact(
+                id="city-new",
+                subject="I",
+                predicate="states",
+                object_="I moved to a new flat in Vienna",
+                updated_at="2026-02-01T00:00:00+00:00",
+            )
+        )
+
+        class _RealProviderStub:
+            async def complete(self, _prompt: str) -> str:
+                return "YES"
+
+        svc._llm = LLMEnhancer(_RealProviderStub(), cfg.llm)
+        report = SleepTimeAgent(svc).run_once()
+        assert report["premises_resolved"] == {"enabled": True, "superseded": 1}
+        assert svc.store.get_fact("city-old").namespace.get("premise_superseded")
+    finally:
+        svc.stop()

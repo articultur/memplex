@@ -129,8 +129,32 @@ class SleepTimeAgent:
             report["premises_resolved"] = self._resolve_premises()
         except Exception as exc:  # noqa: BLE001 - logged degradation path
             logger.debug("sleep-time premise resolution failed: %s", exc)
+        if os.environ.get("MEMPLEX_ENTITY_HUBS", "").strip() == "1":
+            try:
+                report["entity_hubs"] = self._build_entity_hubs()
+            except Exception as exc:  # noqa: BLE001 - logged degradation path
+                logger.debug("sleep-time entity hubs failed: %s", exc)
         self.last_report = report
         return report
+
+    def _build_entity_hubs(self) -> dict[str, Any]:
+        llm = getattr(self._service, "_llm", None)
+        provider = getattr(llm, "llm", llm) if llm is not None else None
+        providers = getattr(provider, "_providers", None)
+        is_rule_only = provider is None or isinstance(provider, RuleBasedProvider) or (
+            isinstance(providers, (list, tuple))
+            and all(isinstance(p, RuleBasedProvider) for p in providers)
+        )
+        complete_fn = None if is_rule_only else getattr(provider, "complete", None)
+        if not callable(complete_fn):
+            return {"enabled": True, "hubs": 0, "created": [], "note": "no_llm"}
+
+        from memplex.auth import local_development_context
+        from memplex.entity_hubs import build_entity_hubs
+
+        sync_complete = self._wrap_sync_complete(complete_fn)
+        store = self._service._store_for(local_development_context())
+        return build_entity_hubs(store, sync_complete).to_dict()
 
     def _resolve_premises(self) -> dict[str, Any]:
         if os.environ.get("MEMPLEX_PREMISE_RESOLUTION", "").strip().lower() not in {
@@ -141,12 +165,13 @@ class SleepTimeAgent:
             return {"enabled": False, "superseded": 0}
 
         llm = getattr(self._service, "_llm", None)
-        providers = getattr(llm, "_providers", None)
-        is_rule_only = llm is None or isinstance(llm, RuleBasedProvider) or (
+        provider = getattr(llm, "llm", llm) if llm is not None else None
+        providers = getattr(provider, "_providers", None)
+        is_rule_only = provider is None or isinstance(provider, RuleBasedProvider) or (
             isinstance(providers, (list, tuple))
             and all(isinstance(p, RuleBasedProvider) for p in providers)
         )
-        complete_fn = None if is_rule_only else getattr(llm, "complete", None)
+        complete_fn = None if is_rule_only else getattr(provider, "complete", None)
         if not callable(complete_fn):
             return {"enabled": True, "superseded": 0, "skipped_reason": "no_llm"}
 
@@ -155,7 +180,8 @@ class SleepTimeAgent:
 
         sync_complete = self._wrap_sync_complete(complete_fn)
         store = self._service._store_for(local_development_context())
-        superseded = resolve_premises(store, sync_complete)
+        embedder = getattr(self._service, "_embedding_service", None)
+        superseded = resolve_premises(store, sync_complete, embedder=embedder)
         return {"enabled": True, "superseded": superseded}
 
     @staticmethod

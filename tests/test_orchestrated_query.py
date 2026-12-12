@@ -466,3 +466,95 @@ def test_orchestrated_par_ignores_unchanged_query_echo(tmp_path):
         assert "orchestrated_fanout" not in retrieval
     finally:
         svc.stop()
+
+
+def test_adaptive_orchestration_triggers_for_complex_and_low_confidence_skips_simple(tmp_path):
+    """P0: Adaptive orchestration automatically expands complex intents
+    (counting/preference/multi-session) and low-confidence first-pass queries,
+    while skipping LLM fanout on high-confidence single-hop hits and explicit
+    orchestrated=False opt-out."""
+    provider = _ParProvider(
+        ["Alice blue parrot Kiwi", "Paris June trip"],
+        "Alice has a blue parrot named Kiwi who eats sunflower seeds.",
+    )
+    svc = _service(tmp_path, provider)
+    svc._config.embedding.hyde_enabled = False
+    try:
+        # 1. High-confidence single-hop query -> NO orchestrated fanout (0ms extra LLM latency).
+        simple = svc.query("Alice blue parrot Kiwi", top_k=5, explain=True)
+        simple_retrieval = (simple.explanation or {}).get("retrieval", {})
+        assert "orchestrated_fanout" not in simple_retrieval
+
+        # 2. Complex preference query -> Stage-A upfront adaptive orchestration!
+        pref = svc.query("Can you recommend seeds suitable for me?", top_k=5, explain=True)
+        pref_fan = (pref.explanation or {}).get("retrieval", {}).get("orchestrated_fanout")
+        assert pref_fan is not None
+        assert pref_fan["trigger"] == "preference"
+        assert pref_fan["sub_queries"] == 3
+
+        # 3. Multi-session / counting query -> Stage-A upfront adaptive orchestration!
+        cnt = svc.query("How many trips and lessons are planned?", top_k=5, explain=True)
+        cnt_fan = (cnt.explanation or {}).get("retrieval", {}).get("orchestrated_fanout")
+        assert cnt_fan is not None
+        assert cnt_fan["trigger"] == "counting"
+
+        # 4. Zero-overlap paraphrase query -> Stage-B low-confidence adaptive orchestration!
+        low_conf = svc.query("feathered avian companion", top_k=5, explain=True)
+        low_fan = (low_conf.explanation or {}).get("retrieval", {}).get("orchestrated_fanout")
+        assert low_fan is not None
+        assert low_fan["trigger"] in {"empty_first_pass", "low_confidence"}
+        filter_types = [f["type"] for f in (low_conf.explanation or {}).get("filters", [])]
+        assert len(filter_types) == len(set(filter_types)), f"duplicate filter stages: {filter_types}"
+        assert (low_conf.explanation or {})["retrieval"]["merged_candidates"] >= len(low_conf.results)
+
+        # 5. Explicit orchestrated=False disables adaptive orchestration even for counting queries.
+        opt_out = svc.query(
+            "How many trips are planned?", top_k=5, explain=True, orchestrated=False
+        )
+        assert "orchestrated_fanout" not in (opt_out.explanation or {}).get("retrieval", {})
+    finally:
+        svc.stop()
+
+
+def test_service_build_entity_hubs_and_sleep_time_integration(tmp_path, monkeypatch):
+    """P0: MemplexService.build_entity_hubs and SleepTimeAgent materialize cross-session hubs."""
+    from memplex.sleep_time import SleepTimeAgent
+
+    svc = _service(tmp_path, provider=None)
+    try:
+        # Seed two distinct source sessions into the paragraph layer.
+        svc.write_text("Maya practiced Chopin nocturne on Monday.", source_type="text")
+        svc.write_text("Maya printed recital tickets on Wednesday.", source_type="text")
+        for idx, row in enumerate(svc.store._paragraphs.values()):
+            row["source"] = f"session-{idx}"
+
+        hub_lines = (
+            "ENTITY: Maya recital || SESSIONS: 0,1 || EVIDENCE: "
+            "'Chopin nocturne' | 'recital tickets'"
+        )
+        report = svc.build_entity_hubs(complete_fn=lambda _p: hub_lines, force=True)
+        assert report["enabled"] is True
+        assert len(report["created"]) == 1
+
+        # Sleep-time integration when MEMPLEX_ENTITY_HUBS=1 is set.
+        monkeypatch.setenv("MEMPLEX_ENTITY_HUBS", "1")
+
+        class _CompleteProvider(_ScriptedProvider):
+            async def complete(self, prompt: str) -> str:
+                return hub_lines
+
+        svc._llm = LLMEnhancer(_CompleteProvider([]), svc._config.llm)
+        sleep_report = SleepTimeAgent(svc).run_once()
+        assert "entity_hubs" in sleep_report
+        assert sleep_report["entity_hubs"]["enabled"] is True
+        assert sleep_report["entity_hubs"]["skipped_existing"] == 1
+
+        # FallbackChain wrapping only RuleBasedProvider must not be treated as a real LLM.
+        from memplex.llm.fallback_chain import FallbackChain
+        from memplex.llm.providers.rule_based import RuleBasedProvider
+
+        svc._llm = LLMEnhancer(FallbackChain([RuleBasedProvider()]), svc._config.llm)
+        rule_only_report = svc.build_entity_hubs(force=True)
+        assert rule_only_report["note"] == "no real LLM provider available"
+    finally:
+        svc.stop()

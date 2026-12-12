@@ -586,13 +586,16 @@ from memplex.storage.migrations.catalogue_checks import (
     _EDGE_TARGET_FUNCTION_EXPRESSION,
     _FIXED_AUDITED_ADOPTION_VARIANTS,
     _INDEX_SIGNATURES,
+    _MAX_HNSW_VECTOR_DIM,
     _RESERVED_DOMAIN_ID_CHECK_EXPRESSION,
     _RUNTIME_VECTOR_VARIANT,
     _SYNC_COLUMN_NAMES,
     _SYNC_FUNCTION_DEFINITION_DIGESTS,
+    _SYNC_FUNCTION_DEFINITION_DIGESTS_V8,
     _SYNC_INDEXES,
     _SYNC_PRIMARY_KEYS,
     _SYNC_TABLE_SIGNATURE_DIGESTS,
+    _SYNC_TABLE_SIGNATURE_DIGESTS_V8,
     _allowed_adoption_baselines,
     _background_tasks_catalogue_matches,
     _changelog_serial_default_matches,
@@ -613,6 +616,7 @@ from memplex.storage.migrations.catalogue_checks import (
     _is_audited_adoption_variant,
     _is_background_tasks_current_variant,
     _is_edge_integrity_current_variant,
+    _is_paragraph_sync_current_variant,
     _is_reliable_sync_current_variant,
     _legacy_base_columns,
     _legacy_vector_dimension,
@@ -625,6 +629,7 @@ from memplex.storage.migrations.catalogue_checks import (
     _matches_pre_core,
     _matches_runtime_feedback_v1,
     _normalise_sql,
+    _paragraph_sync_v8_catalogue_matches,
     _policy_matches,
     _policy_matches_core,
     _post_column_shape,
@@ -677,9 +682,10 @@ def schema_fingerprint(
             _variant_digest("pre_g002_3_2_7"),
             "pre_g002_3_2_7",
         )
-    has_reliable_sync = _reliable_sync_catalogue_matches(tables, snapshot)
+    has_paragraph_sync = _paragraph_sync_v8_catalogue_matches(tables, snapshot)
+    has_reliable_sync = has_paragraph_sync or _reliable_sync_catalogue_matches(tables, snapshot)
     has_background_tasks = _background_tasks_catalogue_matches(tables)
-    # v5 deliberately adds capture triggers to the existing business tables.
+    # v5/v8 deliberately add capture triggers to the existing business tables.
     # Earlier catalogue classifiers require no user triggers, so present a
     # trigger-free copy only while recognising the immutable G003 core.
     core_tables = tables
@@ -696,7 +702,9 @@ def schema_fingerprint(
             name: ({**table, "triggers": ()} if name in capture_tables else table)
             for name, table in tables.items()
         }
-    core = _matches_post_core(core_tables, snapshot)
+    core = _matches_post_core(
+        core_tables, snapshot, require_typed_vectors=has_paragraph_sync
+    )
     if core is None:
         return SchemaFingerprint("unknown", digest, "unknown")
     layout, has_integrity_indexes, vector_dim, has_edge_integrity = core
@@ -747,6 +755,7 @@ def schema_fingerprint(
         has_edge_integrity=has_edge_integrity and current,
         has_reliable_sync=has_reliable_sync,
         has_background_tasks=has_background_tasks,
+        has_paragraph_sync=has_paragraph_sync and has_background_tasks,
         vector_dim=vector_dim,
     )
     variant = features.display_name()
@@ -1217,33 +1226,12 @@ class PostgresMigrationRunner:
                 conn.commit()
                 return VectorCapabilityStatus(state="degraded", dim=request.dim)
             extension_schema, vector_type_oid = extension
-            cur.execute(
-                """
-                SELECT a.atttypid, a.atttypmod,
-                       pg_catalog.format_type(a.atttypid, a.atttypmod)
-                FROM pg_catalog.pg_attribute AS a
-                WHERE a.attrelid = 'memplex_functions'::regclass
-                  AND a.attname = 'embedding' AND NOT a.attisdropped
-                """
+            self._ensure_vector_columns_and_indexes(
+                cur,
+                extension_schema=extension_schema,
+                vector_type_oid=vector_type_oid,
+                dimension=request.dim,
             )
-            row = cur.fetchone()
-            if row is None:
-                type_reference = f"{_quote_identifier(extension_schema)}.vector({request.dim})"
-                cur.execute(
-                    f"ALTER TABLE memplex_functions ADD COLUMN embedding {type_reference}"
-                )
-                cur.execute(
-                    """
-                    SELECT a.atttypid, a.atttypmod,
-                           pg_catalog.format_type(a.atttypid, a.atttypmod)
-                    FROM pg_catalog.pg_attribute AS a
-                    WHERE a.attrelid = 'memplex_functions'::regclass
-                      AND a.attname = 'embedding' AND NOT a.attisdropped
-                    """
-                )
-                row = cur.fetchone()
-            if row is None or int(row[0]) != vector_type_oid or int(row[1]) != request.dim:
-                raise MigrationIntegrityError("vector capability has an unrecognised shape")
             digest = self._record_vector_capability(cur, request.dim)
             self._verify_vector_capability_convergence(
                 cur,
@@ -1254,6 +1242,56 @@ class PostgresMigrationRunner:
             )
             conn.commit()
             return VectorCapabilityStatus(state="ready", dim=request.dim, parameter_digest=digest)
+
+    @staticmethod
+    def _ensure_vector_columns_and_indexes(
+        cur: Any,
+        *,
+        extension_schema: str,
+        vector_type_oid: int,
+        dimension: int,
+    ) -> None:
+        """Provision and verify vector(dim) on functions/facts/preferences + HNSW indexes."""
+        quoted_ext = _quote_identifier(extension_schema)
+        type_reference = f"{quoted_ext}.vector({dimension})"
+        for table_name in ("memplex_functions", "memplex_facts", "memplex_preferences"):
+            cur.execute(
+                """
+                SELECT a.atttypid, a.atttypmod,
+                       pg_catalog.format_type(a.atttypid, a.atttypmod)
+                FROM pg_catalog.pg_attribute AS a
+                WHERE a.attrelid = %s::regclass
+                  AND a.attname = 'embedding' AND NOT a.attisdropped
+                """,
+                (table_name,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                cur.execute(
+                    f"ALTER TABLE {table_name} ADD COLUMN embedding {type_reference}"
+                )
+                cur.execute(
+                    """
+                    SELECT a.atttypid, a.atttypmod,
+                           pg_catalog.format_type(a.atttypid, a.atttypmod)
+                    FROM pg_catalog.pg_attribute AS a
+                    WHERE a.attrelid = %s::regclass
+                      AND a.attname = 'embedding' AND NOT a.attisdropped
+                    """,
+                    (table_name,),
+                )
+                row = cur.fetchone()
+            if row is None or int(row[0]) != vector_type_oid or int(row[1]) != dimension:
+                raise MigrationIntegrityError("vector capability has an unrecognised shape")
+        if dimension <= _MAX_HNSW_VECTOR_DIM:
+            for table_name, index_name in (
+                ("memplex_facts", "memplex_facts_embedding_hnsw_idx"),
+                ("memplex_preferences", "memplex_preferences_embedding_hnsw_idx"),
+            ):
+                cur.execute(
+                    f"CREATE INDEX IF NOT EXISTS {index_name} ON {table_name} "
+                    f"USING hnsw (embedding {quoted_ext}.vector_cosine_ops)"
+                )
 
     def verify_storage_readiness(
         self,

@@ -235,8 +235,13 @@ def _cluster_embedded(
     if not rows:
         return [], []
     texts = [text for _, _, text in rows]
+    embed_docs = getattr(embedder, "embed_documents", None)
     embed_query_batch = getattr(embedder, "embed_query_batch", None)
-    if getattr(embedder, "supports_stateless_query", False) and callable(embed_query_batch):
+    if callable(embed_docs):
+        vectors = embed_docs(texts)
+    elif getattr(embedder, "is_dense", False):
+        vectors = embedder.embed_batch(texts)
+    elif getattr(embedder, "supports_stateless_query", False) and callable(embed_query_batch):
         vectors = embed_query_batch(texts)
     else:
         vectors = embedder.embed_batch(texts)

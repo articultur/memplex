@@ -222,7 +222,7 @@ class Reranker:
             if r.vector_cache is not None:
                 result_vector = r.vector_cache
             else:
-                result_vector = self._embed_query_text(r.summary)
+                result_vector = self._embed_document_text(r.summary)
             semantic_score = cosine_similarity(query_vector, result_vector)
 
             # Resolve hydrated node early so recency can fall back to node.updated_at
@@ -309,12 +309,21 @@ class Reranker:
         """Embed query-time text without polluting TF-IDF corpus statistics.
 
         Uses ``embed_query`` when the embedding service provides it (TF-IDF
-        backend), otherwise falls back to ``embed``.
+        backend or asymmetric query prefix), otherwise falls back to ``embed``.
         """
         embed_query = getattr(self.embedder, "embed_query", None)
         if callable(embed_query):
             return embed_query(text)
         return self.embedder.embed(text)
+
+    def _embed_document_text(self, text: str) -> Vector:
+        """Embed a document summary without mutating TF-IDF stats or adding query prefixes."""
+        embed_doc = getattr(self.embedder, "embed_document", None)
+        if callable(embed_doc):
+            return embed_doc(text)
+        if getattr(self.embedder, "is_dense", False):
+            return self.embedder.embed(text)
+        return self._embed_query_text(text)
 
     def _recency_decay(
         self, updated_at: datetime | None | str, reference_time: datetime | None = None

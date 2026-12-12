@@ -407,7 +407,7 @@ def test_fact_lexical_acl_denial_keeps_visible_positive_control(
 
 @pytest.mark.parametrize("vector_dim", [0, 32], ids=["lexical-only", "pgvector-enabled"])
 def test_mixed_function_fact_cold_recall_preserves_retrieval_scope(
-    capture_service_factory, vector_dim,
+    capture_service_factory, vector_dim, monkeypatch,
 ):
     service = capture_service_factory(vector_dim=vector_dim)
     owner = _fact_recall_context()
@@ -422,14 +422,17 @@ def test_mixed_function_fact_cold_recall_preserves_retrieval_scope(
         trigger=[FieldValue(desc="quartz freight")], action=[FieldValue(desc="VECTOR-ONLY-ANSWER")],
     )
     fact = Fact(id="mixed-fact", subject=query, predicate="is", object_="FACT-ANSWER")
-    # These real persisted types must not become candidates in this bounded change.
+    # Unmatched facts, observations, and raw paragraphs (when base hits exist
+    # under fallback mode) must stay excluded; Preferences are included by
+    # default since P2 (opt-out via MEMPLEX_PG_PREFERENCE_FUSION=0).
     excluded = Fact(id="unmatched-fact", subject="unrelated", predicate="is", object_="FACT-NO-MATCH")
+    pref = Preference(id="mixed-preference", aspect=query, preference="PREFERENCE-ANSWER")
     scoped.add(function, SourceDocument(type="test"))
     scoped.add(vector_only, SourceDocument(type="test"))
     scoped.add_fact(fact)
     scoped.add_fact(excluded)
     scoped.add_observation(Observation(id="excluded-observation", event=query, context="OBSERVATION-ONLY"))
-    scoped.add_preference(Preference(id="excluded-preference", aspect=query, preference="PREFERENCE-ONLY"))
+    scoped.add_preference(pref)
     scoped.persist_paragraphs(
         [Paragraph(id="excluded-raw", source="test", section="", raw_text=f"{query} RAW-ONLY")],
         trust_tier=1, source_hint="mixed-raw",
@@ -442,7 +445,7 @@ def test_mixed_function_fact_cold_recall_preserves_retrieval_scope(
     scoped = restarted._store_for(_fact_recall_context(session="fresh-session"))
     assert scoped.get_fact(fact.id).object_ == "FACT-ANSWER"
     assert scoped.get(function.id) is not None
-    expected = {function.id, fact.id} | ({vector_only.id} if vector_dim else set())
+    expected = {function.id, fact.id, pref.id} | ({vector_only.id} if vector_dim else set())
     results = scoped.vector_search(query, top_k=20)
     assert {item.func_id for item in results} == expected
     assert {item.func_id for item in scoped.fts_search(query, top_k=20)} == expected
@@ -452,11 +455,17 @@ def test_mixed_function_fact_cold_recall_preserves_retrieval_scope(
     ).before_prompt(query)
     assert "FUNCTION-ANSWER" in recalled.context
     assert "FACT-ANSWER" in recalled.context
+    assert "PREFERENCE-ANSWER" in recalled.context
     assert ("VECTOR-ONLY-ANSWER" in recalled.context) is bool(vector_dim)
     assert all(text not in recalled.context for text in (
-        "FACT-NO-MATCH", "OBSERVATION-ONLY", "PREFERENCE-ONLY", "RAW-ONLY",
+        "FACT-NO-MATCH", "OBSERVATION-ONLY", "RAW-ONLY",
     ))
     assert recalled.total == len(expected)
+
+    # Explicit opt-out restores Function + Fact only scope.
+    monkeypatch.setenv("MEMPLEX_PG_PREFERENCE_FUSION", "0")
+    opt_out_expected = {function.id, fact.id} | ({vector_only.id} if vector_dim else set())
+    assert {item.func_id for item in scoped.vector_search(query, top_k=20)} == opt_out_expected
 
 
 def test_runtime_capture_fact_is_cold_recalled_before_any_recapture(capture_service_factory):

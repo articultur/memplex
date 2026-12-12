@@ -66,12 +66,15 @@ def paragraph_fusion_mode() -> str:
 
 
 def pg_preference_fusion_enabled() -> bool:
-    """Opt-in flag to fuse scoped Preference recall into PG ``vector_search``."""
-    return os.environ.get("MEMPLEX_PG_PREFERENCE_FUSION", "0").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
+    """Default-on flag to fuse scoped Preference recall into PG ``vector_search``.
+
+    Set ``MEMPLEX_PG_PREFERENCE_FUSION=0`` to opt out back to Functions+Facts only.
+    """
+    return os.environ.get("MEMPLEX_PG_PREFERENCE_FUSION", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
     }
 
 

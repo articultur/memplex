@@ -168,7 +168,9 @@ def _hub_exists(store: Any, node_id: str) -> bool:
     return False
 
 
-def build_entity_hubs(store: Any, complete_fn: Any) -> HubReport:
+def build_entity_hubs(
+    store: Any, complete_fn: Any, *, force: bool = False
+) -> HubReport:
     """Run one hub-building maintenance pass over *store*.
 
     *store* is any store exposing ``_paragraphs`` or ``list_paragraphs()``
@@ -176,7 +178,7 @@ def build_entity_hubs(store: Any, complete_fn: Any) -> HubReport:
     prompt and returning text. Facades without a paragraph layer make
     the pass a no-op (reported, never raised).
     """
-    if os.environ.get(_ENABLED_KEY) != "1":
+    if not force and os.environ.get(_ENABLED_KEY) != "1":
         return HubReport(note=f"{_ENABLED_KEY}=1 required (off by default)")
     paragraphs = _resolve_paragraphs(store)
     if not isinstance(paragraphs, dict) or not paragraphs:

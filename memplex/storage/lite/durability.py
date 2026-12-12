@@ -902,10 +902,13 @@ class LiteDurability:
         # identical validation below.
         authority_mode = os.environ.get("MEMPLEX_LITE_SQLITE_AUTHORITY", "")
         if authority_mode in {"read", "rw"}:
-            from memplex.storage.lite.sqlite_v2 import read_authoritative_pair
+            from memplex.storage.lite.sqlite_v2 import (
+                read_authoritative_pair,
+                sqlite_v2_path_for,
+            )
 
             candidate = read_authoritative_pair(
-                self._memory_path.parent / "shadow_v2.sqlite3",
+                sqlite_v2_path_for(self._memory_path),
                 fail_closed=(authority_mode == "rw"),
             )
             if candidate is not None:

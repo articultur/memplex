@@ -56,8 +56,58 @@ class SQLiteAuthorityError(RuntimeError):
     """
 
 
+def sqlite_v2_path_for(memory_path: Path) -> Path:
+    """Resolve the ADR-012 SQLite DB path for a Lite ``memory_path``.
+
+    Standard ``memory.json`` stores keep the canonical ``shadow_v2.sqlite3``
+    filename; custom-named sibling stores (e.g. ``ta.json`` and ``tb.json`` in
+    one directory) receive ``<stem>.shadow_v2.sqlite3``, matching
+    ``<stem>.changelog.json``, ``<stem>.lock``, and ``<stem>.journal.json`` so
+    sibling stores never collide on the same SQLite authority file.
+    """
+    if memory_path.name == "memory.json":
+        return memory_path.parent / "shadow_v2.sqlite3"
+    return memory_path.with_name(f"{memory_path.stem}.shadow_v2.sqlite3")
+
+
 def _content_hash(payload_json: str) -> str:
     return hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+
+
+def _ensure_composite_memories_pk(conn: sqlite3.Connection) -> None:
+    """Upgrade legacy ``memories(id PRIMARY KEY)`` tables in-place to ``PRIMARY KEY (kind, id)``."""
+    info = conn.execute("PRAGMA table_info(memories)").fetchall()
+    pk_cols = [str(row[1]) for row in sorted(info, key=lambda r: int(r[5])) if int(row[5]) > 0]
+    if pk_cols == ["kind", "id"]:
+        return
+    if conn.isolation_level is None:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS memories__v2_new ("
+            "id TEXT, kind TEXT NOT NULL, payload_json TEXT NOT NULL, "
+            "content_hash TEXT NOT NULL, updated_at TEXT, PRIMARY KEY (kind, id))"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO memories__v2_new "
+            "(id, kind, payload_json, content_hash, updated_at) "
+            "SELECT id, kind, payload_json, content_hash, updated_at FROM memories"
+        )
+        conn.execute("DROP TABLE memories")
+        conn.execute("ALTER TABLE memories__v2_new RENAME TO memories")
+        if conn.isolation_level is None:
+            conn.execute("COMMIT")
+        else:
+            conn.commit()
+    except Exception:
+        if conn.isolation_level is None:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        else:
+            conn.rollback()
+        raise
 
 
 class ShadowSqliteWriter:
@@ -77,13 +127,15 @@ class ShadowSqliteWriter:
 
     def _connection(self) -> sqlite3.Connection:
         if self._conn is None:
-            conn = sqlite3.connect(str(self._path), check_same_thread=False)
+            conn = sqlite3.connect(str(self._path), timeout=30.0, check_same_thread=False)
+            conn.execute("PRAGMA busy_timeout=30000")
             # Shadow is not authoritative yet; NORMAL is the safe default
             # for a co-resident file. Phase B flips to FULL with authority.
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
             conn.commit()
+            _ensure_composite_memories_pk(conn)
             self._conn = conn
         return self._conn
 
@@ -204,8 +256,9 @@ def read_authoritative_pair(db_path: Path, *, fail_closed: bool = False) -> Any:
     if not db_path.exists():
         return None
     try:
-        conn = sqlite3.connect(str(db_path))
+        conn = sqlite3.connect(str(db_path), timeout=30.0)
         try:
+            conn.execute("PRAGMA busy_timeout=30000")
             meta: dict[str, str] = dict(conn.execute("SELECT key, value FROM meta"))
             memory: dict[str, Any] = {
                 "schema_version": 2,
@@ -360,13 +413,162 @@ class AuthoritativeWriter:
 
     def _connection(self) -> sqlite3.Connection:
         if self._conn is None:
-            conn = sqlite3.connect(str(self._path), check_same_thread=False)
+            conn = sqlite3.connect(str(self._path), timeout=30.0, check_same_thread=False)
+            conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=FULL")
             conn.isolation_level = None  # explicit BEGIN IMMEDIATE
             conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
+            _ensure_composite_memories_pk(conn)
             self._conn = conn
         return self._conn
+
+    @staticmethod
+    def _replace_all_in_tx(
+        conn: sqlite3.Connection,
+        target_memory: dict[str, Any],
+        target_events: list[dict[str, Any]],
+    ) -> None:
+        """Atomically replace all rows in SQLite from *target_memory* / *target_events*."""
+        conn.execute("DELETE FROM memories WHERE kind != ?", ("",))
+        for key, kind in _NODE_KINDS:
+            rows = [
+                (
+                    str(row.get("id", "")),
+                    kind,
+                    payload := json.dumps(
+                        row, default=str, sort_keys=True, allow_nan=False
+                    ),
+                    _content_hash(payload),
+                    str(row.get("updated_at", "") or ""),
+                )
+                for row in target_memory.get(key, [])
+            ]
+            if rows:
+                conn.executemany(
+                    "INSERT INTO memories (id, kind, payload_json, content_hash, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET "
+                    "payload_json=excluded.payload_json, content_hash=excluded.content_hash, "
+                    "updated_at=excluded.updated_at",
+                    rows,
+                )
+        conn.execute("DELETE FROM graph_edges WHERE source != ?", ("",))
+        edge_rows = [
+            (
+                str(edge.get("source", "")),
+                str(edge.get("target", "")),
+                str(edge.get("edge_type", "")),
+                payload_e := json.dumps(
+                    edge, default=str, sort_keys=True, allow_nan=False
+                ),
+                _content_hash(payload_e),
+            )
+            for edge in target_memory.get("edges", [])
+        ]
+        if edge_rows:
+            conn.executemany(
+                "INSERT INTO graph_edges (source, target, edge_type, payload_json, content_hash) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(source, target, edge_type) DO UPDATE SET "
+                "payload_json=excluded.payload_json, content_hash=excluded.content_hash",
+                edge_rows,
+            )
+        conn.execute("DELETE FROM change_log WHERE seq >= ?", (0,))
+        if target_events:
+            conn.executemany(
+                "INSERT INTO change_log (event_json) VALUES (?)",
+                [
+                    (json.dumps(event, default=str, sort_keys=True, allow_nan=False),)
+                    for event in target_events
+                ],
+            )
+
+    @staticmethod
+    def _apply_delta_in_tx(
+        conn: sqlite3.Connection,
+        base_memory: dict[str, Any],
+        base_events: list[dict[str, Any]],
+        target_memory: dict[str, Any],
+        target_events: list[dict[str, Any]],
+    ) -> None:
+        """Apply incremental base -> target mutations once SQLite matches base_generation."""
+        for key, kind in _NODE_KINDS:
+            base_rows = {
+                str(row.get("id", "")): row for row in base_memory.get(key, [])
+            }
+            target_rows = {
+                str(row.get("id", "")): row for row in target_memory.get(key, [])
+            }
+            for row_id, row in target_rows.items():
+                if base_rows.get(row_id) == row:
+                    continue
+                payload = json.dumps(row, default=str, sort_keys=True, allow_nan=False)
+                conn.execute(
+                    "INSERT INTO memories (id, kind, payload_json, content_hash, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET "
+                    "payload_json=excluded.payload_json, content_hash=excluded.content_hash, "
+                    "updated_at=excluded.updated_at",
+                    (
+                        row_id,
+                        kind,
+                        payload,
+                        _content_hash(payload),
+                        str(row.get("updated_at", "") or ""),
+                    ),
+                )
+            for row_id in base_rows:
+                if row_id not in target_rows:
+                    conn.execute(
+                        "DELETE FROM memories WHERE kind = ? AND id = ?",
+                        (kind, row_id),
+                    )
+        base_edges = {
+            (e.get("source", ""), e.get("target", ""), e.get("edge_type", "")): e
+            for e in base_memory.get("edges", [])
+        }
+        target_edges = {
+            (e.get("source", ""), e.get("target", ""), e.get("edge_type", "")): e
+            for e in target_memory.get("edges", [])
+        }
+        for edge_key, edge in target_edges.items():
+            if base_edges.get(edge_key) == edge:
+                continue
+            payload = json.dumps(edge, default=str, sort_keys=True, allow_nan=False)
+            conn.execute(
+                "INSERT INTO graph_edges (source, target, edge_type, payload_json, content_hash) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(source, target, edge_type) DO UPDATE SET "
+                "payload_json=excluded.payload_json, content_hash=excluded.content_hash",
+                (edge_key[0], edge_key[1], edge_key[2], payload, _content_hash(payload)),
+            )
+        for edge_key in base_edges:
+            if edge_key not in target_edges:
+                conn.execute(
+                    "DELETE FROM graph_edges WHERE source = ? AND target = ? AND edge_type = ?",
+                    edge_key,
+                )
+        if target_events == base_events:
+            return
+        if (
+            len(target_events) > len(base_events)
+            and target_events[: len(base_events)] == base_events
+        ):
+            conn.executemany(
+                "INSERT INTO change_log (event_json) VALUES (?)",
+                [
+                    (json.dumps(event, default=str, sort_keys=True, allow_nan=False),)
+                    for event in target_events[len(base_events) :]
+                ],
+            )
+        else:
+            # Compaction, rotation, restore, or non-prefix replacement: replace the log cleanly.
+            conn.execute("DELETE FROM change_log WHERE seq >= ?", (0,))
+            if target_events:
+                conn.executemany(
+                    "INSERT INTO change_log (event_json) VALUES (?)",
+                    [
+                        (json.dumps(event, default=str, sort_keys=True, allow_nan=False),)
+                        for event in target_events
+                    ],
+                )
 
     def commit(
         self,
@@ -375,97 +577,61 @@ class AuthoritativeWriter:
         target_memory: dict[str, Any],
         target_events: list[dict[str, Any]],
         generation: int,
+        *,
+        base_generation: int | None = None,
+        replace_all: bool = False,
     ) -> bool:
-        """Apply base -> target as an incremental transaction."""
+        """Apply base -> target inside one immediate transaction.
+
+        Falls back to atomic full synchronization whenever SQLite is newly
+        bootstrapped (e.g. JSON -> ``rw`` promotion), behind ``base_generation``,
+        or explicitly replacing state (e.g. ``restore_backup``).
+        """
         with self._lock:
             conn = self._connection()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                for key, kind in _NODE_KINDS:
-                    base_rows = {
-                        str(row.get("id", "")): row
-                        for row in base_memory.get(key, [])
-                    }
-                    target_rows = {
-                        str(row.get("id", "")): row
-                        for row in target_memory.get(key, [])
-                    }
-                    for row_id, row in target_rows.items():
-                        base_row = base_rows.get(row_id)
-                        if base_row == row:
-                            continue
-                        payload = json.dumps(row, default=str, sort_keys=True)
-                        conn.execute(
-                            "INSERT INTO memories (id, kind, payload_json, content_hash, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, payload_json=excluded.payload_json, content_hash=excluded.content_hash, updated_at=excluded.updated_at",
-                            (
-                                row_id,
-                                kind,
-                                payload,
-                                _content_hash(payload),
-                                str(row.get("updated_at", "") or ""),
-                            ),
-                        )
-                    for row_id in base_rows:
-                        if row_id not in target_rows:
-                            conn.execute(
-                                "DELETE FROM memories WHERE id = ?", (row_id,)
-                            )
-                base_edges = {
-                    (e.get("source", ""), e.get("target", ""), e.get("edge_type", "")): e
-                    for e in base_memory.get("edges", [])
-                }
-                target_edges = {
-                    (e.get("source", ""), e.get("target", ""), e.get("edge_type", "")): e
-                    for e in target_memory.get("edges", [])
-                }
-                for edge_key, edge in target_edges.items():
-                    if base_edges.get(edge_key) == edge:
-                        continue
-                    payload = json.dumps(edge, default=str, sort_keys=True)
-                    conn.execute(
-                        "INSERT INTO graph_edges (source, target, edge_type, payload_json, content_hash) VALUES (?, ?, ?, ?, ?) ON CONFLICT(source, target, edge_type) DO UPDATE SET payload_json=excluded.payload_json, content_hash=excluded.content_hash",
-                        (edge_key[0], edge_key[1], edge_key[2], payload, _content_hash(payload)),
-                    )
-                for edge_key in base_edges:
-                    if edge_key not in target_edges:
-                        conn.execute(
-                            "DELETE FROM graph_edges WHERE source = ? AND target = ? AND edge_type = ?",
-                            edge_key,
-                        )
-                if len(target_events) > len(base_events):
-                    conn.executemany(
-                        "INSERT INTO change_log (event_json) VALUES (?)",
-                        [
-                            (json.dumps(event, default=str, sort_keys=True),)
-                            for event in target_events[len(base_events) :]
-                        ],
-                    )
-                elif len(target_events) < len(base_events):
-                    # Changelog compaction/reset: replace-all the log.
-                    conn.execute("DELETE FROM change_log WHERE seq >= ?", (0,))
-                    conn.executemany(
-                        "INSERT INTO change_log (event_json) VALUES (?)",
-                        [
-                            (json.dumps(event, default=str, sort_keys=True),)
-                            for event in target_events
-                        ],
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key = ?", ("generation",)
+                ).fetchone()
+                stored_gen = int(row[0]) if row is not None and str(row[0]).isdigit() else None
+                need_full_sync = (
+                    replace_all
+                    or stored_gen is None
+                    or (base_generation is not None and stored_gen != base_generation)
+                )
+                if need_full_sync:
+                    self._replace_all_in_tx(conn, target_memory, target_events)
+                else:
+                    self._apply_delta_in_tx(
+                        conn, base_memory, base_events, target_memory, target_events
                     )
                 conn.execute(
-                    "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    "INSERT INTO meta (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     ("generation", str(generation)),
                 )
                 conn.execute(
-                    "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    "INSERT INTO meta (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     ("authority_mode", "rw"),
                 )
                 if "sync" in target_memory:
                     conn.execute(
-                        "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        "INSERT INTO meta (key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         (
                             "sync_state",
-                            json.dumps(target_memory["sync"], default=str, sort_keys=True),
+                            json.dumps(
+                                target_memory["sync"],
+                                default=str,
+                                sort_keys=True,
+                                allow_nan=False,
+                            ),
                         ),
                     )
+                else:
+                    conn.execute("DELETE FROM meta WHERE key = ?", ("sync_state",))
                 conn.execute("COMMIT")
                 return True
             except Exception:

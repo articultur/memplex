@@ -304,22 +304,35 @@ class MultiPathRetriever:
         missing = [r for r in results if r.vector_cache is None]
         if not missing:
             return
-        # Transform-only batch: query-time backfill must not drift
-        # TF-IDF corpus statistics (pinned by
-        # test_query_does_not_pollute_tfidf_stats).
-        embed_query_batch = getattr(self._embedding_service, "embed_query_batch", None)
-        if not callable(embed_query_batch):
+        # Stateless document batch: avoids TF-IDF corpus drift AND avoids
+        # applying asymmetric query prefixes to document summaries.
+        embed_docs = getattr(self._embedding_service, "embed_documents", None)
+        embed_batch = (
+            embed_docs
+            if callable(embed_docs)
+            else getattr(self._embedding_service, "embed_query_batch", None)
+        )
+        if not callable(embed_batch):
             # Minimal services expose only per-text methods.
             for r in missing:
-                r.vector_cache = self._embed_query_text(r.summary)
+                r.vector_cache = self._embed_document_text(r.summary)
             return
         batch_size = max(1, int(getattr(self._embedding_service, "batch_size", 32) or 32))
         texts = [r.summary for r in missing]
         vectors: list[Vector] = []
         for start in range(0, len(texts), batch_size):
-            vectors.extend(embed_query_batch(texts[start : start + batch_size]))
+            vectors.extend(embed_batch(texts[start : start + batch_size]))
         for r, vector in zip(missing, vectors):
             r.vector_cache = vector
+
+    def _embed_document_text(self, text: str) -> Vector:
+        """Embed document text without mutating TF-IDF stats or adding query prefixes."""
+        embed_doc = getattr(self._embedding_service, "embed_document", None)
+        if callable(embed_doc):
+            return embed_doc(text)
+        if getattr(self._embedding_service, "is_dense", False) and self._embedding_service is not None:
+            return self._embedding_service.embed(text)
+        return self._embed_query_text(text)
 
     def _embed_query_text(self, text: str) -> Vector:
         """Embed query-time text without polluting TF-IDF corpus statistics."""

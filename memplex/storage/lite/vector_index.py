@@ -270,15 +270,27 @@ class VectorSearchIndex:
             # contract (stats-carrying backends never mutate corpus
             # statistics); when neither exists the per-document fallback
             # below stays correct, merely slower.
-            embed_query_batch = getattr(self._embedder, "encode_query_batch", None) or getattr(
-                self._embedder, "embed_query_batch", None
-            )
-            if callable(embed_query_batch):
+            embed_docs = getattr(self._embedder, "embed_documents", None)
+            if callable(embed_docs):
                 texts = [text for _, text in misses]
                 logger.info("vector backfill: embedding %d documents", len(misses))
-                embedded = embed_query_batch(texts)
+                embedded = embed_docs(texts)
+            elif getattr(self._embedder, "is_dense", False) and callable(
+                getattr(self._embedder, "encode_batch", None)
+            ):
+                texts = [text for _, text in misses]
+                logger.info("vector backfill: embedding %d documents", len(misses))
+                embedded = self._embedder.encode_batch(texts)
             else:
-                embedded = [self._embed_transform_only(text) for _, text in misses]
+                embed_query_batch = getattr(self._embedder, "encode_query_batch", None) or getattr(
+                    self._embedder, "embed_query_batch", None
+                )
+                if callable(embed_query_batch):
+                    texts = [text for _, text in misses]
+                    logger.info("vector backfill: embedding %d documents", len(misses))
+                    embedded = embed_query_batch(texts)
+                else:
+                    embedded = [self._embed_transform_only(text) for _, text in misses]
             for (doc_id, text), vector in zip(misses, embedded):
                 if not vector:
                     continue
@@ -288,11 +300,18 @@ class VectorSearchIndex:
         return resolved
 
     def _embed_transform_only(self, text: str) -> Vector:
-        """Embed one text without mutating embedder corpus statistics."""
+        """Embed one document without mutating embedder corpus statistics or adding query prefixes."""
         embedder = self._embedder
         assert embedder is not None
-        embed_query = getattr(embedder, "embed_query", None)
+        embed_doc = getattr(embedder, "embed_document", None)
         try:
+            if callable(embed_doc):
+                return list(embed_doc(text))
+            if getattr(embedder, "is_dense", False):
+                encode_fn = getattr(embedder, "embed", None) or getattr(embedder, "encode", None)
+                if callable(encode_fn):
+                    return list(encode_fn(text))
+            embed_query = getattr(embedder, "embed_query", None)
             if callable(embed_query):
                 return list(embed_query(text))
             return list(embedder.embed(text))

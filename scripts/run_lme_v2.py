@@ -81,22 +81,26 @@ def trajectory_to_texts(traj: dict) -> list[str]:
 
     One memory per state keeps documents small (embedding-friendly, no
     truncation cliff) and lets retrieval surface the exact state whose
-    a11y tree carries the answer; a goal header document per trajectory
-    preserves the task context.
+    a11y tree carries the answer; each state carries compact trajectory
+    environment context so the tri-modal trajectory extractor can emit
+    scoped Procedure, Error/Gotcha, and Env State memories alongside the
+    raw paragraph slice.
     """
+    env = traj.get("environment", "")
     header = (
-        f"[trajectory {traj['id']} env={traj.get('environment', '')}] "
+        f"[trajectory {traj['id']} env={env}] "
         f"Goal: {traj.get('goal', '')} Outcome: {traj.get('outcome', '')}"
     )
     texts = [header]
+    a11y_cap = int(os.environ.get("LME2_A11Y_CAP", "6000"))
     for state in traj.get("states", []):
         url = state.get("url", "")
         action = state.get("action") or ""
         thought = state.get("thought") or ""
-        a11y_cap = int(os.environ.get("LME2_A11Y_CAP", "6000"))
         a11y = (state.get("accessibility_tree") or "")[:a11y_cap]
+        env_prefix = f"[trajectory {traj['id']} env={env}]\n" if env else ""
         texts.append(
-            f"[{traj['id']} @ {url}] action={action} thought={thought} obs={a11y}"
+            f"{env_prefix}[{traj['id']} @ {url}] action={action} thought={thought} obs={a11y}"
         )
     return texts
 

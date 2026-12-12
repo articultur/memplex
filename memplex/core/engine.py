@@ -54,6 +54,10 @@ from memplex.processing.function_builder import normalize_name
 from memplex.processing.graph_builder import GraphBuilder, build_edges_rule_based
 from memplex.processing.merger.confidence_calculator import ConfidenceCalculator
 from memplex.processing.merger.conflict_resolver import ConflictResolver
+from memplex.processing.trajectory_extractor import (
+    extract_trajectory_memories,
+    is_trajectory_text,
+)
 
 if TYPE_CHECKING:
     from memplex.storage.base import MemoryStore
@@ -186,22 +190,28 @@ class CoreEngine:
                 except OSError:
                     pass
 
-        # Step 4: Paragraphs -> memory nodes.  Paragraphs whose intent
-        # classifies as fact / preference (memplex.intent.detect) produce
-        # Fact / Preference nodes; everything else produces Functions
-        # (previous behaviour, including observation-intent text).
+        # Step 4: Paragraphs -> memory nodes.  Structured agent trajectories
+        # route through the tri-modal trajectory extractor (Procedure /
+        # Error-Gotcha / Env State) while preserving raw paragraphs for
+        # verbatim recall.  Regular prose routes by paragraph intent.
         facts: list[Fact] = []
         preferences: list[Preference] = []
-        func_paragraphs = ParagraphCollection()
-        for para in paragraphs.paragraphs:
-            intent = detect_memory_type(para.raw_text or "")
-            if intent == "fact":
-                facts.append(self._build_fact_from_paragraph(para, source))
-            elif intent == "preference":
-                preferences.append(self._build_preference_from_paragraph(para, source))
-            else:
-                func_paragraphs.add(para)
-        functions = _build_functions_from_paragraphs(func_paragraphs, source)
+        functions: list[Function] = []
+        if is_trajectory_text(text):
+            traj_extracted = extract_trajectory_memories(text, source, paragraphs.paragraphs)
+            functions.extend(traj_extracted.functions)
+            facts.extend(traj_extracted.facts)
+        if not functions and not facts:
+            func_paragraphs = ParagraphCollection()
+            for para in paragraphs.paragraphs:
+                intent = detect_memory_type(para.raw_text or "")
+                if intent == "fact":
+                    facts.append(self._build_fact_from_paragraph(para, source))
+                elif intent == "preference":
+                    preferences.append(self._build_preference_from_paragraph(para, source))
+                else:
+                    func_paragraphs.add(para)
+            functions = _build_functions_from_paragraphs(func_paragraphs, source)
 
         # Merge vision/image functions
         functions.extend(vision_functions)
@@ -215,9 +225,11 @@ class CoreEngine:
                 paragraphs=paragraphs.paragraphs,
             )
 
-        # Step 5: DomainClassifier
+        # Step 5: DomainClassifier (preserve explicit structured domains such as
+        # trajectory procedure / error-gotcha nodes).
         for func in functions:
-            func.domain = self.domain_classifier.classify(func)
+            if not func.domain:
+                func.domain = self.domain_classifier.classify(func)
 
         # Step 6: RefLinker -- extract cross-references from raw text
         if text:

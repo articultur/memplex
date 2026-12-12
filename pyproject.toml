@@ -260,6 +260,7 @@ files = [
     "memplex/processing/__init__.py",
     "memplex/processing/function_builder.py",
     "memplex/processing/graph_builder.py",
+    "memplex/processing/trajectory_extractor.py",
     "memplex/processing/merger/__init__.py",
     "memplex/processing/merger/confidence_calculator.py",
     "memplex/processing/merger/conflict_resolver.py",

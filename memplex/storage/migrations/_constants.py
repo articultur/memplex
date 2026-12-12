@@ -135,7 +135,9 @@ _KNOWN_MEMPLEX_RELATION_KINDS: Final[dict[str, str]] = {
     "memplex_edges_tenant_target_function_idx": "i",
     "memplex_observations_tenant_idx": "i",
     "memplex_facts_tenant_idx": "i",
+    "memplex_facts_embedding_hnsw_idx": "i",
     "memplex_preferences_tenant_idx": "i",
+    "memplex_preferences_embedding_hnsw_idx": "i",
     "memplex_paragraphs_tenant_idx": "i",
     "memplex_changelog_tenant_idx": "i",
     "memplex_functions_workspace_normalized_name_key": "i",
@@ -212,6 +214,7 @@ class SchemaVariantFeatures:
     has_edge_integrity: bool = False
     has_reliable_sync: bool = False
     has_background_tasks: bool = False
+    has_paragraph_sync: bool = False
     vector_dim: int | None = None
 
     def display_name(self) -> str:
@@ -228,6 +231,8 @@ class SchemaVariantFeatures:
             name = f"{name}_reliable_sync_v5"
         if self.has_background_tasks:
             name = f"{name}_background_tasks_v6"
+        if self.has_paragraph_sync:
+            name = f"{name}_paragraph_sync_v8"
         if self.vector_dim is not None:
             name = f"{name}_vector_{self.vector_dim}"
         return name

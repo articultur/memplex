@@ -66,6 +66,31 @@ def test_supersede_ignores_other_slots_and_self():
     assert supersede_contradicted(twin, [other, twin]) == []
 
 
+def test_supersede_ignores_identical_object_reobservation():
+    """Re-observing the exact same value under a new fact ID is corroboration, not contradiction."""
+    first = _fact(id="obs-1", subject="api_version", predicate="state", object_="2.4")
+    second = _fact(id="obs-2", subject="api_version", predicate="state", object_=" 2.4 ")
+    assert supersede_contradicted(second, [first]) == []
+    assert first.invalid_at is None
+
+    env_first = _fact(
+        id="env-1",
+        subject="region",
+        predicate="state",
+        object_="us-east-1",
+        namespace={"env_slot": "prod:region"},
+    )
+    env_second = _fact(
+        id="env-2",
+        subject="region",
+        predicate="state",
+        object_="US-EAST-1",
+        namespace={"env_slot": "prod:region"},
+    )
+    assert supersede_contradicted(env_second, [env_first]) == []
+    assert env_first.invalid_at is None
+
+
 def test_supersede_skips_already_invalid_or_expired():
     stale = _fact(object_="mysql", invalid_at="2020-01-01T00:00:00+00:00")
     expired = _fact(object_="mysql", valid_until="2020-01-01T00:00:00+00:00")

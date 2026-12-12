@@ -996,7 +996,7 @@ class LiteMemoryStore:
                 # SQLite authority too, or a rw-mode restart would read the
                 # pre-restore rows back out of the authority DB and undo
                 # the restore (external review: lateral consistency).
-                self._sqlite_authoritative_commit(base, committed)
+                self._sqlite_authoritative_commit(base, committed, replace_all=True)
             self._publish_pair(committed)
             self._fts_index.rebuild()
 
@@ -2067,6 +2067,10 @@ class LiteMemoryStore:
             source_id
             for node in (*self._facts.values(), *self._preferences.values())
             if getattr(node, "invalid_at", None)
+            and not (
+                isinstance(getattr(node, "namespace", None), dict)
+                and node.namespace.get("trajectory_kind") == "env_state"
+            )
             for source_id in getattr(node, "source_paragraphs", None) or []
         )
         return historical
@@ -3111,8 +3115,16 @@ class LiteMemoryStore:
                     # Full JSON round trip is the type boundary for the
                     # mutable dataclasses before a durable decision is made.
                     target = LitePair(
-                        memory=json.loads(json.dumps(target.memory, default=_json_serializer)),
-                        changelog=json.loads(json.dumps(target.changelog, default=_json_serializer)),
+                        memory=json.loads(
+                            json.dumps(
+                                target.memory, default=_json_serializer, allow_nan=False
+                            )
+                        ),
+                        changelog=json.loads(
+                            json.dumps(
+                                target.changelog, default=_json_serializer, allow_nan=False
+                            )
+                        ),
                         generation=target.generation,
                         transaction_id=target.transaction_id,
                     )
@@ -3134,9 +3146,13 @@ class LiteMemoryStore:
                     # happens inside commit_locked via the digest encodes,
                     # still strictly before any journal can be published.
                     if _sqlite_write_authority():
-                        # B2: SQLite is the write authority - one immediate
-                        # transaction carries the delta; the JSON pair
-                        # degrades to an N-generation snapshot below.
+                        # B2: SQLite is the write authority - run the identical
+                        # pre-commit semantic guard that commit_locked runs when
+                        # full_decode_audit was skipped, then apply one immediate
+                        # transaction; the JSON pair degrades to an N-generation
+                        # snapshot below.
+                        if not full_decode_audit:
+                            self._durability._validate_semantics(target)
                         self._sqlite_authoritative_commit(base, target)
                         if target.generation % _SQLITE_SNAPSHOT_EVERY == 0:
                             # Snapshot export: under rw authority the
@@ -3181,15 +3197,15 @@ class LiteMemoryStore:
                 f"Original error: {exc}"
             ) from exc
 
-    def _sqlite_authoritative_commit(self, base: LitePair, target: LitePair) -> None:
+    def _sqlite_authoritative_commit(
+        self, base: LitePair, target: LitePair, *, replace_all: bool = False
+    ) -> None:
         """B2: apply base -> target into SQLite as the durable decision."""
-        from memplex.storage.lite.sqlite_v2 import AuthoritativeWriter
+        from memplex.storage.lite.sqlite_v2 import AuthoritativeWriter, sqlite_v2_path_for
 
         writer = getattr(self, "_authority_writer", None)
         if writer is None:
-            writer = AuthoritativeWriter(
-                self._path.parent / "shadow_v2.sqlite3"
-            )
+            writer = AuthoritativeWriter(sqlite_v2_path_for(self._path))
             self._authority_writer = writer
         try:
             ok = writer.commit(
@@ -3198,6 +3214,8 @@ class LiteMemoryStore:
                 target.memory,
                 target.changelog,
                 target.generation,
+                base_generation=base.generation,
+                replace_all=replace_all,
             )
         except Exception as exc:
             # A failed SQLite decision must never leave a speculative
@@ -3223,15 +3241,14 @@ class LiteMemoryStore:
                 collect_changelog_events,
                 collect_nodes_by_kind,
                 shadow_enabled,
+                sqlite_v2_path_for,
             )
 
             if not shadow_enabled():
                 return
             writer = getattr(self, "_shadow_writer", None)
             if writer is None:
-                writer = ShadowSqliteWriter(
-                    self._path.parent / "shadow_v2.sqlite3"
-                )
+                writer = ShadowSqliteWriter(sqlite_v2_path_for(self._path))
                 self._shadow_writer = writer
             writer.flush_state(
                 collect_nodes_by_kind(self),
@@ -3251,16 +3268,16 @@ class LiteMemoryStore:
             # Legacy sentinel (pre-uniform fingerprints): unchanged logic.
             try:
                 self._path.stat()
-                self._path.with_name("changelog.json").stat()
+                self._durability._changelog_path.stat()
             except OSError:
                 # Still absent: the resident state published from the same
                 # emptiness stays authoritative (no peer pair can exist).
                 return True
             return False
         current: list[int] = []
-        for name in (self._path.name, "changelog.json"):
+        for candidate in (self._path, self._durability._changelog_path):
             try:
-                stat = self._path.with_name(name).stat()
+                stat = candidate.stat()
                 current.extend((stat.st_mtime_ns, stat.st_size))
             except OSError:
                 current.extend((0, 0))
@@ -3657,10 +3674,13 @@ class LiteMemoryStore:
         (or overwrite the peer's write). Included in the fingerprint so
         peer rw commits invalidate the cache like JSON writes do.
         """
+        from memplex.storage.lite.sqlite_v2 import sqlite_v2_path_for
+
+        db_path = sqlite_v2_path_for(self._path)
         parts: list[int] = []
-        for name in ("shadow_v2.sqlite3", "shadow_v2.sqlite3-wal"):
+        for candidate in (db_path, db_path.with_name(f"{db_path.name}-wal")):
             try:
-                stat = self._path.parent.joinpath(name).stat()
+                stat = candidate.stat()
                 parts.extend((stat.st_mtime_ns, stat.st_size))
             except OSError:
                 parts.extend((0, 0))
@@ -3676,9 +3696,9 @@ class LiteMemoryStore:
         the unchanged-files short-circuit.
         """
         stats: list[int] = []
-        for name in (self._path.name, "changelog.json"):
+        for candidate in (self._path, self._durability._changelog_path):
             try:
-                stat = self._path.with_name(name).stat()
+                stat = candidate.stat()
                 stats.extend((stat.st_mtime_ns, stat.st_size))
             except OSError:
                 stats.extend((0, 0))

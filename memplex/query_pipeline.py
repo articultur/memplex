@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import re
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -30,6 +31,7 @@ from memplex.factual_lineage import source_is_current
 from memplex.intent import is_counting_query
 from memplex.llm.injection_guard import drop_injection_suspected
 from memplex.models import Fact, Preference, QueryResult, QueryScope, SearchResult
+from memplex.processing.trajectory_extractor import is_trajectory_text
 from memplex.query_explainer import build_query_explanation
 from memplex.retrieval.bm25 import _filter_query_terms, _tokenize_search_text
 from memplex.retrieval.multi_path import MultiPathRetriever, paragraph_matches_namespace
@@ -51,6 +53,41 @@ if TYPE_CHECKING:
     from memplex.retrieval.reranker import CrossEncoderReranker
 
 logger = logging.getLogger(__name__)
+
+_TRAJ_PROC_NAME_RE = re.compile(r"^Procedure \[([^\]#]+)#[0-9a-f]+\]:\s*(.*)$")
+
+
+def _diversify_trajectory_procedures(results: list[SearchResult]) -> list[SearchResult]:
+    """Round-robin trajectory Procedure hits sharing ``(trajectory_id, page_label)``.
+
+    Prevents consecutive near-identical polling/scrolling states of the same page
+    from exhausting ``top_k`` and ``max_tokens`` ahead of distinct pages, while
+    leaving all non-procedure slots in their exact ranked positions.
+    """
+    proc_indices: list[int] = []
+    buckets: dict[tuple[str, str], list[SearchResult]] = {}
+    for idx, hit in enumerate(results):
+        if hit.domain != "procedure":
+            continue
+        match = _TRAJ_PROC_NAME_RE.match(hit.name or "")
+        if match is None:
+            continue
+        key = (match.group(1), match.group(2).strip().lower())
+        proc_indices.append(idx)
+        buckets.setdefault(key, []).append(hit)
+    if len(buckets) < 2 or not any(len(items) > 1 for items in buckets.values()):
+        return results
+    reordered: list[SearchResult] = []
+    depth = 0
+    while len(reordered) < len(proc_indices):
+        for items in buckets.values():
+            if depth < len(items):
+                reordered.append(items[depth])
+        depth += 1
+    out = list(results)
+    for slot, hit in zip(proc_indices, reordered):
+        out[slot] = hit
+    return out
 
 
 class QueryPipeline:
@@ -105,6 +142,8 @@ class QueryPipeline:
         *,
         context: AuthorizationContext,
         sub_queries: list[str] | None = None,
+        orchestration_trigger: str | None = None,
+        adaptive_expander: Callable[[str], list[str] | None] | None = None,
     ) -> QueryResult:
         """Execute the six-stage query pipeline and return a QueryResult.
 
@@ -183,7 +222,13 @@ class QueryPipeline:
         )
         if sub_queries:
             all_results = self._orchestrated_fanout(
-                retriever, sub_queries, scope, top_k, all_results, trace
+                retriever,
+                sub_queries,
+                scope,
+                top_k,
+                all_results,
+                trace,
+                trigger=orchestration_trigger,
             )
         # Merge results
         results = MultiPathRetriever.merge_multi_path(all_results)
@@ -199,8 +244,25 @@ class QueryPipeline:
         results = self._apply_post_merge_filters(
             retriever, results, context, namespace_filter, owner, trace
         )
+        if not sub_queries and adaptive_expander is not None:
+            results = self._maybe_adaptive_fanout(
+                text=text,
+                retriever=retriever,
+                scope=scope,
+                top_k=top_k,
+                candidate_budget=candidate_budget,
+                all_results=all_results,
+                filtered_results=results,
+                query_vector=query_vector,
+                context=context,
+                namespace_filter=namespace_filter,
+                owner=owner,
+                adaptive_expander=adaptive_expander,
+                trace=trace,
+            )
         results = self._rerank_results(store, text, results, top_k, query_vector, context, trace)
         results = self._select_session_evidence(subject, results, session_hits, eligible, context)
+        results = _diversify_trajectory_procedures(results)
         results = results[:top_k]
         if trace is not None:
             trace["stages"].append({"stage": "top_k", "limit": top_k, "after": len(results)})
@@ -396,7 +458,8 @@ class QueryPipeline:
         node = _RawParagraphView(row)
         if (not self._auth.is_node_visible(node, context) or self._injection_risks.contains(node.id)
                 or not source_is_current(node) or row.get("premise_superseded")
-                or row.get("consolidated_into") or node.trust_tier < 3):
+                or row.get("consolidated_into") or node.trust_tier < 3
+                or is_trajectory_text(str(row.get("raw_text") or ""))):
             return False
         filters = [namespace_filter] if isinstance(namespace_filter, dict) else namespace_filter
         return not filters or paragraph_matches_namespace(row, filters)
@@ -470,6 +533,103 @@ class QueryPipeline:
             return [current[0], *heads, *session_coverage(current[1:], sessions)]
         return heads + session_coverage(current, sessions)
 
+    @staticmethod
+    def _first_pass_confidence(
+        text: str,
+        results: list[SearchResult],
+        query_vector: Vector | None,
+    ) -> float:
+        """Estimate top-candidate lexical/semantic confidence in [0.0, 1.0]."""
+        if not results:
+            return 0.0
+        q_terms = list(dict.fromkeys(_filter_query_terms(_tokenize_search_text(text))))
+        q_norm = (
+            sum(x * x for x in query_vector) ** 0.5
+            if query_vector
+            else 0.0
+        )
+        best = 0.0
+        for hit in results[:3]:
+            if q_terms:
+                body = f"{hit.name} {hit.summary}"
+                doc_terms = set(_tokenize_search_text(body))
+                overlap = sum(1 for term in q_terms if term in doc_terms) / len(q_terms)
+                best = max(best, overlap)
+            vec = getattr(hit, "vector_cache", None)
+            if query_vector and q_norm > 0.0 and vec and len(vec) == len(query_vector):
+                v_norm = sum(x * x for x in vec) ** 0.5
+                if v_norm > 0.0:
+                    cos = sum(a * b for a, b in zip(query_vector, vec)) / (q_norm * v_norm)
+                    best = max(best, cos)
+        return max(0.0, min(1.0, best))
+
+    def _maybe_adaptive_fanout(
+        self,
+        *,
+        text: str,
+        retriever: MultiPathRetriever,
+        scope: QueryScope,
+        top_k: int,
+        candidate_budget: int,
+        all_results: list[list[SearchResult]],
+        filtered_results: list[SearchResult],
+        query_vector: Vector | None,
+        context: AuthorizationContext,
+        namespace_filter: dict[str, str | None] | list[dict[str, str | None]] | None,
+        owner: str | None,
+        adaptive_expander: Callable[[str], list[str] | None],
+        trace: dict[str, Any] | None,
+    ) -> list[SearchResult]:
+        """Stage-B confidence gate: trigger orchestrated fanout only on weak first-pass hits."""
+        threshold = float(getattr(self._config.retrieval, "adaptive_confidence_threshold", 0.25))
+        confidence = self._first_pass_confidence(text, filtered_results, query_vector)
+        if confidence >= threshold:
+            return filtered_results
+        reason = "empty_first_pass" if not filtered_results else "low_confidence"
+        try:
+            extra_subs = adaptive_expander(text)
+        except Exception as exc:  # noqa: BLE001 - adaptive expansion degrades cleanly
+            logger.debug("adaptive orchestrated expansion failed: %s", exc)
+            return filtered_results
+        if not extra_subs:
+            return filtered_results
+        if trace is not None:
+            # Replace first-pass post-merge stages so explain output reflects
+            # the expanded union pool without duplicating filter entries.
+            trace["stages"] = [
+                stage
+                for stage in trace["stages"]
+                if stage.get("stage")
+                not in {
+                    "merge_deduplicate",
+                    "namespace_filter",
+                    "owner_filter",
+                    "injection_filter",
+                }
+            ]
+        expanded_results = self._orchestrated_fanout(
+            retriever,
+            extra_subs,
+            scope,
+            top_k,
+            all_results,
+            trace,
+            trigger=reason,
+        )
+        merged = MultiPathRetriever.merge_multi_path(expanded_results)
+        if trace is not None:
+            trace["stages"].append(
+                {
+                    "stage": "merge_deduplicate",
+                    "input_paths": len(expanded_results),
+                    "candidate_budget": candidate_budget,
+                    "candidates": len(merged),
+                }
+            )
+        return self._apply_post_merge_filters(
+            retriever, merged, context, namespace_filter, owner, trace
+        )
+
     def _orchestrated_fanout(
         self,
         retriever: MultiPathRetriever,
@@ -478,6 +638,8 @@ class QueryPipeline:
         top_k: int,
         all_results: list[list[SearchResult]],
         trace: dict[str, Any] | None,
+        *,
+        trigger: str | None = None,
     ) -> list[list[SearchResult]]:
         """Retrieve per decomposed sub-query and join the union pool.
 
@@ -502,14 +664,15 @@ class QueryPipeline:
                 )
             )
         if trace is not None:
-            trace["stages"].append(
-                {
-                    "stage": "orchestrated_fanout",
-                    "sub_queries": len(sub_queries[:3]),
-                    "fanout_budget": fanout_budget,
-                    "note": "decomposed sub-queries merged into the union pool",
-                }
-            )
+            stage_info: dict[str, Any] = {
+                "stage": "orchestrated_fanout",
+                "sub_queries": len(sub_queries[:3]),
+                "fanout_budget": fanout_budget,
+                "note": "decomposed sub-queries merged into the union pool",
+            }
+            if trigger is not None:
+                stage_info["trigger"] = trigger
+            trace["stages"].append(stage_info)
         return all_results
 
     def _parallel_scope_search(
@@ -616,7 +779,70 @@ class QueryPipeline:
                     if path in stages_by_path or path in failed_paths
                 )
 
+        if scope == QueryScope.RELATION:
+            self._backfill_sparse_relation(
+                retriever=retriever,
+                text=text,
+                candidate_budget=candidate_budget,
+                query_vector=query_vector,
+                graph_hits=results_by_path.get("graph"),
+                graph_stage=stages_by_path.get("graph"),
+                all_results=all_results,
+                trace=trace,
+            )
+
         return all_results
+
+    def _backfill_sparse_relation(
+        self,
+        *,
+        retriever: MultiPathRetriever,
+        text: str,
+        candidate_budget: int,
+        query_vector: Vector | None,
+        graph_hits: list[SearchResult] | None,
+        graph_stage: dict[str, Any] | None,
+        all_results: list[list[SearchResult]],
+        trace: dict[str, Any] | None,
+    ) -> None:
+        """Backfill unused budget via ``rag_search`` when ``RELATION`` hits an unlinked graph.
+
+        ``graph_search`` caps seeds at 3 and spends the rest of its budget on
+        neighbor hops; on corpora with no graph edges that leaves at most 3
+        results. Reassigning the unreturned budget to ``rag_search`` keeps the
+        total retrieval budget strictly within ``candidate_budget``.
+        """
+        if graph_hits is None or len(graph_hits) > 3:
+            return
+        remaining_budget = candidate_budget - len(graph_hits)
+        if remaining_budget <= 0:
+            return
+        try:
+            rag_hits, duration_ms = self._timed_path_search(
+                retriever.rag_search, text, remaining_budget, (query_vector,)
+            )
+        except Exception as exc:  # noqa: BLE001 - logged degradation path
+            logger.warning("Relation fallback rag search failed: %s", exc)
+            return
+        if not rag_hits:
+            return
+        all_results.append(rag_hits)
+        if trace is not None:
+            if graph_stage is not None:
+                graph_stage["candidate_budget"] = len(graph_hits)
+            trace["stages"].append(
+                {
+                    "stage": "rag_search",
+                    "status": "ok",
+                    "duration_ms": round(duration_ms, 3),
+                    "candidate_budget": remaining_budget,
+                    "candidates": len(rag_hits),
+                    "candidate_refs": [
+                        {"id": r.func_id, "score": r.relevance_score, "rank": rank}
+                        for rank, r in enumerate(rag_hits, start=1)
+                    ],
+                }
+            )
 
     @staticmethod
     def _timed_path_search(

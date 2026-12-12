@@ -96,6 +96,17 @@ def test_scope_mixed_chinese_english():
     assert detect_scope_by_keywords("how does X affect Y 的关系") == QueryScope.RELATION
 
 
+def test_scope_english_keywords_respect_word_start_boundaries():
+    # Regression: bare substring matching let "-cally" words match "call" and
+    # misroute ordinary questions into QueryScope.RELATION.
+    assert detect_scope_by_keywords("What field do we typically use in our workflow?") == QueryScope.IMMEDIATE
+    assert detect_scope_by_keywords("What value does the field automatically change to?") == QueryScope.IMMEDIATE
+    assert detect_scope_by_keywords("Which module specifically handles reports?") == QueryScope.IMMEDIATE
+    # Genuine word-start matches still resolve to RELATION.
+    assert detect_scope_by_keywords("Which services call the billing endpoint?") == QueryScope.RELATION
+    assert detect_scope_by_keywords("Which modules depend on the token store?") == QueryScope.RELATION
+
+
 def test_scope_keywords_table_covers_three_scopes():
     # Sanity: the table exposes the three non-ALL scopes used in scoring.
     assert set(SCOPE_KEYWORDS.keys()) == {

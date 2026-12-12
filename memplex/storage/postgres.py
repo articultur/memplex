@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -198,16 +199,22 @@ _POSTGRES_SCOPE: ContextVar[AuthorizationContext | None] = ContextVar(
 def _paragraph_historical_sql() -> str:
     """SQL predicate true when a visible paragraph is demoted to historical evidence."""
     conditions = (
-        ("memplex_functions", "current_function", "current_function.data->'attributes'->>'memplex_role_updates'"),
-        ("memplex_facts", "old_fact", "old_fact.data->>'invalid_at'"),
-        ("memplex_preferences", "old_preference", "old_preference.data->>'invalid_at'"),
+        ("memplex_functions", "current_function", "current_function.data->'attributes'->>'memplex_role_updates'", ""),
+        (
+            "memplex_facts",
+            "old_fact",
+            "old_fact.data->>'invalid_at'",
+            " AND coalesce(old_fact.data->'namespace'->>'trajectory_kind', '') <> 'env_state'",
+        ),
+        ("memplex_preferences", "old_preference", "old_preference.data->>'invalid_at'", ""),
     )
     return " OR ".join(
         f"EXISTS (SELECT 1 FROM {table} {alias} WHERE {_acl_scope_sql(alias)} "
         f"AND {alias}.tenant_id = memplex_paragraphs.tenant_id "
         f"AND jsonb_typeof({alias}.data->'source_paragraphs') = 'array' "
-        f"AND {alias}.data->'source_paragraphs' ? memplex_paragraphs.id AND coalesce({reason}, '') <> '')"
-        for table, alias, reason in conditions
+        f"AND {alias}.data->'source_paragraphs' ? memplex_paragraphs.id "
+        f"AND coalesce({reason}, '') <> ''{extra})"
+        for table, alias, reason, extra in conditions
     )
 
 
@@ -250,6 +257,23 @@ def _context_paragraph_node(row: tuple | None, expected_id: str | None = None) -
     if isinstance(document, str) and re.fullmatch(r"[0-9a-f]{64}", document):
         node["provenance"]["source_document_id"] = document
     return node
+
+
+def _paragraph_sync_payload(row_id: str, data: Mapping[str, Any]) -> dict[str, Any]:
+    """Build the portable wire payload for a paragraph sync event.
+
+    Stamps ``id`` and projects PG-internal ``capture_document_id`` into
+    ``provenance.source_document_id`` so both PostgreSQL and Lite peers validate
+    the event cleanly under ``_validate_raw_paragraph``.
+    """
+    payload = {key: value for key, value in data.items() if key != "capture_document_id"}
+    payload["id"] = row_id
+    document = data.get("capture_document_id")
+    if isinstance(document, str) and re.fullmatch(r"[0-9a-f]{64}", document):
+        prov = dict(payload.get("provenance") or {}) if isinstance(payload.get("provenance"), dict) else {}
+        prov.setdefault("source_document_id", document)
+        payload["provenance"] = prov
+    return payload
 
 
 class _AuthorizedPostgresStore:
@@ -406,12 +430,105 @@ def _fact_search_result(fid: str, data: dict[str, Any], score: float) -> SearchR
     )
 
 
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+
+
+def _preference_search_result(
+    pid: str, data: dict[str, Any], score: float
+) -> SearchResult | None:
+    """Decode one ``memplex_preferences`` row into a SearchResult."""
+    if not isinstance(data, dict):
+        return None
+    try:
+        pref = Preference.from_dict(data)
+    except (TypeError, ValueError):
+        return None
+    body = _preference_search_text(pref)
+    return SearchResult(
+        func_id=pid,
+        name=pref.name or body[:50],
+        domain=pref.domain or "",
+        relevance_score=score,
+        summary=body or pref.name,
+        source_type=pref.source_type,
+        trust_tier=safe_trust_tier(data),
+        created_at=pref.created_at,
+        updated_at=pref.updated_at,
+        origin=pref.origin_session or "",
+    )
+
+
+def _cjk_row_body(row_kind: str, data: Mapping[str, Any]) -> str:
+    """Extract clean searchable content fields for CJK BM25 scoring (excluding JSON metadata)."""
+    if row_kind == "fact":
+        return " ".join(
+            str(data.get(k) or "") for k in ("name", "subject", "predicate", "object", "object_")
+        )
+    if row_kind == "preference":
+        return " ".join(str(data.get(k) or "") for k in ("name", "aspect", "preference"))
+    parts = [str(data.get("name") or ""), str(data.get("domain") or "")]
+    for field_name in ("trigger", "action", "benefit"):
+        items = data.get(field_name)
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, dict) and entry.get("desc"):
+                    parts.append(str(entry["desc"]))
+                elif isinstance(entry, str) and entry:
+                    parts.append(entry)
+    return " ".join(part for part in parts if part)
+
+
+def _merge_reobserved_paragraph_payload(
+    existing: Mapping[str, Any], fresh: dict[str, Any]
+) -> dict[str, Any]:
+    """Mirror ``persist_paragraphs`` ON CONFLICT merge so outbox matches DB state."""
+    merged = dict(fresh)
+    if "capture_document_id" in existing:
+        merged["capture_document_id"] = existing["capture_document_id"]
+    if existing.get("created_at"):
+        merged["created_at"] = existing["created_at"]
+    if existing.get("consolidated_into"):
+        merged["consolidated_into"] = existing["consolidated_into"]
+    raw_count = existing.get("observation_count")
+    try:
+        prev_count = int(raw_count) if raw_count is not None else 1
+    except (TypeError, ValueError):
+        prev_count = 1
+    merged["observation_count"] = prev_count + 1
+    return merged
+
+
+def _cjk_like_patterns(text: str, *, max_patterns: int = 8) -> list[str]:
+    """Extract escaped SQL ILIKE patterns from CJK bigrams/unigrams in *text*."""
+    patterns: list[str] = []
+    seen: set[str] = set()
+    for match in _CJK_RUN_RE.finditer(text):
+        run = match.group(0)
+        grams = (
+            [run[i : i + 2] for i in range(len(run) - 1)]
+            if len(run) >= 2
+            else [run]
+        )
+        for gram in grams:
+            if gram in seen:
+                continue
+            seen.add(gram)
+            escaped = gram.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            patterns.append(f"%{escaped}%")
+            if len(patterns) >= max_patterns:
+                return patterns
+    return patterns
+
+
 def _relaxed_tsquery_expr(text: str) -> str | None:
     """Build a stopword-stripped OR ``to_tsquery('simple', ...)`` expression.
 
-    Returns ``None`` when no stopwords were removed or no alphanumeric content
-    tokens remain, so pure keyword queries keep strict ``plainto_tsquery``
-    semantics.
+    Fires when strict ``plainto_tsquery`` returns zero hits: relaxes both
+    natural-language questions (stopwords removed) and multi-keyword queries
+    (``>= 2`` content tokens) to OR semantics. Returns ``None`` only for empty
+    or single-token keyword queries (already searched verbatim by
+    ``plainto_tsquery``).
     """
     cleaned = re.sub(r"(?<=\w)['’]s\b", "", text, flags=re.IGNORECASE)
     raw_words = [w.lower() for w in re.findall(r"[^\W_]+", cleaned)]
@@ -419,13 +536,45 @@ def _relaxed_tsquery_expr(text: str) -> str | None:
         return None
     unique_raw = list(dict.fromkeys(raw_words))
     content = [w for w in unique_raw if w not in _SEARCH_STOPWORDS][:64]
-    if not content or len(content) == len(unique_raw):
+    if not content:
+        return None
+    if len(content) == 1 and len(content) == len(unique_raw):
         return None
     return " | ".join(content)
 
 
-def _lexical_union_sql(tsquery_fn: str) -> str:
-    """Build the bounded, ACL-scoped Function + Fact lexical UNION SQL."""
+def _lexical_union_sql(tsquery_fn: str, *, include_preferences: bool = False) -> str:
+    """Build the bounded, ACL-scoped Function + Fact (+ Preference) lexical UNION SQL."""
+    pref_branch = ""
+    if include_preferences:
+        pref_branch = f"""
+                UNION ALL
+                (
+                    SELECT pref.id, pref.data,
+                           ts_rank(lexical_pref.search_tsv, query.terms) AS score,
+                           'preference' AS row_kind
+                    FROM memplex_preferences pref CROSS JOIN query
+                    CROSS JOIN LATERAL (
+                        SELECT to_tsvector('simple', COALESCE(
+                            NULLIF(btrim(concat_ws(' ',
+                                pref.data->>'name', pref.data->>'aspect',
+                                pref.data->>'preference'
+                            )), ''), ''
+                        )) AS search_tsv
+                    ) lexical_pref
+                    WHERE {_acl_scope_sql('pref')}
+                      AND lexical_pref.search_tsv @@ query.terms
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memplex_functions shadow
+                          WHERE shadow.id = pref.id AND {_acl_scope_sql('shadow')}
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memplex_facts shadow_fact
+                          WHERE shadow_fact.id = pref.id AND {_acl_scope_sql('shadow_fact')}
+                      )
+                    ORDER BY score DESC, pref.id
+                    LIMIT %s
+                )"""
     return f"""
             WITH query AS (SELECT {tsquery_fn}('simple', %s) AS terms)
             SELECT id, data, score, row_kind FROM (
@@ -460,8 +609,65 @@ def _lexical_union_sql(tsquery_fn: str) -> str:
                       )
                     ORDER BY score DESC, fact.id
                     LIMIT %s
-                )
+                ){pref_branch}
             ) lexical_matches
+            ORDER BY score DESC, id
+            LIMIT %s
+            """
+
+
+def _vector_union_sql(*, include_preferences: bool = False) -> str:
+    """Build the bounded, ACL-scoped native pgvector cosine UNION SQL (Migration 0008)."""
+    pref_branch = ""
+    if include_preferences:
+        pref_branch = f"""
+                UNION ALL
+                (
+                    SELECT pref.id, pref.data,
+                           1 - (pref.embedding <=> %s::vector) AS score,
+                           'preference' AS row_kind
+                    FROM memplex_preferences pref
+                    WHERE {_acl_scope_sql('pref')}
+                      AND pref.embedding IS NOT NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memplex_functions shadow
+                          WHERE shadow.id = pref.id AND {_acl_scope_sql('shadow')}
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memplex_facts shadow_fact
+                          WHERE shadow_fact.id = pref.id AND {_acl_scope_sql('shadow_fact')}
+                      )
+                    ORDER BY pref.embedding <=> %s::vector, pref.id
+                    LIMIT %s
+                )"""
+    return f"""
+            SELECT id, data, score, row_kind FROM (
+                (
+                    SELECT f.id, f.data,
+                           1 - (f.embedding <=> %s::vector) AS score,
+                           'function' AS row_kind
+                    FROM memplex_functions f
+                    WHERE {_acl_scope_sql('f')}
+                      AND f.embedding IS NOT NULL
+                    ORDER BY f.embedding <=> %s::vector, f.id
+                    LIMIT %s
+                )
+                UNION ALL
+                (
+                    SELECT fact.id, fact.data,
+                           1 - (fact.embedding <=> %s::vector) AS score,
+                           'fact' AS row_kind
+                    FROM memplex_facts fact
+                    WHERE {_acl_scope_sql('fact')}
+                      AND fact.embedding IS NOT NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memplex_functions shadow
+                          WHERE shadow.id = fact.id AND {_acl_scope_sql('shadow')}
+                      )
+                    ORDER BY fact.embedding <=> %s::vector, fact.id
+                    LIMIT %s
+                ){pref_branch}
+            ) vector_matches
             ORDER BY score DESC, id
             LIMIT %s
             """
@@ -777,7 +983,14 @@ class PostgresMemoryStore:
         """
         if self._sync_capture_policy.mode != "required":
             return ("", "", "")
-        if node_type not in {"function", "edge", "observation", "fact", "preference"}:
+        if node_type not in {
+            "function",
+            "edge",
+            "observation",
+            "fact",
+            "preference",
+            "paragraph",
+        }:
             raise ValueError("unsupported sync node type")
         if node_type == "edge":
             entity_key = str(SyncEntityKey.parse(node_id))
@@ -1515,6 +1728,31 @@ class PostgresMemoryStore:
             node.created_at = now
         node.updated_at = now
 
+    def _embed_typed_node(self, node: Any) -> str | None:
+        """Return a pgvector-literal string for a Fact or Preference, or None."""
+        if self._vector_dim <= 0 or self._embedder is None:
+            return None
+        try:
+            body = (
+                _fact_search_text(node)
+                if isinstance(node, Fact)
+                else _preference_search_text(node)
+                if isinstance(node, Preference)
+                else ""
+            )
+            if not body:
+                return None
+            vec = self._embedder.embed(body)
+            if vec and len(vec) == self._vector_dim:
+                return str(list(vec))
+        except Exception as exc:  # noqa: BLE001 - logged degradation path
+            logger.debug(
+                "pgvector embed failed for %s, storing NULL: %s",
+                getattr(node, "id", ""),
+                exc,
+            )
+        return None
+
     def _upsert_typed_node(
         self,
         cur: Any,
@@ -1527,25 +1765,66 @@ class PostgresMemoryStore:
         """Upsert a typed node through the caller-owned transaction cursor."""
         identity = self._row_identity_values(context, node)
         data = data if data is not None else node.to_dict()
-        cur.execute(
-            f"""
-            INSERT INTO {table}
-                (id, data, updated_at, tenant_id, owner_subject, workspace,
-                 visibility, source_agent, source_session)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (tenant_id, id) DO UPDATE SET
-                data = EXCLUDED.data,
-                updated_at = EXCLUDED.updated_at,
-                owner_subject = EXCLUDED.owner_subject,
-                workspace = EXCLUDED.workspace,
-                visibility = EXCLUDED.visibility,
-                source_agent = EXCLUDED.source_agent,
-                source_session = EXCLUDED.source_session
-            WHERE {_acl_scope_sql(table)}
-            RETURNING id
-            """,
-            (node.id, json.dumps(data), _iso(node.updated_at), *identity),
+        embedding = (
+            self._embed_typed_node(node)
+            if table in {"memplex_facts", "memplex_preferences"}
+            else None
         )
+        if embedding is not None:
+            cur.execute(
+                f"""
+                INSERT INTO {table}
+                    (id, data, updated_at, embedding, tenant_id, owner_subject,
+                     workspace, visibility, source_agent, source_session)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, id) DO UPDATE SET
+                    data = EXCLUDED.data,
+                    updated_at = EXCLUDED.updated_at,
+                    embedding = EXCLUDED.embedding,
+                    owner_subject = EXCLUDED.owner_subject,
+                    workspace = EXCLUDED.workspace,
+                    visibility = EXCLUDED.visibility,
+                    source_agent = EXCLUDED.source_agent,
+                    source_session = EXCLUDED.source_session
+                WHERE {_acl_scope_sql(table)}
+                RETURNING id
+                """,
+                (node.id, json.dumps(data), _iso(node.updated_at), embedding, *identity),
+            )
+        else:
+            has_embedding_column = False
+            if table in {"memplex_facts", "memplex_preferences"}:
+                has_embedding_column = self._vector_dim > 0
+                if not has_embedding_column:
+                    cur.execute(
+                        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute "
+                        "WHERE attrelid = %s::regclass "
+                        "AND attname = 'embedding' AND attnum > 0 AND NOT attisdropped)",
+                        (table,),
+                    )
+                    column_row = cur.fetchone()
+                    has_embedding_column = bool(column_row and column_row[0] is True)
+            clear_embedding_sql = "embedding = NULL," if has_embedding_column else ""
+            cur.execute(
+                f"""
+                INSERT INTO {table}
+                    (id, data, updated_at, tenant_id, owner_subject, workspace,
+                     visibility, source_agent, source_session)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, id) DO UPDATE SET
+                    data = EXCLUDED.data,
+                    updated_at = EXCLUDED.updated_at,
+                    {clear_embedding_sql}
+                    owner_subject = EXCLUDED.owner_subject,
+                    workspace = EXCLUDED.workspace,
+                    visibility = EXCLUDED.visibility,
+                    source_agent = EXCLUDED.source_agent,
+                    source_session = EXCLUDED.source_session
+                WHERE {_acl_scope_sql(table)}
+                RETURNING id
+                """,
+                (node.id, json.dumps(data), _iso(node.updated_at), *identity),
+            )
         self._require_returning(cur, (node.id,))
 
     def add_fact(self, fact: Fact) -> None:
@@ -1610,6 +1889,46 @@ class PostgresMemoryStore:
                 identity = self._row_identity_values(
                     context, visibility=visibility or "workspace"
                 )
+                payload_dict = {
+                    "raw_text": raw_text,
+                    "capture_document_id": document_id,
+                    "trust_tier": int(trust_tier),
+                    "source": (getattr(para, "source", "") or "")[:200],
+                    "created_at": now_iso,
+                    "last_observed_at": now_iso,
+                    "observation_count": 1,
+                }
+                if self._sync_capture_policy.mode == "required":
+                    cur.execute(
+                        f"SELECT data FROM memplex_paragraphs "
+                        f"WHERE {_acl_scope_sql('memplex_paragraphs')} AND id = %s FOR UPDATE",
+                        (row_id,),
+                    )
+                    existing_row = cur.fetchone()
+                    if existing_row is not None:
+                        existing_data = (
+                            existing_row[0]
+                            if isinstance(existing_row[0], dict)
+                            else _json.loads(existing_row[0])
+                        )
+                        merged_payload = _merge_reobserved_paragraph_payload(
+                            existing_data, payload_dict
+                        )
+                        self._bind_local_sync_context(
+                            cur,
+                            "paragraph",
+                            row_id,
+                            _paragraph_sync_payload(row_id, merged_payload),
+                        )
+                        cur.execute(
+                            "UPDATE memplex_paragraphs SET data = %s::jsonb, updated_at = %s "
+                            f"WHERE {_acl_scope_sql('memplex_paragraphs')} AND id = %s",
+                            (_json.dumps(merged_payload), now, row_id),
+                        )
+                        continue
+                self._bind_local_sync_context(
+                    cur, "paragraph", row_id, _paragraph_sync_payload(row_id, payload_dict)
+                )
                 cur.execute(
                     """
                     INSERT INTO memplex_paragraphs
@@ -1640,28 +1959,39 @@ class PostgresMemoryStore:
                     """,
                     (
                         row_id,
-                        _json.dumps(
-                            {
-                                "raw_text": raw_text,
-                                "capture_document_id": document_id,
-                                "trust_tier": int(trust_tier),
-                                "source": (getattr(para, "source", "") or "")[:200],
-                                "created_at": now_iso,
-                                "last_observed_at": now_iso,
-                                "observation_count": 1,
-                            }
-                        ),
+                        _json.dumps(payload_dict),
                         now,
                         *identity,
                     ),
                 )
             self._enforce_tier2_paragraph_cap(cur)
 
-    @staticmethod
-    def _enforce_tier2_paragraph_cap(cur: Any) -> None:
+    def _enforce_tier2_paragraph_cap(self, cur: Any) -> None:
         """ADR-013 F2b write-side: bound unconsolidated tier<=2 paragraphs when capped."""
         cap = trust_tier2_cap()
         if cap <= 0:
+            return
+        if self._sync_capture_policy.mode == "required":
+            cur.execute(
+                f"""
+                SELECT id
+                FROM memplex_paragraphs
+                WHERE {_acl_scope_sql('memplex_paragraphs')}
+                  AND COALESCE((data->>'trust_tier')::int, 3) <= 2
+                  AND COALESCE(data->>'consolidated_into', '') = ''
+                ORDER BY COALESCE(data->>'created_at', updated_at::text, '') DESC, id DESC
+                OFFSET %s
+                FOR UPDATE
+                """,
+                (cap,),
+            )
+            for (doomed_id,) in cur.fetchall():
+                self._bind_local_sync_context(cur, "paragraph", doomed_id, {})
+                cur.execute(
+                    f"DELETE FROM memplex_paragraphs WHERE {_acl_scope_sql('memplex_paragraphs')} "
+                    "AND id = %s",
+                    (doomed_id,),
+                )
             return
         cur.execute(
             f"""
@@ -1699,16 +2029,10 @@ class PostgresMemoryStore:
         return dict(payload)
 
     def delete_paragraph(self, para_id: str) -> bool:
-        """Delete one raw-paragraph row (ADR-013 Stage 3 privacy path).
-
-        Local paragraph capture is NOT registered here (unlike typed
-        deletes): memplex_paragraphs has no sync capture trigger yet, so
-        the deletion does not emit an outbound event — the inbound side
-        (postgres_sync) applies paragraph tombstones from peers. Local
-        paragraph capture lands with the Phase-B trigger migration.
-        """
+        """Delete one raw-paragraph row (emits outbound sync tombstone via Migration 0008)."""
         context = self._authorization_context()
         with self._pool_manager.transaction(self._bind_transaction_scope, context) as (_, cur):
+            self._bind_local_sync_context(cur, "paragraph", para_id, {})
             cur.execute(
                 f"DELETE FROM memplex_paragraphs WHERE {_acl_scope_sql('memplex_paragraphs')}"
                 " AND id = %s RETURNING id",
@@ -1734,6 +2058,29 @@ class PostgresMemoryStore:
             return 0
         context = self._authorization_context()
         with self._pool_manager.transaction(self._bind_transaction_scope, context) as (_, cur):
+            if self._sync_capture_policy.mode == "required":
+                cur.execute(
+                    f"SELECT id, data FROM memplex_paragraphs WHERE {_acl_scope_sql()} "
+                    "AND id = ANY(%s) ORDER BY id FOR UPDATE",
+                    (unique_ids,),
+                )
+                updated = 0
+                for pid, raw_data in cur.fetchall():
+                    payload = dict(raw_data if isinstance(raw_data, dict) else json.loads(raw_data))
+                    payload["premise_superseded"] = stamp
+                    if superseded_by:
+                        payload["superseded_by"] = superseded_by
+                    self._bind_local_sync_context(
+                        cur, "paragraph", pid, _paragraph_sync_payload(pid, payload)
+                    )
+                    cur.execute(
+                        "UPDATE memplex_paragraphs SET data = %s::jsonb "
+                        f"WHERE {_acl_scope_sql()} AND id = %s RETURNING id",
+                        (json.dumps(payload), pid),
+                    )
+                    if cur.fetchone() is not None:
+                        updated += 1
+                return updated
             if superseded_by:
                 cur.execute(
                     "UPDATE memplex_paragraphs "
@@ -1809,13 +2156,33 @@ class PostgresMemoryStore:
         updated = 0
         with self._pool_manager.transaction(self._bind_transaction_scope, context) as (_, cur):
             for pid, target in pairs:
-                cur.execute(
-                    "UPDATE memplex_paragraphs "
-                    "SET data = jsonb_set(COALESCE(data, '{}'::jsonb), '{consolidated_into}', "
-                    f"to_jsonb(%s::text), true) WHERE {_acl_scope_sql()} "
-                    "AND id = %s RETURNING id",
-                    (target, pid),
-                )
+                if self._sync_capture_policy.mode == "required":
+                    cur.execute(
+                        f"SELECT data FROM memplex_paragraphs WHERE {_acl_scope_sql()} "
+                        "AND id = %s FOR UPDATE",
+                        (pid,),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        continue
+                    payload = dict(row[0] if isinstance(row[0], dict) else json.loads(row[0]))
+                    payload["consolidated_into"] = target
+                    self._bind_local_sync_context(
+                        cur, "paragraph", pid, _paragraph_sync_payload(pid, payload)
+                    )
+                    cur.execute(
+                        "UPDATE memplex_paragraphs SET data = %s::jsonb "
+                        f"WHERE {_acl_scope_sql()} AND id = %s RETURNING id",
+                        (json.dumps(payload), pid),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE memplex_paragraphs "
+                        "SET data = jsonb_set(COALESCE(data, '{}'::jsonb), '{consolidated_into}', "
+                        f"to_jsonb(%s::text), true) WHERE {_acl_scope_sql()} "
+                        "AND id = %s RETURNING id",
+                        (target, pid),
+                    )
                 if cur.fetchone() is not None:
                     updated += 1
         return updated
@@ -1827,6 +2194,23 @@ class PostgresMemoryStore:
             return 0
         context = self._authorization_context()
         with self._pool_manager.transaction(self._bind_transaction_scope, context) as (_, cur):
+            if self._sync_capture_policy.mode == "required":
+                cur.execute(
+                    f"SELECT id FROM memplex_paragraphs WHERE {_acl_scope_sql()} "
+                    "AND id = ANY(%s) ORDER BY id FOR UPDATE",
+                    (unique_ids,),
+                )
+                deleted = 0
+                for (pid,) in cur.fetchall():
+                    self._bind_local_sync_context(cur, "paragraph", pid, {})
+                    cur.execute(
+                        f"DELETE FROM memplex_paragraphs WHERE {_acl_scope_sql()} "
+                        "AND id = %s RETURNING id",
+                        (pid,),
+                    )
+                    if cur.fetchone() is not None:
+                        deleted += 1
+                return deleted
             cur.execute(
                 f"DELETE FROM memplex_paragraphs WHERE {_acl_scope_sql()} "
                 "AND id = ANY(%s) RETURNING id",
@@ -2077,73 +2461,176 @@ class PostgresMemoryStore:
 
     # ── Retrieval ───────────────────────────────────────────────────
 
-    def vector_search(self, text: str, top_k: int = 5) -> list[SearchResult]:
-        """Hybrid search: tsvector full-text + optional pgvector cosine.
-
-        Functions and Facts share a bounded lexical leg (strict
-        ``plainto_tsquery`` first, with a stopword-stripped OR ``to_tsquery``
-        fallback when natural-language framing yields zero strict hits). The
-        optional pgvector leg searches only Functions; Reciprocal Rank Fusion
-        (RRF) merges the two legs. Current-state authorization still belongs
-        to the service/runtime before any candidate reaches model context.
-        """
-        if top_k <= 0:
+    def _cjk_lexical_fallback(
+        self, text: str, fetch_limit: int, *, include_preferences: bool
+    ) -> list[tuple[Any, ...]]:
+        """Bounded, ACL-scoped CJK bigram ILIKE + BM25 fallback when tsvector returns 0 hits."""
+        patterns = _cjk_like_patterns(text)
+        if not patterns:
             return []
-        fetch_limit = top_k * 4 if trust_quota() >= 0 else top_k * 2
-        # --- tsvector leg (always runs) ---
+        like_clause_f = " OR ".join("f.data::text ILIKE %s" for _ in patterns)
+        like_clause_fact = " OR ".join("fact.data::text ILIKE %s" for _ in patterns)
+        sql_parts = [
+            (
+                f"(SELECT f.id, f.data, 0.0::float AS score, 'function' AS row_kind "
+                f"FROM memplex_functions f WHERE {_acl_scope_sql('f')} AND ({like_clause_f}) "
+                "ORDER BY f.updated_at DESC NULLS LAST, f.id LIMIT %s)"
+            ),
+            (
+                f"(SELECT fact.id, fact.data, 0.0::float AS score, 'fact' AS row_kind "
+                f"FROM memplex_facts fact WHERE {_acl_scope_sql('fact')} AND ({like_clause_fact}) "
+                f"AND NOT EXISTS (SELECT 1 FROM memplex_functions shadow "
+                f"WHERE shadow.id = fact.id AND {_acl_scope_sql('shadow')}) "
+                "ORDER BY fact.updated_at DESC NULLS LAST, fact.id LIMIT %s)"
+            ),
+        ]
+        params: list[Any] = [*patterns, fetch_limit, *patterns, fetch_limit]
+        if include_preferences:
+            like_clause_pref = " OR ".join("pref.data::text ILIKE %s" for _ in patterns)
+            sql_parts.append(
+                f"(SELECT pref.id, pref.data, 0.0::float AS score, 'preference' AS row_kind "
+                f"FROM memplex_preferences pref WHERE {_acl_scope_sql('pref')} AND ({like_clause_pref}) "
+                f"AND NOT EXISTS (SELECT 1 FROM memplex_functions shadow "
+                f"WHERE shadow.id = pref.id AND {_acl_scope_sql('shadow')}) "
+                f"AND NOT EXISTS (SELECT 1 FROM memplex_facts shadow_fact "
+                f"WHERE shadow_fact.id = pref.id AND {_acl_scope_sql('shadow_fact')}) "
+                "ORDER BY pref.updated_at DESC NULLS LAST, pref.id LIMIT %s)"
+            )
+            params.extend([*patterns, fetch_limit])
+        sql = " UNION ALL ".join(sql_parts)
+        cur = self._execute(sql, tuple(params), commit=False)
+        raw_rows = cur.fetchall()
+        cur.close()
+        if not raw_rows:
+            return []
+        candidates: dict[str, tuple[str, dict[str, Any], str, str]] = {}
+        for row_id, raw_data, _score, row_kind in raw_rows:
+            data = raw_data if isinstance(raw_data, dict) else json.loads(raw_data)
+            if not isinstance(data, dict):
+                continue
+            body = _cjk_row_body(str(row_kind), data)
+            if body.strip():
+                candidates[str(row_id)] = (str(row_id), data, str(row_kind), body)
+        if not candidates:
+            return []
+        ranked = local_bm25_search(
+            text=text,
+            functions=cast(dict[str, Function], candidates),
+            text_factory=lambda item: cast(tuple[str, dict[str, Any], str, str], item)[3],
+            top_k=fetch_limit,
+        )
+        return [
+            (
+                cast(tuple[str, dict[str, Any], str, str], item)[0],
+                cast(tuple[str, dict[str, Any], str, str], item)[1],
+                score / (score + 1.0),
+                cast(tuple[str, dict[str, Any], str, str], item)[2],
+            )
+            for item, _body, score in ranked
+        ]
+
+    def _run_lexical_leg(
+        self, text: str, fetch_limit: int, *, include_preferences: bool
+    ) -> list[tuple[Any, ...]]:
+        """Execute strict plainto_tsquery, then relaxed OR / CJK fallbacks on 0 hits."""
+        limit_tuple = (
+            (fetch_limit, fetch_limit, fetch_limit, fetch_limit)
+            if include_preferences
+            else (fetch_limit, fetch_limit, fetch_limit)
+        )
         cur = self._execute(
-            _lexical_union_sql("plainto_tsquery"),
-            (text, fetch_limit, fetch_limit, fetch_limit),
+            _lexical_union_sql("plainto_tsquery", include_preferences=include_preferences),
+            (text, *limit_tuple),
             commit=False,
         )
-        tsv_rows = cur.fetchall()
+        tsv_rows = list(cur.fetchall())
         cur.close()
         if not tsv_rows:
             relaxed_expr = _relaxed_tsquery_expr(text)
             if relaxed_expr is not None:
                 try:
                     cur = self._execute(
-                        _lexical_union_sql("to_tsquery"),
-                        (relaxed_expr, fetch_limit, fetch_limit, fetch_limit),
+                        _lexical_union_sql("to_tsquery", include_preferences=include_preferences),
+                        (relaxed_expr, *limit_tuple),
                         commit=False,
                     )
-                    tsv_rows = cur.fetchall()
+                    tsv_rows = list(cur.fetchall())
                     cur.close()
                 except Exception as exc:  # noqa: BLE001 - logged degradation path
                     logger.debug("relaxed lexical fallback failed: %s", exc)
-
-        # --- pgvector leg (only when enabled + embedder available) ---
-        vec_rows = []
-        qvec: Sequence[float] | None = None
-        if self._vector_dim > 0 and self._embedder is not None:
+        if not tsv_rows and _CJK_CHAR_RE.search(text):
             try:
-                embed_query = getattr(self._embedder, "embed_query", None)
-                qvec = embed_query(text) if callable(embed_query) else self._embedder.embed(text)
-                if qvec and len(qvec) == self._vector_dim:
-                    cur = self._execute(
-                        f"""
-                        SELECT id, data, 1 - (embedding <=> %s::vector) AS score
-                        FROM memplex_functions
-                        WHERE {_acl_scope_sql()}
-                          AND embedding IS NOT NULL
-                        ORDER BY embedding <=> %s::vector
-                        LIMIT %s
-                        """,
-                        (str(list(qvec)), str(list(qvec)), fetch_limit),
-                        commit=False,
-                    )
-                    vec_rows = cur.fetchall()
-                    cur.close()
+                tsv_rows = self._cjk_lexical_fallback(
+                    text, fetch_limit, include_preferences=include_preferences
+                )
             except Exception as exc:  # noqa: BLE001 - logged degradation path
-                logger.debug("pgvector search leg failed, using tsv only: %s", exc)
+                logger.debug("CJK lexical fallback failed: %s", exc)
+        return tsv_rows
 
+    def _run_native_vector_leg(
+        self, text: str, fetch_limit: int, *, include_preferences: bool
+    ) -> tuple[list[tuple[Any, ...]], Sequence[float] | None]:
+        """Execute native pgvector cosine ANN search over Functions, Facts, and Preferences."""
+        if self._vector_dim <= 0 or self._embedder is None:
+            return [], None
+        qvec: Sequence[float] | None = None
+        try:
+            embed_query = getattr(self._embedder, "embed_query", None)
+            qvec = embed_query(text) if callable(embed_query) else self._embedder.embed(text)
+            if qvec and len(qvec) == self._vector_dim:
+                vec_lit = str(list(qvec))
+                params: tuple[Any, ...] = (
+                    (vec_lit, vec_lit, fetch_limit, vec_lit, vec_lit, fetch_limit, vec_lit, vec_lit, fetch_limit, fetch_limit)
+                    if include_preferences
+                    else (vec_lit, vec_lit, fetch_limit, vec_lit, vec_lit, fetch_limit, fetch_limit)
+                )
+                cur = self._execute(
+                    _vector_union_sql(include_preferences=include_preferences),
+                    params,
+                    commit=False,
+                )
+                rows = [
+                    row
+                    for row in cur.fetchall()
+                    if row[2] is not None
+                    and math.isfinite(float(row[2]))
+                    and float(row[2]) > 0.0
+                ]
+                cur.close()
+                return rows, qvec
+        except Exception as exc:  # noqa: BLE001 - logged degradation path
+            logger.debug("pgvector search leg failed, using tsv only: %s", exc)
+        return [], qvec
+
+    def vector_search(self, text: str, top_k: int = 5) -> list[SearchResult]:
+        """Hybrid search: tsvector/CJK full-text + native pgvector cosine.
+
+        Functions, Facts, and (by default via ``MEMPLEX_PG_PREFERENCE_FUSION``)
+        Preferences share bounded, ACL-scoped lexical (strict
+        ``plainto_tsquery`` -> relaxed OR ``to_tsquery`` -> CJK bigram BM25)
+        and native pgvector ANN legs (Migration 0008); Reciprocal Rank Fusion
+        (RRF) merges both legs. Current-state authorization still belongs to
+        the service/runtime before any candidate reaches model context.
+        """
+        if top_k <= 0:
+            return []
+        fetch_limit = top_k * 4 if trust_quota() >= 0 else top_k * 2
+        include_prefs = pg_preference_fusion_enabled()
+        tsv_rows = self._run_lexical_leg(text, fetch_limit, include_preferences=include_prefs)
+        vec_rows, qvec = self._run_native_vector_leg(
+            text, fetch_limit, include_preferences=include_prefs
+        )
         # --- RRF merge + bounded forward supersession resolution ---
         base_hits = self._rrf_merge(tsv_rows, vec_rows, top_k)
         base_hits = self._append_superseded_targets(tsv_rows, vec_rows, base_hits, top_k=top_k)
-        base_hits = self._fuse_optional_pg_legs(text, base_hits, qvec, top_k=top_k)
+        base_hits = self._fuse_optional_pg_legs(
+            text, base_hits, qvec, top_k=top_k, include_prefs=include_prefs
+        )
         fusion = paragraph_fusion_mode()
-        if fusion not in {"primary", "mixed"}:
+        if fusion == "off":
             return base_hits
+        if fusion == "fallback":
+            return base_hits if base_hits else self.search_paragraphs(text, top_k=top_k)
         return self._fuse_paragraph_hits(text, base_hits, top_k=top_k, mode=fusion)
 
     @staticmethod
@@ -2268,15 +2755,30 @@ class PostgresMemoryStore:
                     misses.append((node_id, body, key))
         if not misses:
             return vectors
-        embed_batch = getattr(embedder, "encode_query_batch", None) or getattr(
-            embedder, "embed_query_batch", None
+        embed_batch = (
+            getattr(embedder, "embed_documents", None)
+            or (
+                getattr(embedder, "embed_batch", None)
+                if getattr(embedder, "is_dense", False)
+                else None
+            )
+            or getattr(embedder, "encode_query_batch", None)
+            or getattr(embedder, "embed_query_batch", None)
         )
-        embed_query = getattr(embedder, "embed_query", None)
+        embed_doc = (
+            getattr(embedder, "embed_document", None)
+            or (
+                getattr(embedder, "embed", None)
+                if getattr(embedder, "is_dense", False)
+                else None
+            )
+            or getattr(embedder, "embed_query", None)
+        )
         raw_vecs: list[list[float]] = []
         if callable(embed_batch):
             raw_vecs = [list(v) for v in embed_batch([body for _, body, _ in misses])]
         else:
-            embed_fn = embed_query if callable(embed_query) else embedder.embed
+            embed_fn = embed_doc if callable(embed_doc) else embedder.embed
             raw_vecs = [list(embed_fn(body)) for _, body, _ in misses]
         with self._typed_vec_lock:
             for (node_id, _body, key), vec in zip(misses, raw_vecs, strict=False):
@@ -2422,29 +2924,29 @@ class PostgresMemoryStore:
         qvec: Sequence[float] | None,
         *,
         top_k: int,
+        include_prefs: bool | None = None,
         k: int = 60,
     ) -> list[SearchResult]:
-        """Fuse opt-in PG preference / typed-dense legs without altering default SQL."""
-        include_prefs = pg_preference_fusion_enabled()
-        include_dense = pg_typed_dense_enabled() and self._embedder is not None
-        if not include_prefs and not include_dense:
+        """Fuse fallback in-process typed dense leg when pgvector is disabled (dim=0)."""
+        prefs_on = pg_preference_fusion_enabled() if include_prefs is None else include_prefs
+        # Native pgvector (dim > 0) already scores Functions, Facts, and
+        # Preferences in SQL via Migration 0008; keep the bounded in-process
+        # dense fallback only when pgvector is disabled (dim == 0).
+        include_dense = (
+            self._vector_dim <= 0
+            and pg_typed_dense_enabled()
+            and self._embedder is not None
+        )
+        if not include_dense:
             return base_hits
-        extra_legs: list[list[SearchResult]] = []
-        if include_prefs:
-            pref_hits = self.search_preferences(text, top_k=top_k)
-            if pref_hits:
-                extra_legs.append(pref_hits)
-        if include_dense:
-            dense_hits = self._typed_dense_hits(
-                text, qvec, top_k=top_k, include_preferences=include_prefs
-            )
-            if dense_hits:
-                extra_legs.append(dense_hits)
-        if not extra_legs:
+        dense_hits = self._typed_dense_hits(
+            text, qvec, top_k=top_k, include_preferences=prefs_on
+        )
+        if not dense_hits:
             return base_hits
         scores: dict[str, float] = {}
         by_id: dict[str, SearchResult] = {}
-        for leg in (base_hits, *extra_legs):
+        for leg in (base_hits, dense_hits):
             for rank, hit in enumerate(leg):
                 scores[hit.func_id] = scores.get(hit.func_id, 0.0) + 1.0 / (k + rank + 1)
                 # Preserve Function/Fact precedence from base_hits on cross-table ID collisions.
@@ -2767,7 +3269,7 @@ class PostgresMemoryStore:
             fid = row[0]
             scores[fid] = scores.get(fid, 0.0) + 1.0 / (k + rank + 1)
             if fid not in meta:
-                meta[fid] = (row[1], "function")
+                meta[fid] = (row[1], row[3] if len(row) > 3 else "function")
         ordered = sorted(scores.items(), key=lambda x: (-x[1], x[0]))
         results: list[SearchResult] = []
         for fid, score in ordered:
@@ -2775,8 +3277,13 @@ class PostgresMemoryStore:
             data = data if isinstance(data, dict) else json.loads(data)
             if is_premise_superseded_data(data):
                 continue
-            if (row_kind or data.get("memory_type")) == "fact":
+            resolved_kind = row_kind or data.get("memory_type")
+            if resolved_kind == "fact":
                 result = _fact_search_result(fid, data, score)
+                if result is None:
+                    continue
+            elif resolved_kind == "preference":
+                result = _preference_search_result(fid, data, score)
                 if result is None:
                     continue
             else:
@@ -3545,6 +4052,7 @@ class PostgresMemoryStore:
                 ("memplex_observations", "observation"),
                 ("memplex_facts", "fact"),
                 ("memplex_preferences", "preference"),
+                ("memplex_paragraphs", "paragraph"),
             ):
                 cur.execute(
                     f"SELECT id FROM {table_name} WHERE {_acl_scope_sql(table_name)} "

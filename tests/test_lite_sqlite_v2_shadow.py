@@ -132,6 +132,7 @@ def test_hook_swallows_collector_failure(tmp_path, monkeypatch):
     from memplex.service import MemplexService
     from memplex.storage.lite import sqlite_v2
 
+    monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
     monkeypatch.setenv("MEMPLEX_LITE_SQLITE_SHADOW", "1")
     monkeypatch.setattr(
         sqlite_v2,
@@ -160,6 +161,7 @@ def test_end_to_end_shadow_matches_pair(tmp_path, monkeypatch, capsys):
     from memplex.config import MemplexConfig
     from memplex.service import MemplexService
 
+    monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
     monkeypatch.setenv("MEMPLEX_LITE_SQLITE_SHADOW", "1")
     store_dir = tmp_path / "s.sqlite3"
     config = MemplexConfig()
@@ -189,6 +191,7 @@ def test_authority_read_reconstructs_pair(tmp_path, monkeypatch):
     from memplex.config import MemplexConfig
     from memplex.service import MemplexService
 
+    monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
     monkeypatch.setenv("MEMPLEX_LITE_SQLITE_SHADOW", "1")
     store_dir = tmp_path / "s.sqlite3"
     config = MemplexConfig()

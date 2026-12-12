@@ -89,11 +89,14 @@ def build_query_explanation(
         elif name == "orchestrated_fanout":
             # Key present only when orchestration actually ran, so the
             # empty-trace default stays exactly {"paths": []}.
-            retrieval["orchestrated_fanout"] = {
+            fanout_info: dict[str, Any] = {
                 "sub_queries": stage.get("sub_queries", 0),
                 "fanout_budget": stage.get("fanout_budget"),
                 "note": stage.get("note"),
             }
+            if stage.get("trigger") is not None:
+                fanout_info["trigger"] = stage["trigger"]
+            retrieval["orchestrated_fanout"] = fanout_info
         elif name == "namespace_filter":
             filters.append(
                 {

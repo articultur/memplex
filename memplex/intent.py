@@ -225,6 +225,18 @@ SCOPE_KEYWORDS: dict[QueryScope, list[str]] = {
 }
 
 
+def _scope_keyword_matches(keyword: str, text: str) -> bool:
+    """Match CJK keywords by substring and ASCII keywords at word starts.
+
+    Bare substring matching caused English suffixes like ``-cally`` in
+    ``typically`` / ``automatically`` / ``specifically`` to match ``"call"``
+    and misroute unrelated queries into :attr:`QueryScope.RELATION`.
+    """
+    if not keyword.isascii():
+        return keyword in text
+    return re.search(rf"\b{re.escape(keyword)}", text) is not None
+
+
 def detect_scope_by_keywords(text: str) -> QueryScope:
     """Map a query string to a :class:`QueryScope` via keyword scoring.
 
@@ -242,7 +254,10 @@ def detect_scope_by_keywords(text: str) -> QueryScope:
     for neg in NEGATION_PREFIXES:
         cleaned = cleaned.replace(neg, " ")
 
-    scores = {scope: sum(1 for k in kw if k in cleaned) for scope, kw in SCOPE_KEYWORDS.items()}
+    scores = {
+        scope: sum(1 for k in kw if _scope_keyword_matches(k, cleaned))
+        for scope, kw in SCOPE_KEYWORDS.items()
+    }
     max_score = max(scores.values())
     if max_score == 0:
         return QueryScope.IMMEDIATE
@@ -318,3 +333,41 @@ def is_preference_query(text: str) -> bool:
     if not text or not text.strip():
         return False
     return bool(_PREFERENCE_QUERY_EN_RE.search(text) or _PREFERENCE_QUERY_ZH_RE.search(text))
+
+
+# ── Multi-session / cross-time intent & adaptive orchestration gate ───
+
+_MULTI_SESSION_EN_RE = re.compile(
+    r"\b(?:compare|comparison|between\s+\w+\s+and|both\s+of|across\s+(?:my|the|all|our)|"
+    r"over\s+(?:time|the\s+(?:past|last))|changed\s+(?:from|since)|timeline|history\s+of|"
+    r"previously\s+and|earlier\s+and|which\s+(?:one|of)\s+(?:did|was|had|came)\s+"
+    r"(?:first|earlier|later|before|after)|what\s+all|"
+    r"all\s+the\s+(?:things|places|books|movies|trips|projects|events|times|restaurants|cities))\b",
+    re.IGNORECASE,
+)
+
+_MULTI_SESSION_ZH_RE = re.compile(
+    r"对比|比较|跨会话|历次|变化|时间线|之前和现在|分别|先后|所有(?:的)?(?:项目|计划|活动|记录|书|地方)"
+)
+
+
+def is_multi_session_query(text: str) -> bool:
+    """Return True when *text* requires synthesizing or comparing across sessions."""
+    if not text or not text.strip():
+        return False
+    return bool(_MULTI_SESSION_EN_RE.search(text) or _MULTI_SESSION_ZH_RE.search(text))
+
+
+def classify_orchestration_trigger(text: str) -> str | None:
+    """Return the upfront adaptive-orchestration trigger reason, or ``None``.
+
+    Simple single-hop queries return ``None`` so they skip LLM decomposition
+    and PAR unless post-first-pass local retrieval returns low confidence.
+    """
+    if is_counting_query(text):
+        return "counting"
+    if is_preference_query(text):
+        return "preference"
+    if is_multi_session_query(text):
+        return "multi_session"
+    return None

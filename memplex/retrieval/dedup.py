@@ -277,6 +277,11 @@ class MemoryDeduplicator:
 
         inner = getattr(self.embedder, "_embedder", self.embedder)
         if type(inner) is not _SimpleTFIDFEmbedder:
+            embed_docs = getattr(self.embedder, "embed_documents", None)
+            if callable(embed_docs):
+                return embed_docs(texts)
+            if getattr(self.embedder, "is_dense", False):
+                return self.embedder.embed_batch(texts)
             embed_query_batch = getattr(self.embedder, "embed_query_batch", None)
             if callable(embed_query_batch):
                 return embed_query_batch(texts)

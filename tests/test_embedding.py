@@ -308,3 +308,193 @@ def test_concurrent_embeds_serialize_backend_calls():
         assert not t.is_alive(), "concurrent embeds deadlocked"
     assert not errors
     assert backend.max_in_flight == 1, "backend calls must be serialized"
+
+
+def test_local_onnx_true_batch_cls_pooling_query_prefix_and_dir_discovery(monkeypatch, tmp_path):
+    """P0: _LocalONNXEmbedder supports true padded batch inference, CLS pooling
+    for BGE models, query prefixes, directory discovery, and is_dense."""
+    import numpy as np
+
+    model_dir = tmp_path / "bge-small-onnx"
+    model_dir.mkdir()
+    (model_dir / "model_quantized.onnx").write_bytes(b"fake")
+    (model_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    run_shapes: list[tuple[int, int]] = []
+    seen_texts: list[str] = []
+
+    class _FakeInput:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _BatchedSession:
+        def __init__(self, model_path: str, providers: list[str]) -> None:
+            self.model_path = model_path
+
+        def get_inputs(self):
+            return [_FakeInput("input_ids"), _FakeInput("attention_mask"), _FakeInput("token_type_ids")]
+
+        def run(self, _output_names, inputs):
+            ids = inputs["input_ids"]
+            run_shapes.append(tuple(ids.shape))
+            batch, seq = ids.shape
+            # 3D token embeddings: token 0 (CLS) carries distinct values from token 1+
+            out = np.zeros((batch, seq, 4), dtype=float)
+            for b in range(batch):
+                out[b, 0, :] = [1.0, float(b + 1), 0.0, 0.0]
+                if seq > 1:
+                    out[b, 1:, :] = [0.0, 0.0, 1.0, 0.0]
+            return [out]
+
+    class _VarLenTokenizer:
+        @classmethod
+        def from_file(cls, _path: str):
+            return cls()
+
+        def encode(self, text: str):
+            seen_texts.append(text)
+            tokens = [101] + [idx + 10 for idx, _ in enumerate(text.split())] + [102]
+            return types.SimpleNamespace(ids=tokens)
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.InferenceSession = _BatchedSession
+    fake_tokenizers = types.ModuleType("tokenizers")
+    fake_tokenizers.Tokenizer = _VarLenTokenizer
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "tokenizers", fake_tokenizers)
+    monkeypatch.delenv("MEMPLEX_LOCAL_ONNX_MODEL", raising=False)
+    monkeypatch.setenv("MEMPLEX_LOCAL_ONNX_DIR", str(model_dir))
+    monkeypatch.setenv("MEMPLEX_LOCAL_ONNX_QUERY_PREFIX", "Represent: ")
+
+    svc = EmbeddingService(model="default", dimension=4)
+    assert svc.is_dense is True
+    assert svc.backend_kind == "local_onnx"
+    assert svc._embedder.pooling == "cls"  # auto-detected from bge directory name
+
+    vecs = svc.embed_batch(["short", "a much longer sentence here"], batch_size=8)
+    assert len(vecs) == 2
+    assert run_shapes == [(2, 7)], "variable-length texts must run in one padded batch"
+    # CLS pooling ignores token 1..N (dim 2 stays 0.0)
+    assert vecs[0][2] == 0.0 and vecs[1][2] == 0.0
+
+    qvecs = svc.embed_query_batch(["my query", "second query"])
+    assert len(qvecs) == 2
+    assert seen_texts[-2:] == ["Represent: my query", "Represent: second query"]
+
+
+def test_local_onnx_batch_falls_back_for_static_batch1_exports(monkeypatch, tmp_path):
+    """If an ONNX model rejects batch > 1, encode_batch falls back to per-item encode."""
+    import numpy as np
+
+    model_path = tmp_path / "static.onnx"
+    model_path.write_bytes(b"fake")
+    (tmp_path / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    class _FakeInput:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _StaticBatch1Session:
+        def __init__(self, model_path: str, providers: list[str]) -> None:
+            self.model_path = model_path
+            self.providers = providers
+
+        def get_inputs(self):
+            return [_FakeInput("input_ids")]
+
+        def run(self, _output_names, inputs):
+            ids = inputs["input_ids"]
+            if ids.shape[0] != 1:
+                raise RuntimeError("Got invalid dimensions for input: batch expected 1")
+            return [np.array([[1.0, 0.0, 0.0, 0.0]])]
+
+    class _Tok:
+        @classmethod
+        def from_file(cls, _path: str):
+            return cls()
+
+        def encode(self, _text: str):
+            return types.SimpleNamespace(ids=[1, 2])
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.InferenceSession = _StaticBatch1Session
+    fake_tokenizers = types.ModuleType("tokenizers")
+    fake_tokenizers.Tokenizer = _Tok
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "tokenizers", fake_tokenizers)
+
+    svc = EmbeddingService(model=f"local-onnx:{model_path}", dimension=4)
+    out = svc.embed_batch(["one", "two", "three"])
+    assert out == [[1.0, 0.0, 0.0, 0.0]] * 3
+    assert EmbeddingService(model="default", dimension=4).is_dense is False
+
+
+def test_local_onnx_uses_tokenizer_pad_id_and_keeps_documents_unprefixed(monkeypatch, tmp_path):
+    """RoBERTa/XLM-R models use pad_id=1 (not 0), and asymmetric query_prefix
+    must apply ONLY to queries — never to Lite VectorIndex document backfills."""
+    import numpy as np
+
+    from memplex.storage.lite.vector_index import VectorSearchIndex
+
+    model_dir = tmp_path / "xlmr-e5"
+    model_dir.mkdir()
+    (model_dir / "model_quantized.onnx").write_bytes(b"fake")
+    (model_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    captured_ids: list[list[list[int]]] = []
+    seen_texts: list[str] = []
+
+    class _FakeInput:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _Session:
+        def __init__(self, model_path: str, providers: list[str]) -> None:
+            self.model_path = model_path
+
+        def get_inputs(self):
+            return [_FakeInput("input_ids"), _FakeInput("attention_mask")]
+
+        def run(self, _output_names, inputs):
+            ids = inputs["input_ids"]
+            captured_ids.append(ids.tolist())
+            batch = ids.shape[0]
+            return [np.tile(np.array([[1.0, 0.0, 0.0, 0.0]]), (batch, 1))]
+
+    class _XlmrTok:
+        @classmethod
+        def from_file(cls, _path: str):
+            return cls()
+
+        def token_to_id(self, tok: str):
+            return 1 if tok == "<pad>" else None
+
+        def encode(self, text: str):
+            seen_texts.append(text)
+            return types.SimpleNamespace(ids=[0] + [10 + i for i, _ in enumerate(text.split())] + [2])
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.InferenceSession = _Session
+    fake_tokenizers = types.ModuleType("tokenizers")
+    fake_tokenizers.Tokenizer = _XlmrTok
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "tokenizers", fake_tokenizers)
+    monkeypatch.setenv("MEMPLEX_LOCAL_ONNX_MODEL", str(model_dir))
+    monkeypatch.setenv("MEMPLEX_LOCAL_ONNX_QUERY_PREFIX", "query: ")
+
+    svc = EmbeddingService(model="default", dimension=4)
+    assert svc._embedder._pad_token_id == 1
+
+    # Batch padding uses tokenizer's <pad> ID (1), not 0.
+    svc.embed_documents(["short", "a much longer document here"])
+    assert captured_ids[-1][0][-4:] == [1, 1, 1, 1]
+    assert seen_texts[-2:] == ["short", "a much longer document here"]
+
+    # VectorSearchIndex embeds documents WITHOUT query_prefix and queries WITH query_prefix.
+    seen_texts.clear()
+    index = VectorSearchIndex()
+    index.set_embedder(svc)
+    index.search([("d1", "flat in Vienna"), ("d2", "matcha tea")], "where do I live", top_k=2)
+    assert "query: where do I live" in seen_texts
+    assert "flat in Vienna" in seen_texts
+    assert "query: flat in Vienna" not in seen_texts

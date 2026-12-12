@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+import os
 import sqlite3
 import uuid
 from copy import deepcopy
@@ -26,6 +27,7 @@ from memplex.models import (
 from memplex.storage import create_store
 from memplex.storage.lite import durability as durability_module
 from memplex.storage.lite.durability import LitePair, LiteStorageIntegrityError, _pair_record
+from memplex.storage.lite.sqlite_v2 import sqlite_v2_path_for
 from memplex.storage.lite.store import LiteMemoryStore
 from memplex.sync_protocol import (
     SyncBatchResult,
@@ -38,11 +40,68 @@ from memplex.sync_protocol import (
     SyncVersion,
 )
 
+_BEHAVIORAL_DUAL_MODE_TESTS = frozenset(
+    {
+        "test_custom_store_sidecars_are_isolated",
+        "test_public_merge_rejects_duplicate_node_and_edge_batch_before_commit",
+        "test_public_mutation_validates_model_discriminators_before_commit",
+        "test_public_mutation_rejects_non_string_provenance_member_before_decision",
+        "test_peer_commit_is_observed_by_preopened_reader_and_fts",
+        "test_returned_object_and_input_are_detached",
+        "test_nested_input_and_all_public_read_outputs_are_detached",
+        "test_mixed_annotation_is_one_pair_commit_or_zero_commit",
+        "test_two_preopened_processes_preserve_both_adds",
+        "test_two_preopened_processes_add_and_merge_preserve_both_nodes",
+        "test_two_preopened_processes_access_is_exactly_additive",
+        "test_two_preopened_processes_clear_and_add_is_a_legal_serial_order",
+        "test_two_preopened_processes_typed_writes_preserve_both_nodes",
+        "test_compaction_snapshot_generation_rejects_peer_write_without_overwrite",
+        "test_invalid_model_target_is_rejected_before_journal_and_restores_base",
+        "test_non_finite_target_numbers_are_rejected_before_durable_decision",
+        "test_invalid_graph_edge_target_is_rejected_before_journal",
+        "test_factory_explicit_lite_path_never_falls_back_after_constructor_error",
+        "test_fts_sidecar_converges_after_peer_removal_or_replacement",
+        "test_corrupt_fts_sidecar_is_rebuilt_from_committed_pair",
+        "test_factory_propagates_lite_integrity_error",
+    }
+)
+
+
+def _authoritative_bytes(memory_path: Path) -> tuple[bytes, bytes]:
+    """Snapshot authoritative persistence bytes for JSON pair or SQLite rw mode."""
+    if os.environ.get("MEMPLEX_LITE_SQLITE_AUTHORITY") == "rw":
+        db_path = sqlite_v2_path_for(memory_path)
+        wal_path = db_path.with_name(f"{db_path.name}-wal")
+        assert db_path.exists(), f"missing rw authority db at {db_path}"
+        return (
+            db_path.read_bytes(),
+            wal_path.read_bytes() if wal_path.exists() else b"",
+        )
+    changelog_path = (
+        memory_path.parent / "changelog.json"
+        if memory_path.name == "memory.json"
+        else memory_path.with_name(f"{memory_path.stem}.changelog.json")
+    )
+    return (memory_path.read_bytes(), changelog_path.read_bytes())
+
 
 @pytest.fixture(autouse=True)
-def _isolate_factory_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """让 factory 回退路径始终位于 pytest 临时目录，绝不触及用户默认库。"""
+def _isolate_factory_home(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """让 factory 回退路径始终位于 pytest 临时目录，绝不触及用户默认库。
+
+    Tests in this file that explicitly hand-craft JSON pair envelopes,
+    journals, or historical G002 JSON files verify the JSON-pair wire protocol
+    and therefore clear ``MEMPLEX_LITE_SQLITE_AUTHORITY``; storage-level
+    behavioral durability tests in ``_BEHAVIORAL_DUAL_MODE_TESTS`` honor
+    whatever authority mode is active (and key ones explicitly parametrize
+    both ``json`` and ``rw``).
+    """
     monkeypatch.setenv("HOME", str(tmp_path / "isolated-home"))
+    base_name = request.node.originalname or request.node.name
+    if base_name not in _BEHAVIORAL_DUAL_MODE_TESTS:
+        monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
 
 
 def _source() -> SourceDocument:
@@ -383,14 +442,27 @@ def test_generation_mismatch_without_journal_fails_closed(tmp_path: Path) -> Non
         LiteMemoryStore(path)
 
 
-def test_custom_store_sidecars_are_isolated(tmp_path: Path) -> None:
+@pytest.mark.parametrize("authority", ("json", "rw"))
+def test_custom_store_sidecars_are_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authority: str
+) -> None:
+    if authority == "rw":
+        monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    else:
+        monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
     left = LiteMemoryStore(tmp_path / "a.json")
     right = LiteMemoryStore(tmp_path / "b.json")
     left.add(_function("a"), _source())
     right.add(_function("b"), _source())
-    assert (tmp_path / "a.changelog.json").exists()
-    assert (tmp_path / "b.changelog.json").exists()
+    if authority == "rw":
+        assert (tmp_path / "a.shadow_v2.sqlite3").exists()
+        assert (tmp_path / "b.shadow_v2.sqlite3").exists()
+        assert not (tmp_path / "shadow_v2.sqlite3").exists()
+    else:
+        assert (tmp_path / "a.changelog.json").exists()
+        assert (tmp_path / "b.changelog.json").exists()
     assert {item.id for item in LiteMemoryStore(tmp_path / "a.json").list_functions()} == {"a"}
+    assert {item.id for item in LiteMemoryStore(tmp_path / "b.json").list_functions()} == {"b"}
 
 
 def test_complete_legacy_pair_is_adopted_immediately(tmp_path: Path) -> None:
@@ -792,7 +864,7 @@ def test_public_merge_rejects_duplicate_node_and_edge_batch_before_commit(tmp_pa
     path = tmp_path / "memory.json"
     store = LiteMemoryStore(path)
     store.add(_function("root"), _source())
-    memory_before, changelog_before = path.read_bytes(), (tmp_path / "changelog.json").read_bytes()
+    before = _authoritative_bytes(path)
     duplicate_node = _function("dup")
     with pytest.raises(ValueError, match="duplicate"):
         store.merge(GraphData(nodes=[duplicate_node, deepcopy(duplicate_node)], edges=[]))
@@ -800,8 +872,7 @@ def test_public_merge_rejects_duplicate_node_and_edge_batch_before_commit(tmp_pa
     with pytest.raises(ValueError, match="duplicate"):
         store.merge(GraphData(nodes=[], edges=[duplicate_edge, deepcopy(duplicate_edge)]))
 
-    assert path.read_bytes() == memory_before
-    assert (tmp_path / "changelog.json").read_bytes() == changelog_before
+    assert _authoritative_bytes(path) == before
 
 
 @pytest.mark.parametrize("collection", ["facts", "preferences", "observations", "edges"])
@@ -1202,8 +1273,7 @@ def test_public_mutation_validates_model_discriminators_before_commit(tmp_path: 
     good.source_type = SourceType.CODE
     store.add(good, _source())
     assert LiteMemoryStore(path).get("good").source_type is SourceType.CODE
-    memory_before = path.read_bytes()
-    changelog_before = (tmp_path / "changelog.json").read_bytes()
+    before = _authoritative_bytes(path)
     bad = _function("bad")
     bad.memory_type = "fact"
     bad.source_type = "future-source"
@@ -1211,8 +1281,7 @@ def test_public_mutation_validates_model_discriminators_before_commit(tmp_path: 
     with pytest.raises(LiteStorageIntegrityError):
         store.add(bad, _source())
 
-    assert path.read_bytes() == memory_before
-    assert (tmp_path / "changelog.json").read_bytes() == changelog_before
+    assert _authoritative_bytes(path) == before
 
 
 def test_provenance_nested_members_fail_closed_for_journal_target_base_and_pair(tmp_path: Path) -> None:
@@ -1273,15 +1342,14 @@ def test_public_mutation_rejects_non_string_provenance_member_before_decision(
     path = tmp_path / "memory.json"
     store = LiteMemoryStore(path)
     store.add(_function("good"), _source())
-    memory_before, changelog_before = path.read_bytes(), (tmp_path / "changelog.json").read_bytes()
+    before = _authoritative_bytes(path)
     bad = _function("bad")
     bad.provenance = provenance
 
     with pytest.raises(LiteStorageIntegrityError):
         store.add(bad, _source())
 
-    assert path.read_bytes() == memory_before
-    assert (tmp_path / "changelog.json").read_bytes() == changelog_before
+    assert _authoritative_bytes(path) == before
 
 
 @pytest.mark.parametrize(
@@ -1327,7 +1395,14 @@ def test_invalid_legacy_pair_is_never_upgraded_before_model_validation(tmp_path:
     assert changelog_path.read_bytes() == changelog_before
 
 
-def test_peer_commit_is_observed_by_preopened_reader_and_fts(tmp_path: Path) -> None:
+@pytest.mark.parametrize("authority", ("json", "rw"))
+def test_peer_commit_is_observed_by_preopened_reader_and_fts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authority: str
+) -> None:
+    if authority == "rw":
+        monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    else:
+        monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
     path = tmp_path / "memory.json"
     old = LiteMemoryStore(path)
     peer = LiteMemoryStore(path)
@@ -1414,7 +1489,14 @@ def test_mixed_annotation_is_one_pair_commit_or_zero_commit(tmp_path: Path) -> N
     assert store.get("func").needs_review is True
 
 
-def test_two_preopened_processes_preserve_both_adds(tmp_path: Path) -> None:
+@pytest.mark.parametrize("authority", ("json", "rw"))
+def test_two_preopened_processes_preserve_both_adds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authority: str
+) -> None:
+    if authority == "rw":
+        monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    else:
+        monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
     ctx = multiprocessing.get_context("spawn")
     ready_a, ready_b, start = ctx.Event(), ctx.Event(), ctx.Event()
     results = ctx.Queue()
@@ -1734,50 +1816,65 @@ def test_journal_transition_rejects_reused_transaction_id(tmp_path: Path) -> Non
         LiteMemoryStore(path)
 
 
-def test_invalid_model_target_is_rejected_before_journal_and_restores_base(tmp_path: Path) -> None:
+@pytest.mark.parametrize("authority", ("json", "rw"))
+def test_invalid_model_target_is_rejected_before_journal_and_restores_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authority: str
+) -> None:
+    if authority == "rw":
+        monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    else:
+        monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
     path = tmp_path / "memory.json"
     store = LiteMemoryStore(path)
     store.add(_function("old"), _source())
-    memory_before = path.read_bytes()
-    changelog_before = (tmp_path / "changelog.json").read_bytes()
+    before = _authoritative_bytes(path)
     candidate = _function("bad")
     candidate.action = [FieldValue(desc="bad", created_at="not-a-datetime")]
     with pytest.raises(LiteStorageIntegrityError):
         store.add(candidate, _source())
-    assert path.read_bytes() == memory_before
-    assert (tmp_path / "changelog.json").read_bytes() == changelog_before
+    assert _authoritative_bytes(path) == before
     assert {node.id for node in store.list_functions()} == {"old"}
     assert {node.id for node in LiteMemoryStore(path).list_functions()} == {"old"}
 
 
+@pytest.mark.parametrize("authority", ("json", "rw"))
 @pytest.mark.parametrize("bad_number", [float("nan"), float("inf"), float("-inf")])
 def test_non_finite_target_numbers_are_rejected_before_durable_decision(
-    tmp_path: Path, bad_number: float
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authority: str, bad_number: float
 ) -> None:
+    if authority == "rw":
+        monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    else:
+        monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
     path = tmp_path / "memory.json"
     store = LiteMemoryStore(path)
     store.add(_function("old"), _source())
-    memory_before = path.read_bytes()
-    changelog_before = (tmp_path / "changelog.json").read_bytes()
+    before = _authoritative_bytes(path)
     candidate = _function("nonfinite")
     candidate.action = [FieldValue(desc="bad number", weight=bad_number)]
 
     with pytest.raises(LiteStorageIntegrityError):
         store.add(candidate, _source())
 
-    assert path.read_bytes() == memory_before
-    assert (tmp_path / "changelog.json").read_bytes() == changelog_before
+    assert _authoritative_bytes(path) == before
 
 
-def test_invalid_graph_edge_target_is_rejected_before_journal(tmp_path: Path) -> None:
+@pytest.mark.parametrize("authority", ("json", "rw"))
+def test_invalid_graph_edge_target_is_rejected_before_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authority: str
+) -> None:
+    if authority == "rw":
+        monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    else:
+        monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
     path = tmp_path / "memory.json"
     store = LiteMemoryStore(path)
     store.add(_function("root"), _source())
-    memory_before = path.read_bytes()
+    before = _authoritative_bytes(path)
     edge = GraphEdge(source="root", target="child", edge_type="REFERENCES", created_at="not-a-datetime")
     with pytest.raises(LiteStorageIntegrityError):
         store.merge(GraphData(nodes=[_function("child")], edges=[edge]))
-    assert path.read_bytes() == memory_before
+    assert _authoritative_bytes(path) == before
     assert store.get("child") is None
 
 

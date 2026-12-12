@@ -24,8 +24,19 @@ from pathlib import Path
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _pair_records(store_dir: Path) -> dict[str, dict]:
-    memory_path = store_dir / "memory.json"
+def _resolve_store_paths(target: Path) -> tuple[Path, Path, Path]:
+    from memplex.storage.lite.sqlite_v2 import sqlite_v2_path_for
+
+    memory_path = target if target.suffix == ".json" else target / "memory.json"
+    changelog_path = (
+        memory_path.parent / "changelog.json"
+        if memory_path.name == "memory.json"
+        else memory_path.with_name(f"{memory_path.stem}.changelog.json")
+    )
+    return memory_path, changelog_path, sqlite_v2_path_for(memory_path)
+
+
+def _pair_records(memory_path: Path) -> dict[tuple[str, str], dict]:
     if not memory_path.exists():
         print(f"no memory pair at {memory_path}")
         raise SystemExit(2)
@@ -33,7 +44,7 @@ def _pair_records(store_dir: Path) -> dict[str, dict]:
     # payload, peer_digest, transaction_id}; nodes live under payload.
     data = json.loads(memory_path.read_text(encoding="utf-8"))
     payload = data.get("payload", data)
-    records: dict[str, dict] = {}
+    records: dict[tuple[str, str], dict] = {}
     for key, kind in (
         ("functions", "function"),
         ("facts", "fact"),
@@ -44,15 +55,14 @@ def _pair_records(store_dir: Path) -> dict[str, dict]:
     ):
         for node in payload.get(key, []):
             if isinstance(node, dict) and node.get("id"):
-                records[str(node["id"])] = {
+                records[(kind, str(node["id"]))] = {
                     "kind": kind,
                     "payload": json.dumps(node, default=str, sort_keys=True),
                 }
     return records
 
 
-def _pair_generation(store_dir: Path) -> int | None:
-    memory_path = store_dir / "memory.json"
+def _pair_generation(memory_path: Path) -> int | None:
     if not memory_path.exists():
         return None
     generation = json.loads(memory_path.read_text(encoding="utf-8")).get("generation")
@@ -61,18 +71,17 @@ def _pair_generation(store_dir: Path) -> int | None:
 
 def main() -> int:
     if len(sys.argv) != 2:
-        print("usage: lite_v2_diff.py <store-dir>")
+        print("usage: lite_v2_diff.py <store-dir-or-memory-json>")
         return 2
-    store_dir = Path(sys.argv[1])
-    shadow_path = store_dir / "shadow_v2.sqlite3"
+    memory_path, pair_events_path, shadow_path = _resolve_store_paths(Path(sys.argv[1]))
     if not shadow_path.exists():
         print(f"no shadow db at {shadow_path}")
         return 2
 
-    pair = _pair_records(store_dir)
+    pair = _pair_records(memory_path)
     conn = sqlite3.connect(str(shadow_path))
     rows = {
-        str(row[0]): {
+        (str(row[1]), str(row[0])): {
             "kind": str(row[1]),
             "payload": str(row[2]),
             "hash": str(row[3]),
@@ -91,11 +100,10 @@ def main() -> int:
     if only_shadow:
         print(f"only in shadow ({len(only_shadow)}): {only_shadow[:5]}")
         mismatch += len(only_shadow)
-    for obj_id in sorted(set(pair) & set(rows)):
-        if pair[obj_id]["payload"] != rows[obj_id]["payload"]:
-            print(f"payload differs: {obj_id}")
+    for obj_key in sorted(set(pair) & set(rows)):
+        if pair[obj_key]["payload"] != rows[obj_key]["payload"]:
+            print(f"payload differs: {obj_key}")
             mismatch += 1
-    pair_events_path = store_dir / "changelog.json"
     if pair_events_path.exists():
         envelope = json.loads(pair_events_path.read_text(encoding="utf-8"))
         pair_events = [
@@ -109,7 +117,7 @@ def main() -> int:
                     print(f"  first differing event #{i}:\n    pair:   {a[:200]}\n    shadow: {b[:200]}")
                     break
             mismatch += 1
-    pair_generation = _pair_generation(store_dir)
+    pair_generation = _pair_generation(memory_path)
     shadow_generation = generation[0] if generation else None
     if pair_generation is not None and str(pair_generation) != shadow_generation:
         print(f"generation differs: pair={pair_generation} shadow={shadow_generation}")

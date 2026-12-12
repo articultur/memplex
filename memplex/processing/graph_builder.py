@@ -390,8 +390,13 @@ class GraphBuilder:
                     if part
                 )
             )
+            embed_doc = getattr(service, "embed_document", None)
             embed_query = getattr(service, "embed_query", None)
-            if getattr(service, "supports_stateless_query", False) and callable(embed_query):
+            if callable(embed_doc):
+                vector = list(embed_doc(text))
+            elif getattr(service, "is_dense", False):
+                vector = list(service.embed(text))
+            elif getattr(service, "supports_stateless_query", False) and callable(embed_query):
                 vector = list(embed_query(text))
             else:
                 vector = list(service.embed(text))

@@ -83,10 +83,16 @@ def now_iso() -> str:
 
 
 def _key(fact: Fact) -> tuple[str, str]:
-    """Stable contradiction key: same subject+predicate ⇒ same claim slot."""
+    """Stable contradiction key: same subject+predicate (or scoped env_slot) ⇒ same claim slot."""
+    pred = (getattr(fact, "predicate", "") or "").strip().lower()
+    namespace = getattr(fact, "namespace", None)
+    if isinstance(namespace, dict):
+        env_slot = namespace.get("env_slot")
+        if isinstance(env_slot, str) and env_slot.strip():
+            return (f"env_slot:{env_slot.strip().lower()}", pred)
     return (
         (getattr(fact, "subject", "") or "").strip().lower(),
-        (getattr(fact, "predicate", "") or "").strip().lower(),
+        pred,
     )
 
 
@@ -134,6 +140,7 @@ def supersede_contradicted(
     if is_generic_fact_slot(slot[0], slot[1]):
         return []
     new_id = getattr(new_fact, "id", None)
+    new_obj = (getattr(new_fact, "object_", "") or "").strip().lower()
     superseded: list[Fact] = []
     for fact in existing:
         if getattr(fact, "id", None) == new_id:
@@ -144,7 +151,13 @@ def supersede_contradicted(
             continue  # already superseded
         if not is_valid_at(fact):
             continue  # expired by its own valid_until
+        if (getattr(fact, "object_", "") or "").strip().lower() == new_obj:
+            continue  # identical-value re-observation is corroboration, not contradiction
         fact.invalid_at = stamp
+        if slot[0].startswith("env_slot:") and isinstance(new_id, str) and new_id:
+            ns = getattr(fact, "namespace", None)
+            if isinstance(ns, dict):
+                ns["superseded_by"] = new_id
         superseded.append(fact)
     return superseded
 

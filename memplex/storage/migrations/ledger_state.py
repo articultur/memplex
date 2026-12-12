@@ -32,6 +32,7 @@ from memplex.storage.migrations.catalogue_checks import (
     _allowed_adoption_baselines,
     _is_background_tasks_current_variant,
     _is_edge_integrity_current_variant,
+    _is_paragraph_sync_current_variant,
     _is_reliable_sync_current_variant,
     _variant_digest,
 )
@@ -268,11 +269,15 @@ def _plan_from_observed_state(
             raise MigrationIntegrityError("migration ledger does not match the schema")
         if current >= 6 and not _is_background_tasks_current_variant(fingerprint.variant):
             raise MigrationIntegrityError("migration ledger does not match the schema")
+        if current >= 8 and not _is_paragraph_sync_current_variant(fingerprint.variant):
+            raise MigrationIntegrityError("migration ledger does not match the schema")
         if 2 <= current < 4 and _is_edge_integrity_current_variant(fingerprint.variant):
             raise MigrationIntegrityError("migration ledger does not match the schema")
         if 4 <= current < 5 and _is_reliable_sync_current_variant(fingerprint.variant):
             raise MigrationIntegrityError("migration ledger does not match the schema")
         if 5 <= current < 6 and _is_background_tasks_current_variant(fingerprint.variant):
+            raise MigrationIntegrityError("migration ledger does not match the schema")
+        if 6 <= current < 8 and _is_paragraph_sync_current_variant(fingerprint.variant):
             raise MigrationIntegrityError("migration ledger does not match the schema")
     elif fingerprint.kind not in {"empty", "pre_g002_3_2_7", "post_g002_current"}:
         raise MigrationIntegrityError("unrecognised legacy schema")

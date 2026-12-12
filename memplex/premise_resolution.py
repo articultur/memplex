@@ -23,6 +23,7 @@ from typing import Any
 
 from memplex.models import Fact, Function, Preference
 from memplex.retrieval.bm25 import _tokenize_search_text
+from memplex.temporal import is_generic_fact_slot
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,7 @@ _TOPIC_STOPWORDS = frozenset(
         "she",
         "should",
         "so",
+        "states",
         "than",
         "that",
         "the",
@@ -225,8 +227,23 @@ def _node_text(node: Any) -> str:
     return repr(node)[:200]
 
 
+_CAMEL_BOUNDARY_1_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_BOUNDARY_2_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+
+
+def _expand_identifier_text(text: str) -> str:
+    """Split camelCase/PascalCase identifiers while preserving original tokens."""
+    expanded = _CAMEL_BOUNDARY_1_RE.sub(r"\1 \2", text)
+    expanded = _CAMEL_BOUNDARY_2_RE.sub(r"\1 \2", expanded)
+    return f"{text} {expanded}" if expanded != text else text
+
+
 def _topic_tokens(node: Any) -> set[str]:
-    raw = [tok for tok in _tokenize_search_text(_node_text(node)) if tok]
+    raw = [
+        tok
+        for tok in _tokenize_search_text(_expand_identifier_text(_node_text(node)))
+        if tok
+    ]
     if not raw:
         return set()
     filtered = {tok for tok in raw if tok not in _TOPIC_STOPWORDS}
@@ -248,7 +265,7 @@ _SEMANTIC_FACETS: tuple[frozenset[str], ...] = (
     frozenset({"car", "vehicle", "auto", "automobile", "drive", "driving", "drove", "dealer", "dealership", "sedan", "suv", "wagon"}),
     frozenset({"project", "team", "sprint", "initiative", "roadmap", "quarter", "migration", "rollout", "focus", "platform", "backend", "frontend", "infra", "infrastructure"}),
     frozenset({"bank", "banking", "account", "accounts", "checking", "savings", "credit", "brokerage"}),
-    frozenset({"coffee", "espresso", "latte", "tea", "beverage", "drink", "drinking", "brewer", "machine", "grinder", "kettle", "appliance", "beans", "roaster", "roastery", "roast"}),
+    frozenset({"coffee", "espresso", "latte", "tea", "beverage", "drink", "drinking", "brewer", "machine", "grinder", "kettle", "appliance", "beans", "roaster", "roastery", "roast", "shipping", "subscription"}),
     frozenset({"diet", "eat", "eating", "ate", "food", "meal", "meals", "vegetarian", "vegan", "pescatarian", "nutrition", "nutritionist", "fish", "meat"}),
     frozenset({"volunteer", "volunteering", "volunteered", "charity", "shelter", "coach", "coaching", "mentor", "mentoring", "community"}),
     frozenset({"commute", "commuting", "commuted", "transit", "transport", "bike", "bicycle", "cycling", "metro", "subway", "station", "bus", "rail", "ferry"}),
@@ -257,9 +274,9 @@ _SEMANTIC_FACETS: tuple[frozenset[str], ...] = (
     frozenset({"os", "linux", "distro", "distribution", "laptop", "reformatted", "macos", "windows"}),
     frozenset({"insurance", "insurer", "insured", "coverage", "policy", "health", "plan", "provider", "portal"}),
     frozenset({"doctor", "dr", "physician", "dentist", "dental", "clinic", "hospital", "practice", "patient", "registered", "checkup"}),
-    frozenset({"music", "band", "bands", "artist", "concert", "concerts", "show", "shows", "live", "album", "song", "podcast", "podcasts", "episode", "episodes", "listen", "listening", "binged"}),
+    frozenset({"music", "band", "bands", "artist", "concert", "concerts", "show", "shows", "live", "album", "song", "podcast", "podcasts", "episode", "episodes", "listen", "listening", "binged", "booked", "staple"}),
     frozenset({"hair", "haircut", "salon", "barber", "stylist", "trim", "cut"}),
-    frozenset({"timezone", "tz", "utc", "gmt", "hours", "schedule", "time", "shifted"}),
+    frozenset({"timezone", "tz", "utc", "gmt", "hours", "schedule", "time", "shifted", "european", "pacific", "eastern", "central"}),
     frozenset({"run", "running", "ran", "runner", "jog", "jogging", "race", "races", "10k", "5k", "marathon", "half", "mileage", "training"}),
 )
 
@@ -275,8 +292,10 @@ def _semantic_facets(node: Any) -> set[int]:
 _STATE_TRANSITION_RE = re.compile(
     r"\b(?:switch(?:ed|ing)?|migrat(?:e[ds]?|ing)|replac(?:e[ds]?|ing)|reformat(?:ted|ting)?|"
     r"instead|no\s+longer|stopped|dropped|shifted|moved|relocat(?:e[ds]?|ing)|"
-    r"new\s+\w+(?:\s+\w+){0,3}\s+(?:now|does|handles|replaces))\b"
-    r"|改成|换成|迁(?:移)?到|改用|不再|转向|取代",
+    r"upgrad(?:e[ds]?|ing)|changed\s+to|signed\s+up|registered\s+with|"
+    r"ordering\s+from|lately|these\s+days|used\s+to|"
+    r"new\s+\w+(?:\s+\w+){0,8}\s+(?:now|does|handles|replaces|instead|here))\b"
+    r"|改成|换成|迁(?:移)?到|改用|不再|转向|取代|现在改",
     re.IGNORECASE,
 )
 
@@ -284,6 +303,159 @@ _STATE_TRANSITION_RE = re.compile(
 def _has_state_transition_cue(node: Any) -> bool:
     """Return True when *node* expresses an explicit state/tool/provider change."""
     return bool(_STATE_TRANSITION_RE.search(_node_text(node)))
+
+
+def extract_state_slot(node: Any) -> str | None:
+    """Normalize a memory node to a canonical single-valued state slot key, if any."""
+    namespace = getattr(node, "namespace", None)
+    if isinstance(namespace, dict):
+        env_slot = namespace.get("env_slot")
+        if isinstance(env_slot, str) and env_slot.strip():
+            return f"env:{env_slot.strip().lower()}"
+
+    if isinstance(node, Preference) or getattr(node, "memory_type", None) == "preference":
+        aspect = str(getattr(node, "aspect", "") or "").strip().lower()
+        if aspect and aspect not in {"general", "other", "misc", "default"}:
+            return f"pref:{aspect}"
+
+    if isinstance(node, Fact) or getattr(node, "memory_type", None) == "fact":
+        subj = str(getattr(node, "subject", "") or "").strip().lower()
+        pred = str(getattr(node, "predicate", "") or "").strip().lower()
+        if subj and pred and not is_generic_fact_slot(subj, pred):
+            return f"fact:{subj}:{pred}"
+
+    facets = _semantic_facets(node)
+    if len(facets) == 1:
+        return f"facet:{next(iter(facets))}"
+    return None
+
+
+def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    if not vec_a or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = sum(a * a for a in vec_a) ** 0.5
+    norm_b = sum(b * b for b in vec_b) ** 0.5
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def _embed_candidate_nodes(candidates: list[Any], embedder: Any) -> dict[int, list[float]]:
+    """Compute stateless dense document vectors for candidate nodes when available.
+
+    Lexical hashers (``is_dense is False``) are skipped because hashed bag-of-words
+    collides on shared stopwords/subjects (e.g. ``"I states ..."``), whereas real
+    semantic/dense embedders unlock zero-overlap OOV entity recall.
+    """
+    if embedder is None or not candidates:
+        return {}
+    if getattr(embedder, "supports_stateless_query", True) is False:
+        return {}
+    if getattr(embedder, "is_dense", True) is False:
+        return {}
+    texts = [_node_text(node) for node in candidates]
+    try:
+        batch_fn = (
+            getattr(embedder, "embed_documents", None)
+            or (
+                getattr(embedder, "embed_batch", None)
+                if getattr(embedder, "is_dense", False)
+                else None
+            )
+            or getattr(embedder, "embed_query_batch", None)
+            or getattr(embedder, "encode_query_batch", None)
+        )
+        if callable(batch_fn):
+            raw_vecs = list(batch_fn(texts))
+        else:
+            single_fn = (
+                getattr(embedder, "embed_document", None)
+                or (
+                    getattr(embedder, "embed", None)
+                    if getattr(embedder, "is_dense", False)
+                    else None
+                )
+                or getattr(embedder, "embed_query", None)
+                or getattr(embedder, "encode_query", None)
+                or getattr(embedder, "embed", None)
+                or getattr(embedder, "encode", None)
+            )
+            if not callable(single_fn):
+                return {}
+            raw_vecs = [single_fn(t) for t in texts]
+    except Exception as exc:  # noqa: BLE001 - vector recall degrades cleanly
+        logger.debug("premise vector recall embedding failed: %s", exc)
+        return {}
+    vectors: dict[int, list[float]] = {}
+    for node, vec in zip(candidates, raw_vecs, strict=False):
+        if isinstance(vec, (list, tuple)) and vec:
+            vectors[id(node)] = [float(x) for x in vec]
+    return vectors
+
+
+def _rank_older_candidates(
+    newer: Any,
+    older_pool: list[Any],
+    *,
+    slots: dict[int, str | None],
+    vectors: dict[int, list[float]],
+    vector_top_k: int,
+    vector_threshold: float,
+) -> list[Any]:
+    """Select and rank older candidates by slot match, vector similarity, topic, and transitions."""
+    newer_slot = slots.get(id(newer))
+    newer_vec = vectors.get(id(newer))
+    newer_tokens = _topic_tokens(newer)
+    scored: dict[int, tuple[int, float, int, Any]] = {}
+
+    vec_hits: list[tuple[float, int, Any]] = []
+    for pos, older in enumerate(older_pool):
+        older_id = id(older)
+        older_slot = slots.get(older_id)
+        if newer_slot and older_slot == newer_slot:
+            scored[older_id] = (4, 1.0, -pos, older)
+            continue
+        if newer_vec is not None:
+            older_vec = vectors.get(older_id)
+            if older_vec is not None:
+                sim = _cosine_similarity(newer_vec, older_vec)
+                if sim >= vector_threshold:
+                    vec_hits.append((sim, pos, older))
+        if _same_topic(newer, older):
+            overlap = float(len(newer_tokens & _topic_tokens(older)))
+            scored[older_id] = (2, overlap, -pos, older)
+
+    vec_hits.sort(key=lambda item: (-item[0], item[1]))
+    for sim, pos, older in vec_hits[: max(0, vector_top_k)]:
+        older_id = id(older)
+        prev = scored.get(older_id)
+        if prev is None or prev[0] < 3:
+            scored[older_id] = (3, sim, -pos, older)
+
+    if not scored and _has_state_transition_cue(newer):
+        # State-transition phrasing with brand-new OOV nouns can still supersede
+        # a recent memory; rank fallback pool by vector similarity when available.
+        fallback_items: list[tuple[float, int, Any]] = []
+        for pos, older in enumerate(older_pool):
+            sim = (
+                _cosine_similarity(newer_vec, vectors[id(older)])
+                if newer_vec is not None and id(older) in vectors
+                else 0.0
+            )
+            fallback_items.append((sim, pos, older))
+        if newer_vec is not None:
+            fallback_items.sort(key=lambda item: (-item[0], item[1]))
+        for sim, pos, older in fallback_items[:6]:
+            scored[id(older)] = (1, sim, -pos, older)
+
+    ordered = sorted(scored.values(), key=lambda item: (-item[0], -item[1], -item[2]))
+    return [item[3] for item in ordered]
+
+
+def _is_yes_verdict(verdict: Any) -> bool:
+    cleaned = re.sub(r"^[\s*`\"'#>:\-]+", "", str(verdict or "")).upper()
+    return cleaned.startswith("YES")
 
 
 def _same_topic(a: Any, b: Any, threshold: float = 0.0) -> bool:
@@ -309,6 +481,9 @@ def resolve_premises(
     complete_fn: Any,
     *,
     max_pairs: int = 32,
+    embedder: Any | None = None,
+    vector_top_k: int = 4,
+    vector_threshold: float = 0.35,
 ) -> int:
     """Run one maintenance pass; returns the number superseded.
 
@@ -316,6 +491,9 @@ def resolve_premises(
     ``list_preferences`` and typed upsert paths (``replace_function``,
     ``add_fact``, ``add_preference``). *complete_fn* is an LLM callable taking
     a prompt string and returning model text (the authorized proxy in prod).
+    When *embedder* (or ``store._embedder``) is available, vector-neighbor
+    recall augments canonical state-slot and topic-facet candidate pairing so
+    OOV proper nouns and paraphrases still find their superseded predecessors.
     """
     nodes: list[Any] = []
     for lister in ("list_functions", "list_facts", "list_preferences"):
@@ -338,6 +516,10 @@ def resolve_premises(
     # Newest-first ordering pairs each live node with strictly older live nodes.
     candidates.sort(key=_timestamp_key, reverse=True)
 
+    active_embedder = embedder if embedder is not None else getattr(store, "_embedder", None)
+    slots = {id(node): extract_state_slot(node) for node in candidates}
+    vectors = _embed_candidate_nodes(candidates, active_embedder)
+
     stamped = 0
     checked = 0
     for i, newer in enumerate(candidates):
@@ -351,12 +533,14 @@ def resolve_premises(
             for older in candidates[i + 1 :]
             if not _superseded(older) and _timestamp_key(older) < newer_ts
         ]
-        matched_older = [older for older in older_pool if _same_topic(newer, older)]
-        if not matched_older and _has_state_transition_cue(newer):
-            # A state-transition statement ("switched over to X", "migrating to Y",
-            # "new place Z does me now") whose nouns are brand-new/OOV can still
-            # supersede a recent memory; check up to 4 recent older memories.
-            matched_older = older_pool[:4]
+        matched_older = _rank_older_candidates(
+            newer,
+            older_pool,
+            slots=slots,
+            vectors=vectors,
+            vector_top_k=vector_top_k,
+            vector_threshold=vector_threshold,
+        )
         for older in matched_older:
             if checked >= max_pairs:
                 break
@@ -372,7 +556,7 @@ def resolve_premises(
             except Exception as exc:  # noqa: BLE001 - LLM failure skips the pair
                 logger.debug("premise pair LLM call failed: %s", exc)
                 continue
-            if "YES" not in str(verdict).upper()[:8]:
+            if not _is_yes_verdict(verdict):
                 continue
             namespace = getattr(older, "namespace", None)
             if not isinstance(namespace, dict):
@@ -404,6 +588,9 @@ def _stamp_paragraphs(
     superseded_by: str | None = None,
 ) -> None:
     """Mark the raw paragraphs a superseded node references."""
+    namespace = getattr(node, "namespace", None)
+    if isinstance(namespace, dict) and namespace.get("trajectory_kind") == "env_state":
+        return
     refs = [
         ref
         for ref in (getattr(node, "source_paragraphs", None) or [])

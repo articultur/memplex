@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import uuid
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -16,6 +17,7 @@ from memplex.models import (
     SourceDocument,
     SourceType,
 )
+from memplex.storage.lite.sqlite_v2 import sqlite_v2_path_for
 from memplex.storage.lite.store import LiteMemoryStore
 from memplex.sync_protocol import (
     SyncBatch,
@@ -37,6 +39,24 @@ from memplex.sync_repository import (
     SyncCapturePolicy,
     SyncCursorExpired,
 )
+
+
+def _authoritative_disk_bytes(memory_path: Path) -> tuple[bytes, bytes]:
+    """Snapshot the authoritative on-disk bytes for either JSON or SQLite rw mode."""
+    if os.environ.get("MEMPLEX_LITE_SQLITE_AUTHORITY") == "rw":
+        db_path = sqlite_v2_path_for(memory_path)
+        wal_path = db_path.with_name(f"{db_path.name}-wal")
+        assert db_path.exists(), f"missing rw authority db at {db_path}"
+        return (
+            db_path.read_bytes(),
+            wal_path.read_bytes() if wal_path.exists() else b"",
+        )
+    changelog_path = (
+        memory_path.parent / "changelog.json"
+        if memory_path.name == "memory.json"
+        else memory_path.with_name(f"{memory_path.stem}.changelog.json")
+    )
+    return (memory_path.read_bytes(), changelog_path.read_bytes())
 
 
 def _store(
@@ -136,14 +156,21 @@ def test_local_function_capture_delivery_and_ack_survive_reopen(tmp_path: Path) 
     assert _store(tmp_path).sync_status().delivered == 1
 
 
+@pytest.mark.parametrize("authority", ("json", "rw"))
 def test_clear_rejects_before_partial_delete_when_delivery_quota_is_full(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authority: str,
 ) -> None:
+    if authority == "rw":
+        monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    else:
+        monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
     store = _store(tmp_path, max_pending=2)
     store.sync_register_target("remote-b")
     store.add(_function("function-a"), _source())
     store.add(_function("function-b"), _source())
-    before = (tmp_path / "memory.json").read_bytes()
+    before = _authoritative_disk_bytes(tmp_path / "memory.json")
 
     with pytest.raises(SyncBackpressureError):
         store.clear()
@@ -152,7 +179,7 @@ def test_clear_rejects_before_partial_delete_when_delivery_quota_is_full(
         "function-a",
         "function-b",
     }
-    assert (tmp_path / "memory.json").read_bytes() == before
+    assert _authoritative_disk_bytes(tmp_path / "memory.json") == before
     assert store.sync_status().pending == 2
 
 
@@ -220,14 +247,12 @@ def test_local_capture_quota_rejects_business_and_sync_in_one_pair(tmp_path: Pat
     store = _store(tmp_path, max_pending=1)
     store.sync_register_target("remote-b")
     store.add(_function("first"), _source())
-    before_memory = (tmp_path / "memory.json").read_bytes()
-    before_changelog = (tmp_path / "changelog.json").read_bytes()
+    before = _authoritative_disk_bytes(tmp_path / "memory.json")
 
     with pytest.raises(SyncBackpressureError):
         store.add(_function("second"), _source())
 
-    assert (tmp_path / "memory.json").read_bytes() == before_memory
-    assert (tmp_path / "changelog.json").read_bytes() == before_changelog
+    assert _authoritative_disk_bytes(tmp_path / "memory.json") == before
     reopened = _store(tmp_path, max_pending=1)
     assert reopened.get("first") is not None
     assert reopened.get("second") is None
@@ -239,14 +264,12 @@ def test_sync_enabled_lite_rejects_second_tenant_without_partial_commit(
 ) -> None:
     store = _store(tmp_path)
     store.add(_function("tenant-a-function"), _source())
-    before_memory = (tmp_path / "memory.json").read_bytes()
-    before_changelog = (tmp_path / "changelog.json").read_bytes()
+    before = _authoritative_disk_bytes(tmp_path / "memory.json")
 
     with pytest.raises(ValueError, match="single tenant"):
         store.add(_function_for_tenant("tenant-b-function", "tenant-b"), _source())
 
-    assert (tmp_path / "memory.json").read_bytes() == before_memory
-    assert (tmp_path / "changelog.json").read_bytes() == before_changelog
+    assert _authoritative_disk_bytes(tmp_path / "memory.json") == before
     reopened = _store(tmp_path)
     assert reopened.get("tenant-a-function") is not None
     assert reopened.get("tenant-b-function") is None
@@ -261,14 +284,12 @@ def test_sync_enabled_lite_rejects_preexisting_multi_tenant_store(
     legacy_local.add(
         _function_for_tenant("tenant-b-function", "tenant-b"), _source()
     )
-    before_memory = path.read_bytes()
-    before_changelog = (tmp_path / "changelog.json").read_bytes()
+    before = _authoritative_disk_bytes(path)
 
     with pytest.raises(ValueError, match="single tenant"):
         _store(tmp_path)
 
-    assert path.read_bytes() == before_memory
-    assert (tmp_path / "changelog.json").read_bytes() == before_changelog
+    assert _authoritative_disk_bytes(path) == before
 
 
 def test_stream_and_snapshot_cursors_must_match_lite_tenant_binding(
@@ -563,8 +584,7 @@ def test_invalid_inbound_page_is_rejected_before_any_lite_pair_write(
 ) -> None:
     store = _store(tmp_path)
     store.add(_function("existing"), _source())
-    before_memory = (tmp_path / "memory.json").read_bytes()
-    before_changelog = (tmp_path / "changelog.json").read_bytes()
+    before = _authoritative_disk_bytes(tmp_path / "memory.json")
     first = _remote_event(
         "incoming-first", occurred_at=datetime(2025, 1, 1, tzinfo=UTC)
     )
@@ -602,8 +622,7 @@ def test_invalid_inbound_page_is_rejected_before_any_lite_pair_write(
     ):
         store.sync_apply_page("remote-a", page)
 
-    assert (tmp_path / "memory.json").read_bytes() == before_memory
-    assert (tmp_path / "changelog.json").read_bytes() == before_changelog
+    assert _authoritative_disk_bytes(tmp_path / "memory.json") == before
     assert _store(tmp_path).get("incoming-first") is None
 
 
@@ -799,17 +818,22 @@ def test_clear_captures_every_node_and_edge_tombstone_in_one_pair(
     }
 
 
+@pytest.mark.parametrize("authority", ("json", "rw"))
 def test_apply_batch_mid_event_fault_rolls_back_business_sync_and_pair_bytes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    authority: str,
 ) -> None:
+    if authority == "rw":
+        monkeypatch.setenv("MEMPLEX_LITE_SQLITE_AUTHORITY", "rw")
+    else:
+        monkeypatch.delenv("MEMPLEX_LITE_SQLITE_AUTHORITY", raising=False)
     store = _store(tmp_path)
     store.sync_register_target("remote-b")
     first = _remote_event("first-remote", occurred_at=datetime(2026, 1, 1, tzinfo=UTC))
     second = _remote_event("second-remote", occurred_at=datetime(2026, 1, 2, tzinfo=UTC))
     batch = SyncBatch(1, str(uuid.uuid4()), "remote-a", (first, second))
-    memory_before = (tmp_path / "memory.json").read_bytes()
-    changelog_before = (tmp_path / "changelog.json").read_bytes()
+    before = _authoritative_disk_bytes(tmp_path / "memory.json")
     original = store._sync_repository._append_event
     calls = 0
 
@@ -824,8 +848,7 @@ def test_apply_batch_mid_event_fault_rolls_back_business_sync_and_pair_bytes(
     with pytest.raises(RuntimeError, match="injected apply fault"):
         store.sync_apply_batch(batch)
 
-    assert (tmp_path / "memory.json").read_bytes() == memory_before
-    assert (tmp_path / "changelog.json").read_bytes() == changelog_before
+    assert _authoritative_disk_bytes(tmp_path / "memory.json") == before
     reopened = _store(tmp_path)
     assert reopened.get("first-remote") is None
     assert reopened.get("second-remote") is None
@@ -836,8 +859,7 @@ def test_delivery_append_fault_restores_old_business_and_sync_pair(
 ) -> None:
     store = _store(tmp_path)
     store.sync_register_target("remote-b")
-    memory_before = (tmp_path / "memory.json").read_bytes()
-    changelog_before = (tmp_path / "changelog.json").read_bytes()
+    before = _authoritative_disk_bytes(tmp_path / "memory.json")
 
     class FailingDeliveries(list):
         def append(self, _item) -> None:
@@ -855,8 +877,7 @@ def test_delivery_append_fault_restores_old_business_and_sync_pair(
     with pytest.raises(RuntimeError, match="injected delivery append fault"):
         store.add(_function("not-committed"), _source())
 
-    assert (tmp_path / "memory.json").read_bytes() == memory_before
-    assert (tmp_path / "changelog.json").read_bytes() == changelog_before
+    assert _authoritative_disk_bytes(tmp_path / "memory.json") == before
     assert _store(tmp_path).get("not-committed") is None
 
 

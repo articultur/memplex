@@ -361,6 +361,12 @@ class RetrievalConfig:
     # the shared merge/rerank. Off by default; the per-call
     # ``MemplexService.query(orchestrated=True)`` flag overrides it.
     orchestrated: bool = False
+    # Adaptive orchestration: when ``orchestrated`` is False and a real LLM
+    # provider is active, automatically enable concurrent sub-query
+    # decomposition + PAR ONLY for complex intents (multi-session / counting /
+    # preference) or when fast local first-pass retrieval has low confidence.
+    adaptive_orchestrated: bool = True
+    adaptive_confidence_threshold: float = 0.25
 
     def __post_init__(self) -> None:
         for name in ("retrieval_budget_multiplier", "max_retrieval_budget"):
@@ -372,6 +378,13 @@ class RetrievalConfig:
         hops = self.graph_max_hops
         if type(hops) is not int or not 1 <= hops <= 2:
             raise ValueError("retrieval.graph_max_hops must be 1 or 2")
+        thresh = self.adaptive_confidence_threshold
+        if (
+            type(thresh) not in {float, int}
+            or not math.isfinite(thresh)
+            or not 0.0 <= float(thresh) <= 1.0
+        ):
+            raise ValueError("retrieval.adaptive_confidence_threshold must be in [0.0, 1.0]")
 
 
 @dataclass
@@ -732,6 +745,8 @@ _ENV_TYPE_COERCIONS: dict[str, type] = {
     "retrieval.graph_max_hops": int,
     "retrieval.max_retrieval_budget": int,
     "retrieval.orchestrated": bool,
+    "retrieval.adaptive_orchestrated": bool,
+    "retrieval.adaptive_confidence_threshold": float,
     # LLMConfig
     "llm.query_enhancement": bool,
     "llm.factual_capture": bool,

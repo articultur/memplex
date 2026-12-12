@@ -457,6 +457,7 @@ def test_ci_type_postgres_and_supply_chain_gates_cover_real_release_boundaries()
         "memplex/processing/__init__.py",
         "memplex/processing/function_builder.py",
         "memplex/processing/graph_builder.py",
+        "memplex/processing/trajectory_extractor.py",
         "memplex/processing/merger/__init__.py",
         "memplex/processing/merger/confidence_calculator.py",
         "memplex/processing/merger/conflict_resolver.py",

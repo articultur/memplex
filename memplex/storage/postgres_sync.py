@@ -257,11 +257,15 @@ class PostgresSyncRepository(AbstractSyncRepository):
             "UNION ALL SELECT 'observation', id, NULL::text, NULL::text, NULL::text, data, "
             "NULL::real, NULL::jsonb, NULL::timestamptz, owner_subject, workspace, "
             "visibility, source_agent, source_session FROM memplex_observations WHERE tenant_id=%s "
+            "UNION ALL SELECT 'paragraph', id, NULL::text, NULL::text, NULL::text, data, "
+            "NULL::real, NULL::jsonb, NULL::timestamptz, owner_subject, workspace, "
+            "visibility, source_agent, source_session FROM memplex_paragraphs WHERE tenant_id=%s "
             "UNION ALL SELECT 'edge', NULL::text, source, target, edge_type, NULL::jsonb, "
             "weight, evidence, created_at, owner_subject, workspace, visibility, "
             "source_agent, source_session FROM memplex_edges WHERE tenant_id=%s"
             ") AS current_state LIMIT %s",
             (
+                tenant_id,
                 tenant_id,
                 tenant_id,
                 tenant_id,
@@ -306,12 +310,16 @@ class PostgresSyncRepository(AbstractSyncRepository):
                     ),
                 }
             else:
-                entity_key = SyncEntityKey.node(
-                    self._require_str(node_id, "node id")
-                )
+                resolved_id = self._require_str(node_id, "node id")
+                entity_key = SyncEntityKey.node(resolved_id)
                 if type(data) is not dict:
                     raise TypeError("snapshot node payload must be a JSON object")
-                payload = data
+                if node_type is SyncNodeType.PARAGRAPH:
+                    from memplex.storage.postgres import _paragraph_sync_payload
+
+                    payload = _paragraph_sync_payload(resolved_id, data)
+                else:
+                    payload = data
 
             metadata = versions.get((node_type.value, str(entity_key)))
             if metadata is None:
@@ -859,6 +867,23 @@ class PostgresSyncRepository(AbstractSyncRepository):
             raise ValueError("edge created_at must be canonical UTC microseconds")
         return weight_value, evidence, parsed
 
+    def _table_has_embedding_column(self, cursor: Any, table: str) -> bool:
+        """Return True when *table* is a vector-bearing table with an active embedding column."""
+        if table not in {"memplex_functions", "memplex_facts", "memplex_preferences"}:
+            return False
+        if int(getattr(self._store, "_vector_dim", 0) or 0) > 0:
+            return True
+        if not hasattr(self._store, "_vector_dim"):
+            return False
+        cursor.execute(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute "
+            "WHERE attrelid = %s::regclass "
+            "AND attname = 'embedding' AND attnum > 0 AND NOT attisdropped)",
+            (table,),
+        )
+        row = cursor.fetchone()
+        return bool(row and row[0] is True)
+
     def _apply_inbound_business_event(
         self,
         cursor: Any,
@@ -912,10 +937,9 @@ class PostgresSyncRepository(AbstractSyncRepository):
         if node_id is None:
             raise ValueError("node event must carry a node key")
 
-        # ADR-013 Stage 3: inbound paragraph events upsert/delete the
-        # raw-paragraph table. Local paragraph EMISSION stays deferred to
-        # the Phase-B trigger migration (snapshot reads require
-        # trigger-written entity versions).
+        # ADR-013 Stage 3 + Migration 0008 Phase-B: inbound paragraph events
+        # upsert/delete the raw-paragraph table; local paragraph emission and
+        # snapshot materialization are handled by 0008 triggers + UNION ALL.
         if event.node_type is SyncNodeType.PARAGRAPH:
             if event.operation is SyncOperation.TOMBSTONE:
                 cursor.execute(
@@ -988,6 +1012,12 @@ class PostgresSyncRepository(AbstractSyncRepository):
             return
         if type(payload) is not dict:
             raise TypeError("node upsert payload must be a JSON object")
+        clear_embedding = (
+            f", embedding=CASE WHEN {table}.data IS DISTINCT FROM EXCLUDED.data "
+            f"THEN NULL ELSE {table}.embedding END"
+            if self._table_has_embedding_column(cursor, table)
+            else ""
+        )
         cursor.execute(
             f"INSERT INTO {table} "
             "(tenant_id,id,data,owner_subject,workspace,visibility,source_agent,source_session) "
@@ -995,7 +1025,8 @@ class PostgresSyncRepository(AbstractSyncRepository):
             "ON CONFLICT (tenant_id,id) DO UPDATE SET "
             "data=EXCLUDED.data, owner_subject=EXCLUDED.owner_subject, "
             "workspace=EXCLUDED.workspace, visibility=EXCLUDED.visibility, "
-            "source_agent=EXCLUDED.source_agent, source_session=EXCLUDED.source_session",
+            "source_agent=EXCLUDED.source_agent, source_session=EXCLUDED.source_session"
+            f"{clear_embedding}",
             (
                 scope.tenant_id,
                 node_id,

@@ -32,7 +32,7 @@ llm/
   injection_guard.py  InjectionScanCounter + drop_injection_suspected ¹
 storage/
   base.py             MemoryStore interface
-  lite/               Development JSON-pair backend — in-memory model + journaled JSON persistence, with a SQLite FTS5 sidecar for search (store, durability, sync_repository); production must use postgres. sqlite_v2.py adds the ADR-012 Phase A shadow writer (opt-in MEMPLEX_LITE_SQLITE_SHADOW=1): mirrors every durable commit into shadow_v2.sqlite3 next to the pair, log-only failures, gated by scripts/lite_v2_diff.py 100%-equal
+  lite/               Development JSON-pair backend — in-memory model + journaled JSON persistence, with a SQLite FTS5 sidecar for search (store, durability, sync_repository); production must use postgres. sqlite_v2.py adds the ADR-012 shadow writer (MEMPLEX_LITE_SQLITE_SHADOW=1) and SQLite authority modes (MEMPLEX_LITE_SQLITE_AUTHORITY=read|rw, sibling-isolated via sqlite_v2_path_for, pre-commit semantic & finite-number guards, gated by scripts/lite_v2_diff.py, dual-mode durability tests, and real SIGKILL crash + multiprocess soak tests)
   postgres.py         PostgreSQL business store (request-scoped ACL facade)
   postgres_sync.py    PostgreSQL sync repository
   postgres_backup.py  Backup/restore
@@ -76,19 +76,24 @@ unmarked Functions keep their existing behavior in a separate partition.
 Incomplete captured scope is isolated, and editable namespace metadata cannot
 disable these guards. Existing data is not migrated or re-extracted.
 
-PostgreSQL cold retrieval combines Functions and Facts in its lexical search
-leg, with explicit per-table ACL predicates and forced RLS. Fact text uses
-subject, predicate and object; final assembly still re-reads committed sources
-and enforces current visibility, validity and injection filtering. The pgvector
-leg remains Function-only, while bounded BM25 helpers cover `Preference`
-(`search_preferences`) and raw paragraphs (`search_paragraphs`, plus opt-in
-`MEMPLEX_PARAGRAPH_FUSION=primary|mixed` in `vector_search`); write-side
-`MEMPLEX_TRUST_TIER2_CAP` and paragraph maintenance methods (`list_paragraphs`,
-`mark_paragraphs_consolidated`, `evict_paragraphs`) also give `consolidation.py`
-and `entity_hubs.py` PostgreSQL parity. Fact lexical vectors are computed at
-query time without a schema change: candidate/result limits do not bound the
-underlying database scan cost, and large-corpus latency has not been established
-by the correctness tests.
+PostgreSQL cold retrieval combines Functions, Facts, and (by default via
+`MEMPLEX_PG_PREFERENCE_FUSION=1`, opt-out `0`) Preferences in both its lexical
+leg (strict `plainto_tsquery` → relaxed OR `to_tsquery` → bounded ACL-scoped
+CJK bigram fallback) and its native pgvector cosine ANN leg (Migration `0008`
+provisions `embedding vector(D)` and HNSW cosine indexes for `D <= 2000` on
+`memplex_facts` and `memplex_preferences` alongside `memplex_functions`), with
+explicit per-table ACL predicates, forced RLS, and positive cosine filtering.
+Final assembly still re-reads committed sources and enforces current visibility,
+validity, and injection filtering. Bounded BM25 helpers cover `Preference`
+(`search_preferences`) and raw paragraphs (`search_paragraphs`, plus
+`MEMPLEX_PARAGRAPH_FUSION=fallback|primary|mixed` in `vector_search`);
+write-side `MEMPLEX_TRUST_TIER2_CAP`, paragraph maintenance methods
+(`list_paragraphs`, `mark_paragraphs_consolidated`, `evict_paragraphs`), and
+Migration `0008` Phase-B paragraph outbound sync triggers + snapshot `UNION ALL`
+give `consolidation.py`, `entity_hubs.py`, and durable sync full PostgreSQL
+parity. Fact/Preference lexical vectors are still computed at query time for
+text queries, so large-corpus lexical scan latency remains unbenchmarked by the
+correctness tests.
 
 ### Top-level quick reference
 
@@ -108,6 +113,7 @@ compaction.py         CompactionPipeline: 5-stage memory compression
 config.py             Configuration load/validate (MEMPLEX_* env > config.yaml > defaults)
 context.py            Bounded source-ID context assembly; no adapters, service or storage imports
 core/                 Pure computation layer (CoreEngine, extractors, hooks)
+entity_hubs.py        Cross-session entity-hub materialization over raw paragraphs ⁴
 factual_capture.py    Opt-in evidence namespace/materialization, committed raw + typed lineage
 factual_lineage.py    Factual-only semantic source snapshots and current-source safety
 host_lifecycle.py     G008 host-contract digests (detailed below)
@@ -120,7 +126,7 @@ operations.py         Operations status + signed SLO evidence
 operations_assets/    Packaged G006 operator assets (admin console, alert rules)
 _plugin/              Packaged host-plugin assets (hooks, scripts, skills)
 privacy.py            Privacy helpers shared across write paths
-processing/           Association/merging/graph-building pipeline
+processing/           Association/merging/graph-building pipeline + trajectory_extractor.py (long-trajectory slicer & Procedure/Error-Gotcha/EnvState extractor)
 product.py            Evidence-gated readiness (G002–G009), fail-closed
 query_explainer.py    Product-facing retrieval trace translator
 query_pipeline.py     QueryPipeline: 6-stage read-side query path delegated from service.query

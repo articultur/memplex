@@ -3756,31 +3756,37 @@ def test_vector_search_uses_tsquery(pg_store):
     assert "plainto_tsquery" in sql
 
 
-def test_vector_search_lexical_sql_scopes_and_bounds_functions_and_facts(pg_store):
-    """Each typed branch is scoped before its bounded lexical candidates merge."""
+def test_vector_search_lexical_sql_scopes_and_bounds_functions_and_facts(pg_store, monkeypatch):
+    """Each typed branch (Function, Fact, and default-on Preference) is scoped before merging."""
     store, conn = pg_store
     query = "owner's nebula ); DROP TABLE memplex_facts; --"
 
     assert store.vector_search(query, top_k=3) == []
 
-    sql, params = conn._cursor.executed[-1]
+    sql, params = next(
+        item for item in conn._cursor.executed if "plainto_tsquery('simple', %s)" in item[0]
+    )
     normalized = " ".join(sql.split())
     assert query not in sql
-    assert params == (query, 6, 6, 6)
+    assert params == (query, 6, 6, 6, 6)
     assert "plainto_tsquery('simple', %s)" in sql
     assert "FROM memplex_functions f" in sql
     assert "FROM memplex_facts fact" in sql
-    assert "UNION ALL" in sql
-    assert normalized.count("LIMIT %s") == 3
+    assert "FROM memplex_preferences pref" in sql
+    assert normalized.count("UNION ALL") == 2
+    assert normalized.count("LIMIT %s") == 4
     assert "ORDER BY score DESC, f.id" in normalized
     assert "ORDER BY score DESC, fact.id" in normalized
+    assert "ORDER BY score DESC, pref.id" in normalized
     assert "ORDER BY score DESC, id" in normalized
     assert "f.search_tsv @@" in sql
     assert "to_tsvector('simple'," in sql
     for key in ("subject", "predicate", "object", "object_", "name"):
         assert f"fact.data->>'{key}'" in sql
+    for key in ("name", "aspect", "preference"):
+        assert f"pref.data->>'{key}'" in sql
     assert "NULLIF" in sql and "btrim" in sql
-    for alias in ("f", "fact"):
+    for alias in ("f", "fact", "pref"):
         assert f"{alias}.tenant_id <> '__memplex_legacy__'" in sql
         assert f"{alias}.tenant_id = current_setting('memplex.tenant_id', true)" in sql
         assert f"{alias}.owner_subject = current_setting('memplex.subject_id', true)" in sql
@@ -3789,8 +3795,18 @@ def test_vector_search_lexical_sql_scopes_and_bounds_functions_and_facts(pg_stor
         assert f"{alias}.source_session = current_setting('memplex.session_id', true)" in sql
         for visibility in ("user", "workspace", "session"):
             assert f"{alias}.visibility = '{visibility}'" in sql
-    for excluded in ("memplex_observations", "memplex_preferences", "raw_text", "embedding"):
+    for excluded in ("memplex_observations", "raw_text", "embedding"):
         assert excluded not in sql
+
+    # Opt-out MEMPLEX_PG_PREFERENCE_FUSION=0 excludes memplex_preferences cleanly.
+    monkeypatch.setenv("MEMPLEX_PG_PREFERENCE_FUSION", "0")
+    conn._cursor.executed.clear()
+    assert store.vector_search(query, top_k=3) == []
+    opt_out_sql, opt_out_params = next(
+        item for item in conn._cursor.executed if "plainto_tsquery('simple', %s)" in item[0]
+    )
+    assert opt_out_params == (query, 6, 6, 6)
+    assert "memplex_preferences" not in opt_out_sql
 
 
 def test_vector_search_fact_branch_excludes_visible_function_ids_before_ranking(pg_store):
@@ -3818,7 +3834,10 @@ def test_vector_search_denied_function_cannot_shadow_allowed_fact_sql(pg_store):
 
     store.authorized(_authorization(subject="alice")).vector_search("nebula", top_k=3)
 
-    sql = " ".join(conn._cursor.executed[-1][0].split())
+    lexical_sql = next(
+        sql for sql, _ in conn._cursor.executed if "lexical_matches" in sql
+    )
+    sql = " ".join(lexical_sql.split())
     assert "AND NOT EXISTS ( SELECT 1 FROM memplex_functions shadow" in sql
     assert "shadow.tenant_id <> '__memplex_legacy__'" in sql
     assert "shadow.tenant_id = current_setting('memplex.tenant_id', true)" in sql
@@ -3836,13 +3855,20 @@ def test_vector_search_fact_kind_comes_from_table_not_legacy_json(pg_store):
 
     store.vector_search("nebula", top_k=3)
 
-    sql = " ".join(conn._cursor.executed[-1][0].split())
-    function_branch, fact_branch = sql.split("UNION ALL", 1)
+    lexical_sql = next(
+        sql for sql, _ in conn._cursor.executed if "lexical_matches" in sql
+    )
+    sql = " ".join(lexical_sql.split())
+    branches = sql.split("UNION ALL")
+    assert len(branches) == 3
+    function_branch, fact_branch, pref_branch = branches
     assert "SELECT id, data, score, row_kind FROM" in sql
     assert "SELECT f.id, f.data," in function_branch
     assert "'function' AS row_kind" in function_branch
     assert "SELECT fact.id, fact.data," in fact_branch
     assert "'fact' AS row_kind" in fact_branch
+    assert "SELECT pref.id, pref.data," in pref_branch
+    assert "'preference' AS row_kind" in pref_branch
     assert "jsonb_build_object" not in sql
     assert "UPDATE" not in sql
 
@@ -3879,7 +3905,8 @@ def test_search_projects_fact_alongside_existing_function_hit(pg_store, method):
     assert len(getattr(store, method)("API", top_k=1)) == 1
 
 
-def test_vector_search_vector_sql_remains_functions_only():
+def test_vector_search_vector_sql_remains_functions_only(monkeypatch):
+    """Migration 0008 upgrades pgvector ANN search to Functions + Facts (+ Preferences)."""
     store = PostgresMemoryStore(
         dsn="dbname=fake", ready_pool=_test_ready_pool(dim=4), embedder=_StubEmbedder(4)
     )
@@ -3893,11 +3920,22 @@ def test_vector_search_vector_sql_remains_functions_only():
     lexical_sql, _ = searches[0]
     vector_sql, vector_params = searches[1]
     assert "memplex_facts" in lexical_sql
-    assert "FROM memplex_functions" in vector_sql
-    assert "memplex_facts" not in vector_sql
+    assert "memplex_preferences" in lexical_sql
+    assert "FROM memplex_functions f" in vector_sql
+    assert "FROM memplex_facts fact" in vector_sql
+    assert "FROM memplex_preferences pref" in vector_sql
     assert "embedding <=> %s::vector" in vector_sql
+    assert "AND NOT EXISTS" in vector_sql
     assert "tenant_id = current_setting('memplex.tenant_id', true)" in vector_sql
     assert vector_params[-1] == 6
+
+    monkeypatch.setenv("MEMPLEX_PG_PREFERENCE_FUSION", "0")
+    conn._cursor.executed.clear()
+    assert store.vector_search("nebula", top_k=3) == []
+    vec_opt_out = next(sql for sql, _ in conn._cursor.executed if "vector_matches" in sql)
+    assert "FROM memplex_functions f" in vec_opt_out
+    assert "FROM memplex_facts fact" in vec_opt_out
+    assert "memplex_preferences" not in vec_opt_out
 
 
 def test_list_functions_paginates(pg_store):
@@ -5942,8 +5980,9 @@ def test_rrf_merge_enforces_trust_quota_and_vector_search_widens_fetch_limit(mon
     vec_params = next(
         params for sql, params in mock_conn._cursor.executed if "embedding <=>" in sql
     )
-    assert tsv_params[1:] == (12, 12, 12)
+    assert tsv_params[1:] == (12, 12, 12, 12)
     assert vec_params[2] == 12
+    assert vec_params[-1] == 12
 
 
 def test_fact_search_result_preserves_fact_trust_tier():
@@ -6288,7 +6327,13 @@ def test_relaxed_tsquery_expr_strips_stopwords_and_preserves_pure_keywords():
     assert _relaxed_tsquery_expr("Where do I live?") == "live"
     assert _relaxed_tsquery_expr("Which company do I work for?") == "company | work"
     assert _relaxed_tsquery_expr("What's my diet?") == "diet"
-    assert _relaxed_tsquery_expr("owner's nebula ); DROP TABLE memplex_facts; --") is None
+    # Multi-keyword queries relax to sanitized OR terms on 0 strict hits (no SQL injection).
+    assert (
+        _relaxed_tsquery_expr("owner's nebula ); DROP TABLE memplex_facts; --")
+        == "owner | nebula | drop | table | memplex | facts"
+    )
+    assert _relaxed_tsquery_expr("Berlin Vienna") == "berlin | vienna"
+    # Single-keyword and stopword-only queries return None.
     assert _relaxed_tsquery_expr("nebula") is None
     assert _relaxed_tsquery_expr("is the a") is None
     # Stopword-bearing SQL-injection string produces only sanitized alphanumeric tokens.
@@ -6519,7 +6564,7 @@ def test_postgres_opt_in_preference_fusion_and_cached_typed_dense_leg(monkeypatc
     class _HybridCursor(_PoolMockCursor):
         def fetchall(self):
             sql, _ = self.executed[-1]
-            if "FROM memplex_preferences" in sql:
+            if "FROM memplex_preferences" in sql and "lexical_matches" not in sql:
                 return [("pref-tea", pref, None)] if "updated_at," in sql else [("pref-tea", pref)]
             if "FROM memplex_facts" in sql and "lexical_matches" not in sql:
                 return [("fact-old", fact_old)]

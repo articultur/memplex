@@ -4,6 +4,25 @@ All notable changes to Memplex are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **P0 — Dense local ONNX embeddings, adaptive orchestrated retrieval & Entity Hubs**:
+  - Upgraded `_LocalONNXEmbedder` with padded batch inference (`encode_batch` with tokenizer-resolved `pad_token_id` and automatic single-item fallback for static batch-1 exports), auto/configurable CLS vs mean pooling (`MEMPLEX_LOCAL_ONNX_POOLING`), asymmetric query prefixes (`encode_query` / `encode_query_batch` / `MEMPLEX_LOCAL_ONNX_QUERY_PREFIX`) cleanly isolated from document embeddings via `EmbeddingService.embed_document`/`embed_documents`, `MEMPLEX_LOCAL_ONNX_DIR` local model discovery, and `EmbeddingService.is_dense` / `backend_kind`.
+  - Added two-stage adaptive orchestrated query expansion (`retrieval.adaptive_orchestrated=True`, `retrieval.adaptive_confidence_threshold=0.25`): high-yield intents (`counting`, `preference`, `multi_session`) or low first-pass confidence trigger LLM sub-query fanout + PAR only when a real expansion LLM is available, with zero LLM overhead on simple queries or `RuleBasedProvider` and strict `orchestrated=False` opt-out.
+  - Exposed `MemplexService.build_entity_hubs()` and wired optional `MEMPLEX_ENTITY_HUBS=1` execution into `SleepTimeAgent.run_once()`.
+- **P1 — Long-trajectory tri-modal extraction & vector/slot-aware B1 premise resolution**:
+  - Added `memplex/processing/trajectory_extractor.py` and wired automatic trajectory routing into `CoreEngine`: distills DOM/a11y chrome, slices multi-step trajectories, and extracts structured `Procedure` (`domain="procedure"`), `Error / Gotcha` (`domain="error-gotcha"` with next-step recovery lookahead), and env-scoped `Env State` (`Fact`, `domain="env-state"`, canonical `env_slot` with intra- and cross-trajectory `superseded_by` linkage) while preserving raw paragraphs for verbatim recall.
+  - Upgraded `memplex/premise_resolution.py` with camelCase/PascalCase identifier splitting, canonical `env_slot` matching, dense-only stateless vector-neighbor candidate recall (`EmbeddingService` wired from `SleepTimeAgent` with `LLMEnhancer` unwrapping), ranked candidate priority (`slot > vector > topic > transition cue`), and strict YES verdict parsing.
+- **P2 — PostgreSQL Migration `0008`: native typed pgvector + HNSW, CJK/OR lexical parity, default Preference fusion & Phase-B paragraph sync**:
+  - Added Migration `0008_typed_vectors_and_paragraph_sync.sql` provisioning native `embedding vector(D)` columns and HNSW cosine indexes (`D <= 2000`, cleanly skipped for `D > 2000`) on `memplex_facts` and `memplex_preferences` alongside `memplex_functions` (including automatic v7→v8 upgrades), extending sync constraints and `memplex_sync_apply_inbound` for `'paragraph'`, and mounting `memplex_sync_paragraphs_before/after` outbound capture triggers.
+  - Enabled `MEMPLEX_PG_PREFERENCE_FUSION` by default (`"1"`, opt-out `"0"`), cleared stale typed `embedding` on failed re-embed, added relaxed multi-keyword OR `to_tsquery` and ACL-scoped CJK bigram lexical fallbacks, filtered non-positive (`<= 0`) orthogonal cosine vector rows before RRF, honored `MEMPLEX_PARAGRAPH_FUSION=fallback` on empty base hits, ensured re-observed paragraph sync outbox events match `memplex_paragraphs.data`, and added `memplex_paragraphs` to PostgreSQL snapshot `UNION ALL` with portable wire payloads (`id` + `provenance.source_document_id`) for PG↔Lite sync parity.
+- **P3 — ADR-012 Phase C SQLite `rw` hardening, dual-mode test parameterization & contention soak**:
+  - Added `sqlite_v2_path_for(memory_path)` (including `scripts/lite_v2_diff.py`) so custom-named sibling Lite stores (`ta.json`, `tb.json`) isolate their SQLite authority files (`ta.shadow_v2.sqlite3`, `tb.shadow_v2.sqlite3`) instead of colliding on `shadow_v2.sqlite3`.
+  - Fixed JSON→`rw` first-write promotion data loss (atomic full bootstrap whenever SQLite has no generation or lags `base.generation`), fixed `restore_backup` equal-length changelog and stale `sync_state` replacement, upgraded `memories` primary key to `PRIMARY KEY (kind, id)` with in-place legacy upgrade so cross-kind same-ID records never overwrite each other, enforced `allow_nan=False` and pre-commit semantic validation on every SQLite `rw` commit, and added `timeout=30.0` / `PRAGMA busy_timeout=30000` on `AuthoritativeWriter`, `ShadowSqliteWriter`, and `read_authoritative_pair`.
+  - Parameterized Lite durability, sync-repository, and backup rollback tests for dual-mode (`json` + `rw`) execution and added a 4-process concurrent contention soak test in `tests/test_rw_crash_matrix.py`.
+
 ## [3.4.0] - 2026-10-24
 
 ### Added

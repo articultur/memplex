@@ -26,36 +26,19 @@
 
 ## 大块遗留（需独立决策或战役，未开工）
 
-- **发版**：141+ 提交未发布，两个安全修复（热记忆词表、段落 ACL 身份）不在
-  任何 release。版本九处声明 bump + tag + push 需用户明确授权。
-- **ADR-012 Phase B/C 验收缺口**：crash 测试为 monkeypatch 替换（非真实
-  kill -9/事务中/WAL checkpoint 矩阵）、30 分钟死锁 soak 未跑、全量 rw 语义
-  回归不全；"单一大库 5908 会话吞吐塌缩 ≥7 倍"的根治在此（短期以每题新库
-  runner 模式绕开）。
-- **PG parity 剩余缺口（核心段落与检索缺口已收口）**：PG 现已具备写侧
-  `MEMPLEX_TRUST_TIER2_CAP` 驱逐、PG `search_preferences` / `search_paragraphs`、
-  可选 `MEMPLEX_PARAGRAPH_FUSION`（`primary`/`mixed`）段落融合、`consolidation`（F3）/
-  `entity_hubs` 段落维护接口以及 `Reranker` 水合 `updated_at` 回退（见 `docs/capability-parity-2026-10.md` 表 B）；
-  仍保留的差异项仅为 pgvector 向量列对 `Fact`/`Preference` 的独立索引。
+- **发版**：多个演进提交与安全修复尚未打 tag 发布；版本声明 bump + tag + push + PyPI/npm 发布需用户明确授权。
+- **ADR-012 30 分钟长时 soak 与默认切换**：真实 `SIGKILL` 崩溃矩阵、4 进程并发争抢短程 soak、兄弟库隔离、全提交语义/NaN 校验与全量双模式测试已落地；正式把 `MEMPLEX_LITE_SQLITE_AUTHORITY=rw` 设为默认权威前，仍需补齐带 CPU `bge-m3` 的 30 分钟长时 soak 观察周期（参见下方死锁绊网记录）。
 - **打分 harness（P3 协议）**：检索级基线无答案正确率维度；需 answerer/judge
   API 预算。
 - **四宿主真实安装矩阵**：受网络窗口限制未跑；MCP 2026-07-28 双时代兼容未做。
 - **legacy LWW 与 durable sync 双轨语义未收敛**（P2）。
-- **PG 段落本地同步发射**：入站 apply 已支持（ADR-013 Stage 3），本地捕获/
-  快照发射等 Phase-B 触发器迁移（快照读依赖触发器写入的 entity versions）。
 - **ADR-012 死锁未根因（P1，主动追查已收口 2026-10-24）**：首发
   soak 1/5 进程 ~42 分钟挂死（manifest §2）在 3 次复现尝试 / 15
   worker / ~93 worker-分钟（空闲+争抢双环境、原代码+SIGABRT 协议）
   中未再现——单次真实事件、根因未定位。静态审计证明的确定性陷阱
   类已由重入守卫关闭（ac537bb，契约测试在库）；守卫是否即首发
   根因无栈证据、不宣称。SIGABRT 协议常设：后续任何 soak 挂死直接
-  产出锁序证据。Phase C 仍建议等绊网安静一个周期后再议。
-- **rw 全量套件的 170 个 JSON 前提失败**：`test_lite_durability.py`
-  (160) / `test_lite_sync_repository.py` (8) / `test_backup.py` (1) /
-  `test_sync.py` e2e (2，含 shadow 模式 2) 在全局 rw 下失败——
-  测试手工构造 memory.json/journal 测 JSON 持久化协议，rw 下该协议
-  被 SQLite 权威取代（B2 既定语义，非回归）。rw 正确性由专项测试
-  背书（见 manifest §3）；若要 Phase C，这批测试需参数化双模式。
+  产出锁序证据。默认切换仍建议等绊网安静一个完整长时 soak 周期后再议。
 
 ## 维护规则
 
